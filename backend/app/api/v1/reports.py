@@ -1,6 +1,8 @@
 """
 Reports and analytics API endpoints for FaceGate AI.
-Provides real database aggregations for traffic charts, success/denied distributions, top visitors, and CSV export.
+
+Provides database aggregations for traffic distributions, top visitor activity,
+first-in/last-out time attendance tracking, and Excel-compatible CSV exports.
 """
 import csv
 from datetime import date as dt_date, datetime, timedelta, timezone
@@ -24,17 +26,235 @@ from app.schemas.common import (
     TrafficDataPoint,
 )
 
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+WORK_DAY_START_MINUTES = 510       # 08:30 in minutes
+WORK_DAY_END_MINUTES = 1050        # 17:30 in minutes
+OVERTIME_MINIMUM_HOURS = 8.5
+MINIMUM_STANDARD_WORK_HOURS = 7.5
+VIETNAM_UTC_OFFSET_HOURS = 7
+
+TOP_USERS_LIMIT = 5
+SECONDS_PER_HOUR = 3600.0
+
 router = APIRouter()
 
 
+# ---------------------------------------------------------------------------
+# Attendance Calculation Helpers
+# ---------------------------------------------------------------------------
+def _evaluate_attendance_status(
+    log_count: int,
+    first_time_vn: datetime,
+    last_time_vn: datetime,
+    worked_hours: float,
+) -> Tuple[str, str, int, int]:
+    """Evaluate attendance status, late minutes, and early departure minutes.
+
+    Args:
+        log_count (int): Number of access logs recorded for the user today.
+        first_time_vn (datetime): Earliest scan timestamp in Vietnam timezone.
+        last_time_vn (datetime): Latest scan timestamp in Vietnam timezone.
+        worked_hours (float): Computed work hours between first and last punch.
+
+    Returns:
+        Tuple[str, str, int, int]: (status_key, status_label, late_minutes, early_minutes).
+    """
+    check_in_minutes = first_time_vn.hour * 60 + first_time_vn.minute
+    check_out_minutes = last_time_vn.hour * 60 + last_time_vn.minute
+
+    late_minutes = max(0, check_in_minutes - WORK_DAY_START_MINUTES)
+    early_minutes = (
+        max(0, WORK_DAY_END_MINUTES - check_out_minutes)
+        if log_count > 1 and check_out_minutes < WORK_DAY_END_MINUTES
+        else 0
+    )
+
+    if late_minutes > 0:
+        return "LATE", f"Đi muộn ({late_minutes}p)", late_minutes, early_minutes
+
+    if log_count == 1:
+        return "SINGLE_PUNCH", "Đang làm việc", late_minutes, early_minutes
+
+    if early_minutes > 0 and worked_hours < MINIMUM_STANDARD_WORK_HOURS:
+        return "EARLY_LEAVE", f"Về sớm ({early_minutes}p)", late_minutes, early_minutes
+
+    if worked_hours >= OVERTIME_MINIMUM_HOURS:
+        return "OVERTIME", "Làm thêm giờ (OT)", late_minutes, early_minutes
+
+    return "ON_TIME", "Đúng giờ", late_minutes, early_minutes
+
+
+def _compute_daily_attendance(
+    db: Session,
+    target_date: dt_date,
+    department: Optional[str] = None,
+    status_filter: Optional[str] = None,
+) -> Tuple[AttendanceSummary, List[AttendanceRecord]]:
+    """Compute First-IN / Last-OUT daily time attendance metrics for all active staff.
+
+    Args:
+        db (Session): Database session.
+        target_date (dt_date): Calendar date for the report.
+        department (Optional[str]): Department filter pattern.
+        status_filter (Optional[str]): Status filter (e.g., 'ON_TIME', 'LATE', 'ABSENT').
+
+    Returns:
+        Tuple[AttendanceSummary, List[AttendanceRecord]]: Aggregated summary and itemized records.
+    """
+    # Step 1: Establish UTC query bounds for target day
+    day_start = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=timezone.utc)
+    day_end = day_start + timedelta(days=1)
+
+    # Step 2: Query active users
+    user_query = db.query(User).filter(User.status == "ACTIVE")
+    if department:
+        user_query = user_query.filter(User.department.ilike(f"%{department.strip()}%"))
+    users = user_query.order_by(User.employee_id.asc()).all()
+
+    # Step 3: Query granted access logs for the day
+    logs = (
+        db.query(AccessLog)
+        .filter(
+            AccessLog.timestamp >= day_start,
+            AccessLog.timestamp < day_end,
+            AccessLog.result == "GRANTED",
+            AccessLog.employee_id.isnot(None),
+        )
+        .order_by(AccessLog.timestamp.asc())
+        .all()
+    )
+
+    # Step 4: Group logs by employee ID
+    logs_by_employee: Dict[str, List[AccessLog]] = {}
+    for entry in logs:
+        employee_key = entry.employee_id
+        if employee_key not in logs_by_employee:
+            logs_by_employee[employee_key] = []
+        logs_by_employee[employee_key].append(entry)
+
+    records: List[AttendanceRecord] = []
+    total_worked_hours = 0.0
+    present_count = 0
+    on_time_count = 0
+    late_count = 0
+    formatted_date_str = target_date.strftime("%Y-%m-%d")
+
+    # Step 5: Evaluate attendance for each employee
+    for current_staff in users:
+        emp_logs = logs_by_employee.get(current_staff.employee_id, [])
+
+        if not emp_logs:
+            if status_filter and status_filter.upper() not in ("ALL", "ABSENT"):
+                continue
+            records.append(
+                AttendanceRecord(
+                    employee_id=current_staff.employee_id,
+                    name=current_staff.full_name,
+                    department=current_staff.department or "Chưa phân ban",
+                    date=formatted_date_str,
+                    check_in=None,
+                    check_out=None,
+                    first_door=None,
+                    last_door=None,
+                    working_hours=0.0,
+                    status="ABSENT",
+                    status_label="Vắng mặt",
+                    late_minutes=0,
+                    early_minutes=0,
+                )
+            )
+            continue
+
+        present_count += 1
+        first_log = emp_logs[0]
+        last_log = emp_logs[-1]
+
+        # Convert timestamps to Vietnam local time (UTC+7)
+        first_vn = (
+            first_log.timestamp + timedelta(hours=VIETNAM_UTC_OFFSET_HOURS)
+            if first_log.timestamp else datetime.now(timezone.utc)
+        )
+        last_vn = (
+            last_log.timestamp + timedelta(hours=VIETNAM_UTC_OFFSET_HOURS)
+            if last_log.timestamp else datetime.now(timezone.utc)
+        )
+
+        check_in_str = first_vn.strftime("%H:%M:%S")
+        check_out_str = last_vn.strftime("%H:%M:%S") if len(emp_logs) > 1 else check_in_str
+
+        # Calculate working duration
+        if len(emp_logs) > 1 and last_log.timestamp and first_log.timestamp:
+            elapsed_seconds = max(0, (last_log.timestamp - first_log.timestamp).total_seconds())
+            hours_worked = round(elapsed_seconds / SECONDS_PER_HOUR, 2)
+        else:
+            hours_worked = 0.0
+
+        total_worked_hours += hours_worked
+
+        # Evaluate attendance compliance
+        att_status, status_label, late_min, early_min = _evaluate_attendance_status(
+            len(emp_logs), first_vn, last_vn, hours_worked,
+        )
+
+        if att_status == "LATE":
+            late_count += 1
+        else:
+            on_time_count += 1
+
+        if status_filter and status_filter.upper() != "ALL" and att_status != status_filter.upper():
+            continue
+
+        records.append(
+            AttendanceRecord(
+                employee_id=current_staff.employee_id,
+                name=current_staff.full_name,
+                department=current_staff.department or "Chưa phân ban",
+                date=formatted_date_str,
+                check_in=check_in_str,
+                check_out=check_out_str,
+                first_door=first_log.door_name,
+                last_door=last_log.door_name,
+                working_hours=hours_worked,
+                status=att_status,
+                status_label=status_label,
+                late_minutes=late_min,
+                early_minutes=early_min,
+            )
+        )
+
+    # Step 6: Summary aggregation
+    avg_hours = round(total_worked_hours / max(1, present_count), 1) if present_count > 0 else 0.0
+    summary = AttendanceSummary(
+        total_employees=len(users),
+        present_count=present_count,
+        on_time_count=on_time_count,
+        late_count=late_count,
+        avg_working_hours=avg_hours,
+    )
+
+    return summary, records
+
+
+# ---------------------------------------------------------------------------
+# Router Endpoints
+# ---------------------------------------------------------------------------
 @router.get("/summary", response_model=ReportSummaryOut)
 def get_report_summary(
     range_type: str = Query("today", description="today, 7days, or 30days"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """
-    Get aggregated report metrics for the requested time range.
+    """Compute aggregated operational report metrics for the requested timeframe.
+
+    Args:
+        range_type (str): Requested timeframe ('today', '7days', or '30days').
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        ReportSummaryOut: High-level KPI summary, distribution, and traffic curves.
     """
     now = datetime.now(timezone.utc)
     if range_type == "30days":
@@ -44,11 +264,11 @@ def get_report_summary(
     else:
         start_time = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    # Base query for the time range
+    # Step 1: Base query
     base_query = db.query(AccessLog).filter(AccessLog.timestamp >= start_time)
     total_access = base_query.count()
 
-    # 1. Distribution (GRANTED, DENIED, UNKNOWN)
+    # Step 2: Distribution metrics
     granted_count = base_query.filter(AccessLog.result == "GRANTED").count()
     denied_count = base_query.filter(AccessLog.result == "DENIED").count()
     unknown_count = base_query.filter(AccessLog.result.in_(["UNKNOWN", "LOW CONF"])).count()
@@ -66,44 +286,41 @@ def get_report_summary(
         unknown_pct=unknown_pct,
     )
 
-    # 2. Traffic data points
-    traffic_points = []
+    # Step 3: Traffic series interpolation
+    traffic_points: List[TrafficDataPoint] = []
     if range_type == "today":
-        # Group by 2-hour intervals for today
-        for h in range(6, 24, 2):
-            h_start = start_time.replace(hour=h, minute=0, second=0)
-            h_end = h_start + timedelta(hours=2)
-            c = (
+        for hour_slot in range(6, 24, 2):
+            slot_start = start_time.replace(hour=hour_slot, minute=0, second=0)
+            slot_end = slot_start + timedelta(hours=2)
+            slot_count = (
                 db.query(AccessLog)
-                .filter(AccessLog.timestamp >= h_start, AccessLog.timestamp < h_end)
+                .filter(AccessLog.timestamp >= slot_start, AccessLog.timestamp < slot_end)
                 .count()
             )
-            traffic_points.append(TrafficDataPoint(label=f"{h:02d}:00", value=c))
+            traffic_points.append(TrafficDataPoint(label=f"{hour_slot:02d}:00", value=slot_count))
     elif range_type == "7days":
-        # Group by day of week
-        for d in range(6, -1, -1):
-            day_date = (now - timedelta(days=d)).date()
-            c = (
+        for day_offset in range(6, -1, -1):
+            target_calendar_day = (now - timedelta(days=day_offset)).date()
+            slot_count = (
                 db.query(AccessLog)
-                .filter(func.date(AccessLog.timestamp) == day_date)
+                .filter(func.date(AccessLog.timestamp) == target_calendar_day)
                 .count()
             )
-            label = (now - timedelta(days=d)).strftime("%a")
-            traffic_points.append(TrafficDataPoint(label=label, value=c))
+            day_label = (now - timedelta(days=day_offset)).strftime("%a")
+            traffic_points.append(TrafficDataPoint(label=day_label, value=slot_count))
     else:
-        # Group by 5-day intervals
-        for d in range(25, -1, -5):
-            d_start = now - timedelta(days=d + 5)
-            d_end = now - timedelta(days=d)
-            c = (
+        for day_offset in range(25, -1, -5):
+            interval_start = now - timedelta(days=day_offset + 5)
+            interval_end = now - timedelta(days=day_offset)
+            slot_count = (
                 db.query(AccessLog)
-                .filter(AccessLog.timestamp >= d_start, AccessLog.timestamp < d_end)
+                .filter(AccessLog.timestamp >= interval_start, AccessLog.timestamp < interval_end)
                 .count()
             )
-            label = d_end.strftime("%d/%m")
-            traffic_points.append(TrafficDataPoint(label=label, value=c))
+            interval_label = interval_end.strftime("%d/%m")
+            traffic_points.append(TrafficDataPoint(label=interval_label, value=slot_count))
 
-    # 3. Top users
+    # Step 4: Top frequent users
     top_user_rows = (
         db.query(
             AccessLog.employee_id,
@@ -115,46 +332,39 @@ def get_report_summary(
         .filter(AccessLog.employee_id.isnot(None))
         .group_by(AccessLog.employee_id, AccessLog.user_name, AccessLog.department)
         .order_by(func.count(AccessLog.id).desc())
-        .limit(5)
+        .limit(TOP_USERS_LIMIT)
         .all()
     )
 
     top_users = [
         TopUserItem(
-            employee_id=r.employee_id or "",
-            full_name=r.user_name or "",
-            department=r.department or "",
-            access_count=r.cnt,
-            last_access=r.last_acc,
+            employee_id=row.employee_id or "",
+            full_name=row.user_name or "",
+            department=row.department or "",
+            access_count=row.cnt,
+            last_access=row.last_acc,
         )
-        for r in top_user_rows
+        for row in top_user_rows
     ]
 
-    # 4. By Door
+    # Step 5: Breakdown by Door and Camera
     door_rows = (
-        db.query(
-            AccessLog.door_name,
-            func.count(AccessLog.id).label("cnt"),
-        )
+        db.query(AccessLog.door_name, func.count(AccessLog.id).label("cnt"))
         .filter(AccessLog.door_name.isnot(None))
         .group_by(AccessLog.door_name)
         .order_by(func.count(AccessLog.id).desc())
         .all()
     )
-    by_door = [{"name": r.door_name, "count": r.cnt} for r in door_rows]
+    by_door = [{"name": row.door_name, "count": row.cnt} for row in door_rows]
 
-    # 5. By Camera
     cam_rows = (
-        db.query(
-            AccessLog.camera_name,
-            func.count(AccessLog.id).label("cnt"),
-        )
+        db.query(AccessLog.camera_name, func.count(AccessLog.id).label("cnt"))
         .filter(AccessLog.camera_name.isnot(None))
         .group_by(AccessLog.camera_name)
         .order_by(func.count(AccessLog.id).desc())
         .all()
     )
-    by_camera = [{"name": r.camera_name, "count": r.cnt} for r in cam_rows]
+    by_camera = [{"name": row.camera_name, "count": row.cnt} for row in cam_rows]
 
     return ReportSummaryOut(
         range=range_type,
@@ -173,8 +383,15 @@ def export_report_csv(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Response:
-    """
-    Export aggregated report summary to CSV.
+    """Export aggregated operational summary report into a CSV attachment.
+
+    Args:
+        range_type (str): Requested time range.
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        Response: CSV file response.
     """
     summary = get_report_summary(range_type, current_user, db)
 
@@ -201,168 +418,11 @@ def export_report_csv(
     for d in summary.by_door:
         writer.writerow([d["name"], d["count"]])
 
-    csv_data = output.getvalue()
     return Response(
-        content=csv_data,
+        content=output.getvalue(),
         media_type="text/csv",
         headers={"Content-Disposition": f"attachment; filename=report_{range_type}.csv"},
     )
-
-
-# ── Time Attendance Engine & Export (Phase 4) ────────────────────────────────
-
-
-def _compute_daily_attendance(
-    db: Session,
-    target_date: dt_date,
-    department: Optional[str] = None,
-    status_filter: Optional[str] = None,
-) -> Tuple[AttendanceSummary, List[AttendanceRecord]]:
-    """
-    First-IN / Last-OUT attendance calculation per employee for target_date.
-    """
-    # Start and end of the day in UTC
-    day_start = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=timezone.utc)
-    day_end = day_start + timedelta(days=1)
-
-    # 1. Query all users
-    user_query = db.query(User).filter(User.status == "ACTIVE")
-    if department:
-        user_query = user_query.filter(User.department.ilike(f"%{department.strip()}%"))
-    users = user_query.order_by(User.employee_id.asc()).all()
-
-    # 2. Query all GRANTED access logs for that day with employee_id
-    logs = (
-        db.query(AccessLog)
-        .filter(
-            AccessLog.timestamp >= day_start,
-            AccessLog.timestamp < day_end,
-            AccessLog.result == "GRANTED",
-            AccessLog.employee_id.isnot(None),
-        )
-        .order_by(AccessLog.timestamp.asc())
-        .all()
-    )
-
-    # Group logs by employee_id
-    logs_by_emp: dict[str, list[AccessLog]] = {}
-    for log in logs:
-        emp_id = log.employee_id
-        if emp_id not in logs_by_emp:
-            logs_by_emp[emp_id] = []
-        logs_by_emp[emp_id].append(log)
-
-    records: List[AttendanceRecord] = []
-    total_hours = 0.0
-    present_count = 0
-    on_time_count = 0
-    late_count = 0
-
-    date_str = target_date.strftime("%Y-%m-%d")
-
-    for u in users:
-        emp_logs = logs_by_emp.get(u.employee_id, [])
-        if not emp_logs:
-            if status_filter and status_filter.upper() not in ("ALL", "ABSENT"):
-                continue
-            records.append(
-                AttendanceRecord(
-                    employee_id=u.employee_id,
-                    name=u.full_name,
-                    department=u.department or "Chưa phân ban",
-                    date=date_str,
-                    check_in=None,
-                    check_out=None,
-                    first_door=None,
-                    last_door=None,
-                    working_hours=0.0,
-                    status="ABSENT",
-                    status_label="Vắng mặt",
-                    late_minutes=0,
-                    early_minutes=0,
-                )
-            )
-            continue
-
-        present_count += 1
-        first_log = emp_logs[0]
-        last_log = emp_logs[-1]
-
-        # UTC to Vietnam (UTC+7)
-        first_vn = first_log.timestamp + timedelta(hours=7) if first_log.timestamp else datetime.now(timezone.utc)
-        last_vn = last_log.timestamp + timedelta(hours=7) if last_log.timestamp else datetime.now(timezone.utc)
-
-        check_in_str = first_vn.strftime("%H:%M:%S")
-        check_out_str = last_vn.strftime("%H:%M:%S") if len(emp_logs) > 1 else check_in_str
-
-        # Working hours calculation
-        if len(emp_logs) > 1 and last_log.timestamp and first_log.timestamp:
-            diff_seconds = max(0, (last_log.timestamp - first_log.timestamp).total_seconds())
-            hours = round(diff_seconds / 3600.0, 2)
-        else:
-            hours = 0.0
-
-        total_hours += hours
-
-        # Standard work hours: 08:30 (510 min) to 17:30 (1050 min)
-        check_in_min = first_vn.hour * 60 + first_vn.minute
-        check_out_min = last_vn.hour * 60 + last_vn.minute
-
-        late_min = max(0, check_in_min - 510)
-        early_min = max(0, 1050 - check_out_min) if len(emp_logs) > 1 and check_out_min < 1050 else 0
-
-        if late_min > 0:
-            late_count += 1
-            att_status = "LATE"
-            status_label = f"Đi muộn ({late_min}p)"
-        elif len(emp_logs) == 1:
-            on_time_count += 1
-            att_status = "SINGLE_PUNCH"
-            status_label = "Đang làm việc"
-        elif early_min > 0 and hours < 7.5:
-            att_status = "EARLY_LEAVE"
-            status_label = f"Về sớm ({early_min}p)"
-        elif hours >= 8.5:
-            on_time_count += 1
-            att_status = "OVERTIME"
-            status_label = "Làm thêm giờ (OT)"
-        else:
-            on_time_count += 1
-            att_status = "ON_TIME"
-            status_label = "Đúng giờ"
-
-        if status_filter and status_filter.upper() != "ALL" and att_status != status_filter.upper():
-            continue
-
-        records.append(
-            AttendanceRecord(
-                employee_id=u.employee_id,
-                name=u.full_name,
-                department=u.department or "Chưa phân ban",
-                date=date_str,
-                check_in=check_in_str,
-                check_out=check_out_str,
-                first_door=first_log.door_name,
-                last_door=last_log.door_name,
-                working_hours=hours,
-                status=att_status,
-                status_label=status_label,
-                late_minutes=late_min,
-                early_minutes=early_min,
-            )
-        )
-
-    avg_hours = round(total_hours / max(1, present_count), 1) if present_count > 0 else 0.0
-
-    summary = AttendanceSummary(
-        total_employees=len(users),
-        present_count=present_count,
-        on_time_count=on_time_count,
-        late_count=late_count,
-        avg_working_hours=avg_hours,
-    )
-
-    return summary, records
 
 
 @router.get("/attendance", response_model=AttendanceReportOut)
@@ -373,8 +433,17 @@ def get_daily_attendance(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """
-    Get daily First-IN / Last-OUT time attendance records from FaceGate access logs.
+    """Retrieve daily First-IN / Last-OUT time attendance records from FaceGate logs.
+
+    Args:
+        date (Optional[str]): Date string in YYYY-MM-DD format.
+        department (Optional[str]): Department filter string.
+        status (Optional[str]): Attendance status filter.
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        AttendanceReportOut: Attendance records and daily metrics.
     """
     if date:
         try:
@@ -401,8 +470,17 @@ def export_attendance_csv(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Response:
-    """
-    Export First-IN / Last-OUT Attendance Report to CSV with UTF-8 BOM for Excel.
+    """Export First-IN / Last-OUT Attendance Report to CSV with UTF-8 BOM for Microsoft Excel.
+
+    Args:
+        date (Optional[str]): Target date YYYY-MM-DD.
+        department (Optional[str]): Department filter string.
+        status (Optional[str]): Status filter string.
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        Response: Encoded CSV file stream with UTF-8 BOM.
     """
     if date:
         try:
@@ -418,7 +496,7 @@ def export_attendance_csv(
     output = io.StringIO()
     writer = csv.writer(output)
 
-    # Header info
+    # Header metadata
     writer.writerow(["BẢNG CHẤM CÔNG NHẬN DIỆN KHUÔN MẶT - FACEGATE AI", f"Ngày: {date_str}"])
     writer.writerow([
         f"Tổng nhân viên: {summary.total_employees}",
@@ -429,20 +507,12 @@ def export_attendance_csv(
     ])
     writer.writerow([])
 
-    # Table columns
+    # Column titles
     writer.writerow([
-        "Mã Nhân Viên",
-        "Họ và Tên",
-        "Phòng Ban",
-        "Ngày",
-        "Giờ Vào (Check-In)",
-        "Giờ Ra (Check-Out)",
-        "Cửa Check-In",
-        "Cửa Check-Out",
-        "Tổng Giờ Làm (h)",
-        "Trạng Thái",
-        "Đi Muộn (phút)",
-        "Về Sớm (phút)",
+        "Mã Nhân Viên", "Họ và Tên", "Phòng Ban", "Ngày",
+        "Giờ Vào (Check-In)", "Giờ Ra (Check-Out)",
+        "Cửa Check-In", "Cửa Check-Out", "Tổng Giờ Làm (h)",
+        "Trạng Thái", "Đi Muộn (phút)", "Về Sớm (phút)",
     ])
 
     for r in records:
@@ -461,9 +531,7 @@ def export_attendance_csv(
             r.early_minutes,
         ])
 
-    # Prepend UTF-8 BOM for seamless Microsoft Excel rendering
     bom_csv = "\ufeff" + output.getvalue()
-
     return Response(
         content=bom_csv,
         media_type="text/csv; charset=utf-8",

@@ -1,8 +1,10 @@
 """
 Notification endpoints for FaceGate AI.
-Handles alerts, announcements, and user notifications.
+
+Handles system announcements, user-specific notifications, read-receipt updates,
+bulk mark-as-read operations, and notification lifecycle deletions.
 """
-from typing import Any, Optional
+from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
@@ -16,28 +18,87 @@ from app.schemas.common import (
     NotificationOut,
 )
 
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+DEFAULT_NOTIFICATION_LIMIT = 20
+DEFAULT_NOTIFICATION_OFFSET = 0
+MAX_NOTIFICATION_LIMIT = 100
+
 router = APIRouter()
 
 
+# ---------------------------------------------------------------------------
+# Helper Functions
+# ---------------------------------------------------------------------------
+def _format_notification_response(item: Notification) -> NotificationOut:
+    """Format a Notification SQLAlchemy entity into a NotificationOut schema.
+
+    Args:
+        item (Notification): Database notification model.
+
+    Returns:
+        NotificationOut: Serialized notification response model.
+    """
+    return NotificationOut.model_validate(item)
+
+
+def _find_notification_by_id(notification_id: str, db: Session) -> Notification:
+    """Locate a notification entity by UUID identifier.
+
+    Args:
+        notification_id (str): Notification identifier.
+        db (Session): Database session.
+
+    Returns:
+        Notification: Target database entity.
+
+    Raises:
+        HTTPException: 404 status code if notification is not found.
+    """
+    item = db.query(Notification).filter(Notification.id == notification_id).first()
+    if not item:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy thông báo",
+        )
+    return item
+
+
+# ---------------------------------------------------------------------------
+# Router Endpoints
+# ---------------------------------------------------------------------------
 @router.get("", response_model=NotificationListResponse)
 def list_notifications(
     unread_only: bool = Query(False, description="Filter only unread notifications"),
-    limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    limit: int = Query(DEFAULT_NOTIFICATION_LIMIT, ge=1, le=MAX_NOTIFICATION_LIMIT),
+    offset: int = Query(DEFAULT_NOTIFICATION_OFFSET, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
+    """Retrieve notifications pertinent to the current user (broadcasts and directed).
+
+    Args:
+        unread_only (bool): If True, filters only unread entries.
+        limit (int): Maximum records to fetch.
+        offset (int): Pagination offset.
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        NotificationListResponse: Paginated list of notifications with unread counter.
     """
-    List notifications relevant to the current user (broadcast + user-specific).
-    """
-    query = db.query(Notification).filter(
+    # Step 1: Query notifications visible to current user (direct or broadcast)
+    base_query = db.query(Notification).filter(
         (Notification.user_id == current_user.id) | (Notification.user_id.is_(None))
     )
 
     if unread_only:
-        query = query.filter(Notification.is_read == False)
+        base_query = base_query.filter(Notification.is_read == False)
 
-    total = query.count()
+    total = base_query.count()
+
+    # Step 2: Calculate unread count
     unread_count = (
         db.query(Notification)
         .filter(
@@ -47,10 +108,11 @@ def list_notifications(
         .count()
     )
 
-    items = query.order_by(Notification.created_at.desc()).offset(offset).limit(limit).all()
+    # Step 3: Fetch paginated records
+    items = base_query.order_by(Notification.created_at.desc()).offset(offset).limit(limit).all()
 
     return NotificationListResponse(
-        items=[NotificationOut.model_validate(n) for n in items],
+        items=[_format_notification_response(n) for n in items],
         total=total,
         unread_count=unread_count,
     )
@@ -62,20 +124,31 @@ def create_notification(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
+    """Create a new system broadcast or recipient-specific notification.
+
+    Args:
+        payload (NotificationCreate): Notification payload.
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        NotificationOut: Created notification record.
     """
-    Create a new system or user-specific notification.
-    """
-    item = Notification(
+    # Step 1: Instantiate notification record
+    notification_entry = Notification(
         title=payload.title,
         message=payload.message,
         type=payload.type,
         user_id=payload.user_id,
         is_read=False,
     )
-    db.add(item)
+
+    # Step 2: Persist and refresh
+    db.add(notification_entry)
     db.commit()
-    db.refresh(item)
-    return NotificationOut.model_validate(item)
+    db.refresh(notification_entry)
+
+    return _format_notification_response(notification_entry)
 
 
 @router.post("/{notification_id}/read", response_model=NotificationOut)
@@ -84,17 +157,25 @@ def mark_notification_read(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """
-    Mark a single notification as read.
-    """
-    item = db.query(Notification).filter(Notification.id == notification_id).first()
-    if not item:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy thông báo")
+    """Mark an individual notification as read.
 
+    Args:
+        notification_id (str): Target notification identifier.
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        NotificationOut: Updated notification record.
+    """
+    # Step 1: Find notification
+    item = _find_notification_by_id(notification_id, db)
+
+    # Step 2: Mark read and persist
     item.is_read = True
     db.commit()
     db.refresh(item)
-    return NotificationOut.model_validate(item)
+
+    return _format_notification_response(item)
 
 
 @router.post("/read-all", response_model=dict)
@@ -102,13 +183,20 @@ def mark_all_read(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """
-    Mark all notifications for the current user as read.
+    """Mark all unread notifications visible to the current user as read.
+
+    Args:
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        dict: Success confirmation message.
     """
     db.query(Notification).filter(
         (Notification.user_id == current_user.id) | (Notification.user_id.is_(None)),
         Notification.is_read == False,
     ).update({"is_read": True}, synchronize_session=False)
+
     db.commit()
     return {"success": True, "message": "Đã đánh dấu tất cả thông báo là đã đọc"}
 
@@ -119,12 +207,17 @@ def delete_notification(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
+    """Permanently delete a notification record.
+
+    Args:
+        notification_id (str): Target notification identifier.
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        dict: Success confirmation message.
     """
-    Delete a notification.
-    """
-    item = db.query(Notification).filter(Notification.id == notification_id).first()
-    if not item:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy thông báo")
+    item = _find_notification_by_id(notification_id, db)
 
     db.delete(item)
     db.commit()

@@ -1,7 +1,8 @@
 """
 Audit logs endpoints for FaceGate AI.
-Provides complete history of system changes, administrative actions, access control events,
-filtering, pagination, and CSV export.
+
+Provides complete history of system changes, administrative actions,
+access control events, dynamic filtering, pagination, and Excel-ready CSV export.
 """
 import csv
 from datetime import datetime
@@ -10,7 +11,7 @@ import math
 from typing import Any, Optional
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query as SqlQuery, Session
 
 from app.core.security import get_current_active_admin
 from app.database.session import get_db
@@ -18,88 +19,174 @@ from app.models.audit import AuditLog
 from app.models.user import User
 from app.schemas.common import AuditLogListResponse, AuditLogOut
 
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+DEFAULT_PAGE = 1
+DEFAULT_PAGE_SIZE = 20
+MAX_PAGE_SIZE = 100
+MAX_EXPORT_LIMIT = 1000
+DEFAULT_IP_ADDRESS = "127.0.0.1"
+SYSTEM_USER_LABEL = "Hệ thống"
+
 router = APIRouter()
 
 
-def _to_audit_out(item: AuditLog) -> AuditLogOut:
+# ---------------------------------------------------------------------------
+# Helper Functions
+# ---------------------------------------------------------------------------
+def _format_audit_log_response(item: AuditLog) -> AuditLogOut:
+    """Format an AuditLog SQLAlchemy model into an AuditLogOut response schema.
+
+    Args:
+        item (AuditLog): Database audit log entity.
+
+    Returns:
+        AuditLogOut: Serialized audit log schema.
+    """
     return AuditLogOut(
         id=item.id,
         action=item.action,
         user_id=item.user_id,
-        user_name=item.user_name or "Hệ thống",
+        user_name=item.user_name or SYSTEM_USER_LABEL,
         entity_type=item.entity_type,
         entity_id=item.entity_id,
         details=item.details,
-        ip_address=item.ip_address or "127.0.0.1",
+        ip_address=item.ip_address or DEFAULT_IP_ADDRESS,
         created_at=item.created_at,
     )
 
 
-@router.get("", response_model=AuditLogListResponse)
-def list_audit_logs(
-    q: Optional[str] = Query(None, description="Search keyword in action, user, or entity"),
-    action: Optional[str] = Query(None, description="Filter by action code"),
-    entity_type: Optional[str] = Query(None, description="Filter by entity type (user, camera, door, department, setting, auth)"),
-    user_name: Optional[str] = Query(None, description="Filter by user name"),
-    date_from: Optional[str] = Query(None, description="Filter from ISO date"),
-    date_to: Optional[str] = Query(None, description="Filter to ISO date"),
-    page: int = Query(1, ge=1),
-    limit: int = Query(20, ge=1, le=100),
-    current_user: User = Depends(get_current_active_admin),
-    db: Session = Depends(get_db),
-) -> Any:
-    """
-    List all system audit logs with multiple filters and pagination.
-    """
-    query = db.query(AuditLog)
+# Alias for backward compatibility
+_to_audit_out = _format_audit_log_response
 
-    if q and q.strip():
-        search = f"%{q.strip()}%"
+
+def _apply_audit_filters(
+    query: SqlQuery,
+    keyword: Optional[str] = None,
+    action: Optional[str] = None,
+    entity_type: Optional[str] = None,
+    user_name: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+) -> SqlQuery:
+    """Apply dynamic filtering constraints to an AuditLog query.
+
+    Args:
+        query (SqlQuery): Base SQLAlchemy query.
+        keyword (Optional[str]): Free-text search matching action, user, or entity.
+        action (Optional[str]): Action code filter.
+        entity_type (Optional[str]): Target entity type filter.
+        user_name (Optional[str]): Name of the user performing the action.
+        date_from (Optional[str]): Start timestamp (ISO format).
+        date_to (Optional[str]): End timestamp (ISO format).
+
+    Returns:
+        SqlQuery: Filtered SQLAlchemy query object.
+    """
+    # 1. Text keyword search across relevant fields
+    if keyword and keyword.strip():
+        search_pattern = f"%{keyword.strip()}%"
         query = query.filter(
             or_(
-                AuditLog.action.ilike(search),
-                AuditLog.user_name.ilike(search),
-                AuditLog.entity_type.ilike(search),
-                AuditLog.entity_id.ilike(search),
+                AuditLog.action.ilike(search_pattern),
+                AuditLog.user_name.ilike(search_pattern),
+                AuditLog.entity_type.ilike(search_pattern),
+                AuditLog.entity_id.ilike(search_pattern),
             )
         )
 
+    # 2. Action filter
     if action and action != "ALL":
         query = query.filter(AuditLog.action == action)
 
+    # 3. Entity type filter
     if entity_type and entity_type != "ALL":
         query = query.filter(AuditLog.entity_type == entity_type)
 
-    if user_name:
+    # 4. User name filter
+    if user_name and user_name.strip():
         query = query.filter(AuditLog.user_name.ilike(f"%{user_name.strip()}%"))
 
+    # 5. Temporal range filters
     if date_from:
         try:
-            d_from = datetime.fromisoformat(date_from)
-            query = query.filter(AuditLog.created_at >= d_from)
-        except Exception:
+            parsed_from = datetime.fromisoformat(date_from)
+            query = query.filter(AuditLog.created_at >= parsed_from)
+        except (ValueError, TypeError):
             pass
 
     if date_to:
         try:
-            d_to = datetime.fromisoformat(date_to)
-            query = query.filter(AuditLog.created_at <= d_to)
-        except Exception:
+            parsed_to = datetime.fromisoformat(date_to)
+            query = query.filter(AuditLog.created_at <= parsed_to)
+        except (ValueError, TypeError):
             pass
 
-    total = query.count()
+    return query
+
+
+# ---------------------------------------------------------------------------
+# Router Endpoints
+# ---------------------------------------------------------------------------
+@router.get("", response_model=AuditLogListResponse)
+def list_audit_logs(
+    q: Optional[str] = Query(None, description="Search keyword in action, user, or entity"),
+    action: Optional[str] = Query(None, description="Filter by action code"),
+    entity_type: Optional[str] = Query(None, description="Filter by entity type"),
+    user_name: Optional[str] = Query(None, description="Filter by user name"),
+    date_from: Optional[str] = Query(None, description="Filter from ISO date"),
+    date_to: Optional[str] = Query(None, description="Filter to ISO date"),
+    page: int = Query(DEFAULT_PAGE, ge=1),
+    limit: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
+    current_user: User = Depends(get_current_active_admin),
+    db: Session = Depends(get_db),
+) -> Any:
+    """Retrieve paginated and filtered audit events. Requires administrator privileges.
+
+    Args:
+        q (Optional[str]): Free-text search keyword.
+        action (Optional[str]): Action code filter.
+        entity_type (Optional[str]): Target entity type filter.
+        user_name (Optional[str]): User filter.
+        date_from (Optional[str]): From timestamp in ISO format.
+        date_to (Optional[str]): To timestamp in ISO format.
+        page (int): Current page number.
+        limit (int): Maximum records per page.
+        current_user (User): Administrator user session.
+        db (Session): Database session.
+
+    Returns:
+        AuditLogListResponse: Paginated list of audit events with pagination metadata.
+    """
+    # Step 1: Initialize and filter query
+    base_query = db.query(AuditLog)
+    filtered_query = _apply_audit_filters(
+        base_query,
+        keyword=q,
+        action=action,
+        entity_type=entity_type,
+        user_name=user_name,
+        date_from=date_from,
+        date_to=date_to,
+    )
+
+    # Step 2: Fetch total count
+    total_count = filtered_query.count()
+
+    # Step 3: Fetch paginated items
     items = (
-        query.order_by(AuditLog.created_at.desc())
+        filtered_query.order_by(AuditLog.created_at.desc())
         .offset((page - 1) * limit)
         .limit(limit)
         .all()
     )
 
-    total_pages = math.ceil(total / limit) if total > 0 else 1
+    total_pages = math.ceil(total_count / limit) if total_count > 0 else 1
 
     return AuditLogListResponse(
-        items=[_to_audit_out(item) for item in items],
-        total=total,
+        items=[_format_audit_log_response(item) for item in items],
+        total=total_count,
         page=page,
         limit=limit,
         total_pages=total_pages,
@@ -114,27 +201,30 @@ def export_audit_logs(
     current_user: User = Depends(get_current_active_admin),
     db: Session = Depends(get_db),
 ) -> Response:
+    """Export filtered audit activity records into a CSV spreadsheet with UTF-8 BOM.
+
+    Args:
+        action (Optional[str]): Action code filter.
+        entity_type (Optional[str]): Entity type filter.
+        q (Optional[str]): Free-text search keyword.
+        current_user (User): Administrator user session.
+        db (Session): Database session.
+
+    Returns:
+        Response: Encoded CSV stream attachment.
     """
-    Export audit activity logs to CSV format.
-    """
-    query = db.query(AuditLog)
+    # Step 1: Build filtered query
+    base_query = db.query(AuditLog)
+    filtered_query = _apply_audit_filters(
+        base_query,
+        keyword=q,
+        action=action,
+        entity_type=entity_type,
+    )
 
-    if q and q.strip():
-        search = f"%{q.strip()}%"
-        query = query.filter(
-            or_(
-                AuditLog.action.ilike(search),
-                AuditLog.user_name.ilike(search),
-                AuditLog.entity_type.ilike(search),
-            )
-        )
-    if action and action != "ALL":
-        query = query.filter(AuditLog.action == action)
-    if entity_type and entity_type != "ALL":
-        query = query.filter(AuditLog.entity_type == entity_type)
+    logs = filtered_query.order_by(AuditLog.created_at.desc()).limit(MAX_EXPORT_LIMIT).all()
 
-    logs = query.order_by(AuditLog.created_at.desc()).limit(1000).all()
-
+    # Step 2: Write CSV rows
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow([
@@ -149,23 +239,23 @@ def export_audit_logs(
     ])
 
     for log in logs:
-        ts = log.created_at.strftime("%Y-%m-%d %H:%M:%S") if log.created_at else ""
+        timestamp_str = log.created_at.strftime("%Y-%m-%d %H:%M:%S") if log.created_at else ""
         writer.writerow([
             log.id,
-            ts,
+            timestamp_str,
             log.user_name or "He thong",
             log.action,
             log.entity_type or "",
             log.entity_id or "",
-            log.ip_address or "127.0.0.1",
+            log.ip_address or DEFAULT_IP_ADDRESS,
             str(log.details) if log.details else "",
         ])
 
-    csv_data = "\ufeff" + output.getvalue()
-    filename = f"nhat_ky_he_thong_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    csv_payload = "\ufeff" + output.getvalue()
+    export_filename = f"nhat_ky_he_thong_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
 
     return Response(
-        content=csv_data,
+        content=csv_payload,
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f'attachment; filename="{export_filename}"'},
     )

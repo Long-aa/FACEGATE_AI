@@ -11,23 +11,26 @@ function LineChart({ data }: { data: { hour: string; val: number }[] }) {
     { hour: "12:00", val: 60 }, { hour: "14:00", val: 78 }, { hour: "16:00", val: 30 },
     { hour: "18:00", val: 20 }, { hour: "20:00", val: 12 }, { hour: "22:00", val: 4 },
   ];
-  const W = 480, H = 200, PL = 40, PR = 20, PT = 10, PB = 30;
+  const W = 560, H = 210, PL = 42, PR = 20, PT = 18, PB = 32;
   const cW = W - PL - PR, cH = H - PT - PB;
   const maxV = Math.max(...chartData.map(d => d.val), 10);
   const pts = chartData.map((d, i) => ({
     x: PL + (i / Math.max(chartData.length - 1, 1)) * cW,
     y: PT + cH - (d.val / maxV) * cH,
+    hour: d.hour,
+    val: d.val,
   }));
   const pathD = pts.map((p, i) => (i === 0 ? `M ${p.x} ${p.y}` : `C ${(pts[i - 1].x + p.x) / 2} ${pts[i - 1].y}, ${(pts[i - 1].x + p.x) / 2} ${p.y}, ${p.x} ${p.y}`)).join(" ");
   const areaD = pathD + ` L ${pts[pts.length - 1].x} ${PT + cH} L ${pts[0].x} ${PT + cH} Z`;
   const gridYVals = [0, Math.round(maxV * 0.33), Math.round(maxV * 0.66), maxV];
+  const maxPt = pts.reduce((prev, curr) => (curr.val > prev.val ? curr : prev), pts[0]);
 
   return (
     <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ overflow: "visible" }}>
       <defs>
         <linearGradient id="lineGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#00D4AA" stopOpacity="0.25" />
-          <stop offset="100%" stopColor="#00D4AA" stopOpacity="0" />
+          <stop offset="0%" stopColor="#00D4AA" stopOpacity="0.28" />
+          <stop offset="100%" stopColor="#00D4AA" stopOpacity="0.0" />
         </linearGradient>
         <linearGradient id="lineStroke" x1="0" y1="0" x2="1" y2="0">
           <stop offset="0%" stopColor="#00D4AA" />
@@ -38,18 +41,26 @@ function LineChart({ data }: { data: { hour: string; val: number }[] }) {
         const y = PT + cH - (v / maxV) * cH;
         return (
           <g key={v}>
-            <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="rgba(255,255,255,0.06)" strokeWidth="1" />
-            <text x={PL - 6} y={y + 4} fill="rgba(255,255,255,0.3)" fontSize="9" textAnchor="end">{v}</text>
+            <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="rgba(255,255,255,0.06)" strokeWidth="1" strokeDasharray="3 3" />
+            <text x={PL - 8} y={y + 4} fill="rgba(255,255,255,0.35)" fontSize="10" textAnchor="end">{v}</text>
           </g>
         );
       })}
       <path d={areaD} fill="url(#lineGrad)" />
       <path d={pathD} fill="none" stroke="url(#lineStroke)" strokeWidth="2.5" strokeLinecap="round" />
       {pts.map((p, i) => (
-        <circle key={i} cx={p.x} cy={p.y} r="3.5" fill="#0d1321" stroke="#00D4AA" strokeWidth="2" />
+        <g key={i}>
+          <title>{`${p.hour}: ${p.val} lượt`}</title>
+          <circle cx={p.x} cy={p.y} r={p === maxPt && p.val > 0 ? "5" : "3.5"} fill="#0d1321" stroke={p === maxPt && p.val > 0 ? "#F59E0B" : "#00D4AA"} strokeWidth="2.5" style={{ cursor: "pointer" }} />
+          {p === maxPt && p.val > 0 && (
+            <text x={p.x} y={p.y - 8} fill="#F59E0B" fontSize="10" fontWeight="700" textAnchor="middle">
+              {p.val} (đỉnh)
+            </text>
+          )}
+        </g>
       ))}
       {chartData.map((d, i) => (
-        <text key={d.hour + i} x={pts[i]?.x || 0} y={H - 4} fill="rgba(255,255,255,0.3)" fontSize="9" textAnchor="middle">{d.hour}</text>
+        <text key={d.hour + i} x={pts[i]?.x || 0} y={H - 6} fill="rgba(255,255,255,0.4)" fontSize="10" fontWeight="500" textAnchor="middle">{d.hour}</text>
       ))}
     </svg>
   );
@@ -82,46 +93,324 @@ function DonutChart({ success = 92.8, failed = 7.2, unauth = 3.5 }: { success?: 
   );
 }
 
-function BarChart({ items }: { items: { label: string; count: number }[] }) {
-  const W = 480, H = 160, PL = 40, PR = 10, PT = 10, PB = 25;
+function RotatedColumnChart({ items }: { items: { label: string; count: number }[] }) {
+  const chartItems = items && items.length > 0 ? items : [{ label: "Chưa có dữ liệu", count: 0 }];
+  const W = Math.max(680, chartItems.length * 75);
+  const H = 240, PL = 50, PR = 25, PT = 25, PB = 85;
   const cW = W - PL - PR, cH = H - PT - PB;
-  const days = items && items.length > 0 ? items : [
-    { label: "T2", count: 420 }, { label: "T3", count: 460 }, { label: "T4", count: 440 },
-    { label: "T5", count: 480 }, { label: "T6", count: 410 }, { label: "T7", count: 90 }, { label: "CN", count: 70 },
-  ];
-  const maxV = Math.max(...days.map(d => d.count), 100);
-  const barW = cW / days.length;
+  const maxV = Math.max(...chartItems.map((d) => d.count), 10);
+  const barW = cW / chartItems.length;
   const gridVals = [0, Math.round(maxV * 0.5), maxV];
 
   return (
-    <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ overflow: "visible" }}>
+    <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ overflow: "visible", minWidth: 600 }}>
       <defs>
-        <linearGradient id="staffGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#00D4AA" stopOpacity="0.9" />
-          <stop offset="100%" stopColor="#3B82F6" stopOpacity="0.6" />
+        <linearGradient id="colBarGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#00D4AA" stopOpacity="0.95" />
+          <stop offset="100%" stopColor="#3B82F6" stopOpacity="0.65" />
         </linearGradient>
       </defs>
+
+      {/* Grid lines */}
       {gridVals.map((v) => {
         const y = PT + cH - (v / maxV) * cH;
         return (
           <g key={v}>
             <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="rgba(255,255,255,0.06)" strokeWidth="1" />
-            <text x={PL - 6} y={y + 4} fill="rgba(255,255,255,0.3)" fontSize="9" textAnchor="end">{v}</text>
+            <text x={PL - 8} y={y + 4} fill="rgba(255,255,255,0.4)" fontSize="10" textAnchor="end">{v}</text>
           </g>
         );
       })}
-      {days.map((day, i) => {
-        const x = PL + i * barW + barW * 0.15;
-        const bw = barW * 0.7;
-        const h = (day.count / maxV) * cH;
+
+      {/* Bars & Rotated Labels */}
+      {chartItems.map((item, i) => {
+        const bw = Math.min(barW * 0.6, 42);
+        const x = PL + i * barW + (barW - bw) / 2;
+        const h = Math.max((item.count / maxV) * cH, item.count > 0 ? 4 : 0);
+        const y = PT + cH - h;
+        const labelX = x + bw / 2;
+        const labelY = PT + cH + 14;
+        const displayLabel = item.label.length > 18 ? item.label.slice(0, 16) + "…" : item.label;
+
         return (
-          <g key={day.label + i}>
-            <rect x={x} y={PT + cH - h} width={bw} height={h} rx="4" fill="url(#staffGrad)" />
-            <text x={x + bw / 2} y={H - 6} fill="rgba(255,255,255,0.35)" fontSize="10" textAnchor="middle">{day.label}</text>
+          <g key={item.label + i}>
+            <title>{`${item.label}: ${item.count} lượt`}</title>
+            <rect x={x} y={y} width={bw} height={h} rx="5" fill="url(#colBarGrad)" />
+            {item.count > 0 && (
+              <text x={x + bw / 2} y={y - 6} fill="#00D4AA" fontSize="10" fontWeight="700" textAnchor="middle">
+                {item.count}
+              </text>
+            )}
+            <text
+              x={labelX}
+              y={labelY}
+              transform={`rotate(-35, ${labelX}, ${labelY})`}
+              fill="rgba(255,255,255,0.7)"
+              fontSize="11"
+              fontWeight="500"
+              textAnchor="end"
+            >
+              {displayLabel}
+            </text>
           </g>
         );
       })}
     </svg>
+  );
+}
+
+// Backward compatibility alias
+function BarChart({ items }: { items: { label: string; count: number }[] }) {
+  return <RotatedColumnChart items={items} />;
+}
+
+interface TrafficDistributionItem {
+  label: string;
+  count: number;
+}
+
+function TrafficDistributionSection({
+  doorItems = [],
+  cameraItems = [],
+}: {
+  doorItems?: TrafficDistributionItem[];
+  cameraItems?: TrafficDistributionItem[];
+}) {
+  const [activeEntity, setActiveEntity] = useState<"door" | "camera">("door");
+  const [viewMode, setViewMode] = useState<"ranked" | "chart">("ranked");
+
+  const rawItems = activeEntity === "door" ? doorItems : cameraItems;
+  const items = rawItems && rawItems.length > 0 ? rawItems : [
+    { label: activeEntity === "door" ? "Cửa chính (Lối vào)" : "Camera Cửa chính 01", count: 0 },
+  ];
+
+  const sortedItems = [...items].sort((a, b) => b.count - a.count);
+  const totalVolume = items.reduce((sum, item) => sum + item.count, 0);
+  const maxVolume = Math.max(...items.map((i) => i.count), 1);
+  const topEntity = sortedItems[0];
+  const topPercent = totalVolume > 0 && topEntity ? ((topEntity.count / totalVolume) * 100).toFixed(1) : "0.0";
+
+  return (
+    <div style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 16, padding: "22px", display: "flex", flexDirection: "column", gap: 18 }}>
+      {/* Header with Title and Control Toggles */}
+      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
+        <div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <span style={{ fontSize: 18 }}>{activeEntity === "door" ? "🚪" : "📹"}</span>
+            <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-primary)" }}>
+              Lưu lượng phân bổ theo {activeEntity === "door" ? "Cửa kiểm soát" : "Camera giám sát"}
+            </div>
+            {topEntity && topEntity.count > 0 && (
+              <span style={{ fontSize: 11, padding: "2px 8px", borderRadius: 6, background: "rgba(0, 212, 170, 0.15)", color: "var(--accent-teal)", border: "1px solid rgba(0, 212, 170, 0.3)", fontWeight: 600 }}>
+                Top 1: {topEntity.label} ({topEntity.count} lượt - {topPercent}%)
+              </span>
+            )}
+          </div>
+          <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+            Thống kê chi tiết số lượt quét và phân bổ tải trọng điểm truy cập từ CSDL (Tổng {totalVolume.toLocaleString("vi-VN")} lượt)
+          </div>
+        </div>
+
+        {/* Controls: Door vs Camera toggle, and Ranked List vs Chart toggle */}
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          {/* Entity Tab */}
+          <div style={{ display: "flex", background: "rgba(255,255,255,0.04)", border: "1px solid var(--border)", borderRadius: 8, padding: 2 }}>
+            <button
+              onClick={() => setActiveEntity("door")}
+              style={{
+                display: "flex", alignItems: "center", gap: 5, padding: "6px 12px", border: "none",
+                borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: 600,
+                background: activeEntity === "door" ? "rgba(0, 212, 170, 0.2)" : "transparent",
+                color: activeEntity === "door" ? "var(--accent-teal)" : "var(--text-secondary)",
+                transition: "all 0.15s",
+              }}
+            >
+              🚪 Theo Cửa ({doorItems.length})
+            </button>
+            <button
+              onClick={() => setActiveEntity("camera")}
+              style={{
+                display: "flex", alignItems: "center", gap: 5, padding: "6px 12px", border: "none",
+                borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: 600,
+                background: activeEntity === "camera" ? "rgba(59, 130, 246, 0.2)" : "transparent",
+                color: activeEntity === "camera" ? "var(--accent-blue)" : "var(--text-secondary)",
+                transition: "all 0.15s",
+              }}
+            >
+              📹 Theo Camera ({cameraItems.length})
+            </button>
+          </div>
+
+          {/* View Mode Toggle */}
+          <div style={{ display: "flex", background: "rgba(255,255,255,0.04)", border: "1px solid var(--border)", borderRadius: 8, padding: 2 }}>
+            <button
+              onClick={() => setViewMode("ranked")}
+              title="Xem danh sách xếp hạng dạng thanh ngang"
+              style={{
+                display: "flex", alignItems: "center", gap: 4, padding: "6px 10px", border: "none",
+                borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: 600,
+                background: viewMode === "ranked" ? "rgba(255, 255, 255, 0.12)" : "transparent",
+                color: viewMode === "ranked" ? "var(--text-primary)" : "var(--text-muted)",
+                transition: "all 0.15s",
+              }}
+            >
+              📋 Danh sách
+            </button>
+            <button
+              onClick={() => setViewMode("chart")}
+              title="Xem biểu đồ cột"
+              style={{
+                display: "flex", alignItems: "center", gap: 4, padding: "6px 10px", border: "none",
+                borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: 600,
+                background: viewMode === "chart" ? "rgba(255, 255, 255, 0.12)" : "transparent",
+                color: viewMode === "chart" ? "var(--text-primary)" : "var(--text-muted)",
+                transition: "all 0.15s",
+              }}
+            >
+              📊 Cột đứng
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* VIEW 1: Modern Horizontal Ranked Bar List (Default) */}
+      {viewMode === "ranked" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {sortedItems.map((item, idx) => {
+            const percentOfTotal = totalVolume > 0 ? (item.count / totalVolume) * 100 : 0;
+            const percentOfMax = maxVolume > 0 ? (item.count / maxVolume) * 100 : 0;
+            const barWidth = Math.max(percentOfMax, item.count > 0 ? 3 : 0);
+
+            // Badges styling for top 3
+            let rankColor = "rgba(255, 255, 255, 0.5)";
+            let rankBg = "rgba(255, 255, 255, 0.05)";
+            let barGrad = "linear-gradient(90deg, #00D4AA, #3B82F6)";
+
+            if (idx === 0) {
+              rankColor = "#F59E0B";
+              rankBg = "rgba(245, 158, 11, 0.15)";
+              barGrad = "linear-gradient(90deg, #00D4AA, #10B981)";
+            } else if (idx === 1) {
+              rankColor = "#38BDF8";
+              rankBg = "rgba(56, 189, 248, 0.15)";
+              barGrad = "linear-gradient(90deg, #38BDF8, #3B82F6)";
+            } else if (idx === 2) {
+              rankColor = "#C084FC";
+              rankBg = "rgba(192, 132, 252, 0.15)";
+              barGrad = "linear-gradient(90deg, #818CF8, #C084FC)";
+            } else {
+              barGrad = "linear-gradient(90deg, rgba(0,212,170,0.5), rgba(59,130,246,0.5))";
+            }
+
+            return (
+              <div
+                key={item.label + idx}
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "36px minmax(180px, 240px) 1fr 140px",
+                  alignItems: "center",
+                  gap: 14,
+                  padding: "10px 14px",
+                  borderRadius: 10,
+                  background: idx % 2 === 0 ? "rgba(255, 255, 255, 0.02)" : "transparent",
+                  border: "1px solid rgba(255, 255, 255, 0.04)",
+                  transition: "background 0.2s",
+                }}
+              >
+                {/* Rank Badge */}
+                <div
+                  style={{
+                    width: 28,
+                    height: 28,
+                    borderRadius: 8,
+                    background: rankBg,
+                    color: rankColor,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    fontSize: 12,
+                    fontWeight: 700,
+                  }}
+                >
+                  #{idx + 1}
+                </div>
+
+                {/* Name & Icon */}
+                <div style={{ display: "flex", alignItems: "center", gap: 8, overflow: "hidden" }}>
+                  <span style={{ fontSize: 15, flexShrink: 0 }}>{activeEntity === "door" ? "🚪" : "📹"}</span>
+                  <span
+                    title={item.label}
+                    style={{
+                      fontSize: 13,
+                      fontWeight: 600,
+                      color: "var(--text-primary)",
+                      whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                    }}
+                  >
+                    {item.label}
+                  </span>
+                </div>
+
+                {/* Progress Bar */}
+                <div style={{ display: "flex", alignItems: "center", position: "relative" }}>
+                  <div
+                    style={{
+                      width: "100%",
+                      height: 10,
+                      borderRadius: 6,
+                      background: "rgba(255, 255, 255, 0.05)",
+                      overflow: "hidden",
+                      position: "relative",
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${barWidth}%`,
+                        height: "100%",
+                        borderRadius: 6,
+                        background: barGrad,
+                        transition: "width 0.6s cubic-bezier(0.4, 0, 0.2, 1)",
+                      }}
+                    />
+                  </div>
+                </div>
+
+                {/* Metrics */}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 8 }}>
+                  <span style={{ fontSize: 13, fontWeight: 700, color: "var(--text-primary)" }}>
+                    {item.count.toLocaleString("vi-VN")}
+                  </span>
+                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>lượt</span>
+                  <span
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 600,
+                      color: idx === 0 ? "var(--accent-teal)" : "var(--text-secondary)",
+                      background: idx === 0 ? "rgba(0, 212, 170, 0.12)" : "rgba(255, 255, 255, 0.06)",
+                      padding: "2px 6px",
+                      borderRadius: 6,
+                      minWidth: 42,
+                      textAlign: "center",
+                    }}
+                  >
+                    {percentOfTotal.toFixed(1)}%
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* VIEW 2: Rotated Labels SVG Column Chart (Never Overlaps) */}
+      {viewMode === "chart" && (
+        <div style={{ width: "100%", overflowX: "auto", paddingBottom: 10 }}>
+          <RotatedColumnChart items={sortedItems} />
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -369,16 +658,11 @@ export default function ReportsPage() {
                 </div>
               </div>
 
-              {/* Bar chart: By door */}
-              <div style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 14, padding: "20px" }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 16 }}>
-                  <div>
-                    <div style={{ fontSize: 15, fontWeight: 700, color: "var(--text-primary)" }}>Lưu lượng phân bổ theo Cửa kiểm soát</div>
-                    <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>Số lượt truy cập qua từng cửa trong CSDL</div>
-                  </div>
-                </div>
-                <BarChart items={reportData?.by_door?.map((d: any) => ({ label: d.name || "Cửa", count: d.count })) || []} />
-              </div>
+              {/* Traffic Distribution Section (Doors & Cameras) */}
+              <TrafficDistributionSection
+                doorItems={reportData?.by_door?.map((d: any) => ({ label: d.name || "Cửa", count: d.count })) || []}
+                cameraItems={reportData?.by_camera?.map((c: any) => ({ label: c.name || "Camera", count: c.count })) || []}
+              />
 
               {/* Top Users Section */}
               {reportData?.top_users && reportData.top_users.length > 0 && (

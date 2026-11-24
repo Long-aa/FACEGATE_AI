@@ -1,9 +1,11 @@
 """
 Authentication endpoints for FaceGate AI.
-Handles login, logout, and current user profile retrieval.
+
+Handles credential verification, secure JWT issuance via HttpOnly cookies,
+logout audit tracking, and current user profile resolution.
 """
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, List
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
@@ -18,26 +20,81 @@ from app.models.audit import AuditLog
 from app.models.user import User
 from app.schemas.common import LoginRequest, TokenResponse, UserProfileResponse
 
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+AUTH_COOKIE_NAME = "access_token"
+SECONDS_IN_ONE_DAY = 86400
+ADMIN_WILDCARD_PERMISSION = ["*"]
+
 router = APIRouter()
 
 
+# ---------------------------------------------------------------------------
+# Helper Functions
+# ---------------------------------------------------------------------------
+def _resolve_user_permissions(user: User) -> List[str]:
+    """Resolve effective permission keys based on user roles and administrative status.
+
+    Args:
+        user (User): Target user entity.
+
+    Returns:
+        List[str]: Combined list of permitted action strings.
+    """
+    if user.is_superuser or user.role == "ADMIN":
+        return ADMIN_WILDCARD_PERMISSION
+
+    permissions: List[str] = []
+    for role in user.roles:
+        if role.permissions and isinstance(role.permissions, list):
+            permissions.extend(role.permissions)
+
+    return permissions
+
+
+def _has_active_face_registration(user: User) -> bool:
+    """Check whether the user possesses an active biometric face profile.
+
+    Args:
+        user (User): Target user model.
+
+    Returns:
+        bool: True if profile exists and status is ACTIVE.
+    """
+    return bool(user.face_profile and user.face_profile.status == "ACTIVE")
+
+
+# ---------------------------------------------------------------------------
+# Router Endpoints
+# ---------------------------------------------------------------------------
 @router.post("/login", response_model=TokenResponse)
 def login(
     payload: LoginRequest,
     response: Response,
     db: Session = Depends(get_db),
 ) -> Any:
+    """Authenticate credentials, issue JWT access token, and set HttpOnly session cookie.
+
+    Args:
+        payload (LoginRequest): Username/email and password payload.
+        response (Response): FastAPI response to set HTTP cookie.
+        db (Session): Database session.
+
+    Returns:
+        TokenResponse: Signed token, profile metadata, and expiry timestamp.
+
+    Raises:
+        HTTPException: 401 for invalid credentials, 403 if account is locked.
     """
-    Authenticate user by email or employee_id, verify password hash from database,
-    set HttpOnly session cookie, and return signed JWT token with user profile and permissions.
-    """
-    query = payload.username_or_email.strip()
+    # Step 1: Query user by email, employee_id, or full_name
+    query_identity = payload.username_or_email.strip()
     user = (
         db.query(User)
         .filter(
-            (User.email.ilike(query))
-            | (User.employee_id.ilike(query))
-            | (User.full_name.ilike(query))
+            (User.email.ilike(query_identity))
+            | (User.employee_id.ilike(query_identity))
+            | (User.full_name.ilike(query_identity))
         )
         .first()
     )
@@ -48,28 +105,22 @@ def login(
             detail="Tài khoản hoặc mật khẩu không chính xác",
         )
 
-    # Strictly verify password against bcrypt hash in database
+    # Step 2: Verify password hash
     if not verify_password(payload.password, user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Tài khoản hoặc mật khẩu không chính xác",
         )
 
+    # Step 3: Check account lockout status
     if user.status == "LOCKED":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tài khoản của bạn đã bị khóa. Vui lòng liên hệ Quản trị viên.",
         )
 
-    # Collect permissions from assigned roles
-    permissions = []
-    for role in user.roles:
-        if role.permissions and isinstance(role.permissions, list):
-            permissions.extend(role.permissions)
-    if user.is_superuser or user.role == "ADMIN":
-        permissions = ["*"]
-
-    # Generate JWT token
+    # Step 4: Resolve permissions and generate JWT
+    permissions = _resolve_user_permissions(user)
     token = create_access_token(
         subject=user.id,
         extra_claims={
@@ -79,9 +130,9 @@ def login(
         },
     )
 
-    # Set HttpOnly Cookie for secure session (XSS-proof)
+    # Step 5: Set secure HttpOnly session cookie
     response.set_cookie(
-        key="access_token",
+        key=AUTH_COOKIE_NAME,
         value=token,
         httponly=True,
         max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
@@ -91,8 +142,8 @@ def login(
         path="/",
     )
 
-    # Log to audit_logs
-    audit = AuditLog(
+    # Step 6: Record login audit event
+    audit_entry = AuditLog(
         action="AUTH_LOGIN",
         user_id=user.id,
         user_name=user.full_name,
@@ -100,10 +151,10 @@ def login(
         entity_id=user.id,
         details={"email": user.email, "role": user.role},
     )
-    db.add(audit)
+    db.add(audit_entry)
     db.commit()
 
-    has_face = bool(user.face_profile and user.face_profile.status == "ACTIVE")
+    has_face = _has_active_face_registration(user)
 
     return TokenResponse(
         access_token=token,
@@ -120,7 +171,7 @@ def login(
             "has_face_registration": has_face,
             "permissions": permissions,
         },
-        expires_at=int(datetime.now(timezone.utc).timestamp()) + 24 * 3600,
+        expires_at=int(datetime.now(timezone.utc).timestamp()) + SECONDS_IN_ONE_DAY,
     )
 
 
@@ -130,19 +181,28 @@ def logout(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
+    """Clear session authentication cookie and record user logout in audit trail.
+
+    Args:
+        response (Response): FastAPI response to delete cookie.
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        dict: Success message.
     """
-    Log user logout event in audit logs and clear HttpOnly cookie.
-    """
-    response.delete_cookie(key="access_token", path="/")
-    audit = AuditLog(
+    response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+
+    audit_entry = AuditLog(
         action="AUTH_LOGOUT",
         user_id=current_user.id,
         user_name=current_user.full_name,
         entity_type="user",
         entity_id=current_user.id,
     )
-    db.add(audit)
+    db.add(audit_entry)
     db.commit()
+
     return {"success": True, "message": "Đăng xuất thành công"}
 
 
@@ -150,17 +210,16 @@ def logout(
 def get_current_user_profile(
     current_user: User = Depends(get_current_user),
 ) -> Any:
-    """
-    Return currently authenticated user details.
-    """
-    permissions = []
-    for role in current_user.roles:
-        if role.permissions and isinstance(role.permissions, list):
-            permissions.extend(role.permissions)
-    if current_user.is_superuser or current_user.role == "ADMIN":
-        permissions = ["*"]
+    """Retrieve full account profile and effective permissions of currently authenticated user.
 
-    has_face = bool(current_user.face_profile and current_user.face_profile.status == "ACTIVE")
+    Args:
+        current_user (User): Authenticated user session.
+
+    Returns:
+        UserProfileResponse: Serialized user profile schema.
+    """
+    permissions = _resolve_user_permissions(current_user)
+    has_face = _has_active_face_registration(current_user)
 
     return UserProfileResponse(
         id=current_user.id,

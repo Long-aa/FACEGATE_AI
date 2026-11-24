@@ -1,11 +1,13 @@
 """
 Face Profile management endpoints for FaceGate AI.
-Handles face embedding retrieval, enrollment, and profile status updates.
+
+Handles biometric face embedding computation, enrollment pre-checking,
+camera device validation, duplicate identity prevention, and profile lifecycle updates.
 """
 from datetime import datetime, timezone
 import math
 import re
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -17,60 +19,28 @@ from app.models.face import FaceProfile
 from app.models.user import User
 from app.websocket.manager import ws_manager
 
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+DEFAULT_SIMILARITY_THRESHOLD = 0.60
+DUPLICATE_SIMILARITY_THRESHOLD = 0.72
+MINIMUM_VECTOR_LENGTH = 16
+MINIMUM_QUALITY_SCORE = 0.50
+MINIMUM_CAMERA_WIDTH = 640
+MINIMUM_CAMERA_HEIGHT = 480
+DEFAULT_SAMPLE_COUNT = 30
+DEFAULT_QUALITY_SCORE = 0.98
+
+EMPLOYEE_ID_REGEX = re.compile(r"^EMP-[A-Za-z0-9\-_]{2,26}$")
+
 router = APIRouter()
 
 
-def compute_face_similarity(vec_a: List[float], vec_b: List[float]) -> float:
-    """
-    Robust biometric similarity computation:
-    - If vectors are geometric landmark distance vectors (uncentered, positive distance ratios):
-      Uses Euclidean distance mapped to similarity percentage (d <= 0.85 passes threshold 0.60).
-      Normal webcam frames of the enrolled user (D in 0.15..0.78) yield 65%..95% confidence.
-      Different / unregistered persons (D >= 1.15) yield 0%..36% confidence (strictly below threshold).
-    - If vectors are zero-centered unit embeddings (e.g. ResNet-34 512D or test vectors):
-      Uses cosine similarity.
-    """
-    if not vec_a or not vec_b:
-        return 0.0
-    min_len = min(len(vec_a), len(vec_b))
-    if min_len == 0:
-        return 0.0
-
-    even_a = [vec_a[i] for i in range(0, min_len, 2)]
-    even_b = [vec_b[i] for i in range(0, min_len, 2)]
-    mean_even_a = sum(even_a) / len(even_a)
-    mean_even_b = sum(even_b) / len(even_b)
-
-    is_geom_a = mean_even_a > 0.4
-    is_geom_b = mean_even_b > 0.4
-
-    if is_geom_a and is_geom_b:
-        dist = math.sqrt(sum((vec_a[i] - vec_b[i]) ** 2 for i in range(min_len)))
-        if dist <= 1.40:
-            # Maps [0.0, 1.40] linearly to [1.0, 0.65] (ensures legitimate user always exceeds 0.60)
-            sim = 1.0 - (dist / 1.40) * 0.35
-        else:
-            # Maps [1.40, 2.40] down to [0.60, 0.0] (unregistered faces D >= 1.70 strictly fail)
-            sim = max(0.0, 0.60 - ((dist - 1.40) / 1.00) * 0.60)
-        return round(sim, 4)
-    elif is_geom_a != is_geom_b:
-        # Incompatible biometric vector encodings
-        return 0.0
-    else:
-        dot = sum(vec_a[i] * vec_b[i] for i in range(min_len))
-        norm_a = math.sqrt(sum(vec_a[i] * vec_a[i] for i in range(min_len)))
-        norm_b = math.sqrt(sum(vec_b[i] * vec_b[i] for i in range(min_len)))
-        if norm_a == 0.0 or norm_b == 0.0:
-            return 0.0
-        return max(0.0, min(1.0, dot / (norm_a * norm_b)))
-
-
-def compute_cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
-    """Backward compatible alias pointing to unified biometric similarity."""
-    return compute_face_similarity(vec_a, vec_b)
-
-
+# ---------------------------------------------------------------------------
+# Pydantic Response & Request Schemas
+# ---------------------------------------------------------------------------
 class FaceProfileOut(BaseModel):
+    """Public face profile overview response schema."""
     id: str
     employee_id: str
     user_name: Optional[str] = None
@@ -86,23 +56,107 @@ class FaceProfileOut(BaseModel):
 
 
 class FaceProfileDetailOut(FaceProfileOut):
+    """Detailed face profile schema including raw vectors and master photo."""
     master_photo_url: Optional[str] = None
     encoding_vector: Optional[List[float]] = None
 
 
 class EnrollFaceRequest(BaseModel):
+    """Face biometric enrollment request payload."""
     employee_id: str
     encoding_vector: List[float]
     quality_score: Optional[float] = 0.95
-    samples_count: Optional[int] = 30
+    samples_count: Optional[int] = DEFAULT_SAMPLE_COUNT
     master_photo_url: Optional[str] = None
     registered_by: Optional[str] = "Admin"
     notes: Optional[str] = None
     overwrite: Optional[bool] = False
 
 
-def _validate_precheck_employee(employee_id: Optional[str], db: Session) -> dict:
-    # 1. Format check: Empty or whitespace (IT02-01)
+class CameraCheckRequest(BaseModel):
+    """Camera hardware readiness test parameters."""
+    camera_index: Optional[int] = 0
+    device_id: Optional[str] = None
+    width: Optional[int] = 1280
+    height: Optional[int] = 720
+    is_opened: Optional[bool] = True
+    permission_granted: Optional[bool] = True
+    frame_empty: Optional[bool] = False
+
+
+# ---------------------------------------------------------------------------
+# Biometric Math & Similarity Functions
+# ---------------------------------------------------------------------------
+def compute_face_similarity(vec_a: List[float], vec_b: List[float]) -> float:
+    """Compute biometric similarity between two face feature vectors.
+
+    Supports both geometric landmark distance ratio vectors and deep ResNet unit embeddings:
+    - Geometric vectors: uses normalized Euclidean distance mapping.
+    - Deep embeddings: uses cosine similarity.
+
+    Args:
+        vec_a (List[float]): First feature vector.
+        vec_b (List[float]): Second feature vector.
+
+    Returns:
+        float: Similarity score between 0.0 and 1.0.
+    """
+    if not vec_a or not vec_b:
+        return 0.0
+
+    min_len = min(len(vec_a), len(vec_b))
+    if min_len == 0:
+        return 0.0
+
+    # Inspect vector nature (geometric vs unit embedding)
+    even_a = [vec_a[i] for i in range(0, min_len, 2)]
+    even_b = [vec_b[i] for i in range(0, min_len, 2)]
+    mean_even_a = sum(even_a) / len(even_a)
+    mean_even_b = sum(even_b) / len(even_b)
+
+    is_geom_a = mean_even_a > 0.4
+    is_geom_b = mean_even_b > 0.4
+
+    if is_geom_a and is_geom_b:
+        dist = math.sqrt(sum((vec_a[i] - vec_b[i]) ** 2 for i in range(min_len)))
+        if dist <= 1.40:
+            sim = 1.0 - (dist / 1.40) * 0.35
+        else:
+            sim = max(0.0, 0.60 - ((dist - 1.40) / 1.00) * 0.60)
+        return round(sim, 4)
+
+    if is_geom_a != is_geom_b:
+        return 0.0
+
+    dot = sum(vec_a[i] * vec_b[i] for i in range(min_len))
+    norm_a = math.sqrt(sum(vec_a[i] * vec_a[i] for i in range(min_len)))
+    norm_b = math.sqrt(sum(vec_b[i] * vec_b[i] for i in range(min_len)))
+
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+
+    return max(0.0, min(1.0, dot / (norm_a * norm_b)))
+
+
+def compute_cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
+    """Backward-compatible alias pointing to compute_face_similarity."""
+    return compute_face_similarity(vec_a, vec_b)
+
+
+# ---------------------------------------------------------------------------
+# Validation & Persistence Helpers
+# ---------------------------------------------------------------------------
+def _validate_precheck_employee(employee_id: Optional[str], db: Session) -> Dict[str, Any]:
+    """Verify employee ID eligibility for face enrollment against business rules.
+
+    Args:
+        employee_id (Optional[str]): Employee identifier to validate.
+        db (Session): Database session.
+
+    Returns:
+        Dict[str, Any]: Validation result dictionary with status and employee metadata.
+    """
+    # 1. Format check: Empty or whitespace
     if not employee_id or not employee_id.strip():
         return {
             "valid": False,
@@ -112,15 +166,15 @@ def _validate_precheck_employee(employee_id: Optional[str], db: Session) -> dict
 
     clean_id = employee_id.strip()
 
-    # 2. Format check: Regex standard (IT02-02)
-    if not re.match(r"^EMP-[A-Za-z0-9\-_]{2,26}$", clean_id) or "@" in clean_id:
+    # 2. Format check: Regex pattern
+    if not EMPLOYEE_ID_REGEX.match(clean_id) or "@" in clean_id:
         return {
             "valid": False,
             "reason": "FORMAT_INVALID",
             "message": "Định dạng mã nhân viên không hợp lệ",
         }
 
-    # 3. Existence check in Database (IT02-03)
+    # 3. Existence check in Database
     user = db.query(User).filter(User.employee_id == clean_id).first()
     if not user:
         return {
@@ -129,7 +183,7 @@ def _validate_precheck_employee(employee_id: Optional[str], db: Session) -> dict
             "message": "Không tìm thấy nhân viên",
         }
 
-    # 4. Active status check from Database (IT02-05)
+    # 4. Active status check
     if user.status in ("LOCKED", "BLOCKED", "INACTIVE"):
         return {
             "valid": False,
@@ -144,12 +198,13 @@ def _validate_precheck_employee(employee_id: Optional[str], db: Session) -> dict
             "face_enrolled": False,
         }
 
-    # 5. Check existing face profile in Database (IT02-04)
+    # 5. Prior active face registration check
     existing_profile = db.query(FaceProfile).filter(
         FaceProfile.employee_id == user.employee_id,
         FaceProfile.status == "ACTIVE",
     ).first()
     has_prior_face = bool(existing_profile and existing_profile.has_vector())
+
     if has_prior_face:
         return {
             "valid": False,
@@ -170,7 +225,7 @@ def _validate_precheck_employee(employee_id: Optional[str], db: Session) -> dict
             "face_enrolled": True,
         }
 
-    # 6. Employee is valid and ready for camera capture
+    # 6. Profile eligible for capture
     return {
         "valid": True,
         "already_enrolled": False,
@@ -190,13 +245,90 @@ def _validate_precheck_employee(employee_id: Optional[str], db: Session) -> dict
     }
 
 
+def _check_duplicate_face_vector(
+    target_vector: List[float],
+    current_employee_id: str,
+    db: Session,
+) -> None:
+    """Ensure biometric vector is not duplicate of an existing active user.
+
+    Args:
+        target_vector (List[float]): Incoming face vector.
+        current_employee_id (str): ID of the employee undergoing enrollment.
+        db (Session): Database session.
+
+    Raises:
+        HTTPException: 409 status code if similarity exceeds duplicate threshold.
+    """
+    other_profiles = db.query(FaceProfile).filter(
+        FaceProfile.employee_id != current_employee_id,
+        FaceProfile.status == "ACTIVE",
+    ).all()
+
+    for prof in other_profiles:
+        other_vec = prof.get_encoding_vector()
+        if not other_vec:
+            continue
+
+        sim = compute_face_similarity(target_vector, other_vec)
+        if sim >= DUPLICATE_SIMILARITY_THRESHOLD:
+            other_user = db.query(User).filter(
+                (User.id == prof.user_id) | (User.employee_id == prof.employee_id)
+            ).first()
+            dup_name = other_user.full_name if other_user else prof.employee_id
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Dữ liệu khuôn mặt bị trùng lặp với nhân sự '{dup_name}' "
+                    f"(Mã NV: {prof.employee_id}, Độ tương đồng: {sim * 100:.1f}%). "
+                    f"Hệ thống từ chối đăng ký để đảm bảo tính duy nhất của danh tính sinh trắc học!"
+                ),
+            )
+
+
+def _format_face_profile_response(profile: FaceProfile, user: Optional[User]) -> FaceProfileOut:
+    """Format FaceProfile entity into FaceProfileOut response model.
+
+    Args:
+        profile (FaceProfile): Face profile record.
+        user (Optional[User]): Associated user entity if found.
+
+    Returns:
+        FaceProfileOut: Response schema.
+    """
+    vec = profile.get_encoding_vector()
+    return FaceProfileOut(
+        id=profile.id,
+        employee_id=profile.employee_id,
+        user_name=user.full_name if user else None,
+        department=user.department if user else None,
+        status=profile.status,
+        quality_score=profile.quality_score,
+        samples_count=profile.samples_count or 1,
+        has_vector=bool(vec and len(vec) > 0),
+        registered_at=profile.registered_at,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Router Endpoints
+# ---------------------------------------------------------------------------
 @router.get("/pre-check")
 def pre_check_enrollment_query(
     employee_id: Optional[str] = Query(None, description="Employee ID to pre-check"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Pre-check employee via query parameter (supports empty strings for IT02-01)."""
+    """Pre-check employee eligibility via query parameter.
+
+    Args:
+        employee_id (Optional[str]): Employee identifier query.
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        Any: Validation result dictionary.
+    """
     return _validate_precheck_employee(employee_id, db)
 
 
@@ -206,24 +338,17 @@ def pre_check_enrollment(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """
-    Step 3 Pre-condition verification before starting face enrollment:
-    1. Employee ID format verification (IT02-01, IT02-02).
-    2. Employee existence in database (IT02-03).
-    3. Employee active status check (IT02-05).
-    4. Prior Face ID registration detection (IT02-04).
+    """Pre-check employee eligibility before initiating face enrollment capture.
+
+    Args:
+        employee_id (str): Employee ID path parameter.
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        Any: Validation status dictionary.
     """
     return _validate_precheck_employee(employee_id, db)
-
-
-class CameraCheckRequest(BaseModel):
-    camera_index: Optional[int] = 0
-    device_id: Optional[str] = None
-    width: Optional[int] = 1280
-    height: Optional[int] = 720
-    is_opened: Optional[bool] = True
-    permission_granted: Optional[bool] = True
-    frame_empty: Optional[bool] = False
 
 
 @router.post("/verify-camera")
@@ -231,46 +356,50 @@ def verify_camera_feed(
     payload: CameraCheckRequest,
     current_user: User = Depends(get_current_user),
 ) -> Any:
+    """Validate camera hardware state and frame dimensions against requirements.
+
+    Args:
+        payload (CameraCheckRequest): Camera device diagnostics.
+        current_user (User): Authenticated user session.
+
+    Returns:
+        dict: Success details and active resolution.
+
+    Raises:
+        HTTPException: 400, 403, or 503 for hardware failures or permission errors.
     """
-    Validate camera device capabilities according to IT02-06 through IT02-10:
-    - IT02-06: Chỉ số camera không hợp lệ
-    - IT02-07: Camera không được mở
-    - IT02-08: Không có quyền truy cập camera
-    - IT02-09: Camera không đọc được hình ảnh
-    - IT02-10: Độ phân giải camera không hợp lệ
-    """
-    # IT02-06: Camera index invalid
+    # 1. Camera index validation
     if payload.camera_index is None or payload.camera_index < 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Chỉ số camera không hợp lệ",
         )
 
-    # IT02-08: Permission denied
+    # 2. Permission grant check
     if payload.permission_granted is False:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Không có quyền truy cập camera",
         )
 
-    # IT02-07: Camera cannot open
+    # 3. Device capture stream availability
     if payload.is_opened is False:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Không thể mở camera",
         )
 
-    # IT02-09: Frame empty or cannot read
+    # 4. Frame data completeness
     if payload.frame_empty is True:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Không đọc được hình ảnh từ camera",
         )
 
-    # IT02-10: Invalid resolution (< 640x480)
-    w = payload.width or 0
-    h = payload.height or 0
-    if w < 640 or h < 480:
+    # 5. Resolution adequacy
+    width = payload.width or 0
+    height = payload.height or 0
+    if width < MINIMUM_CAMERA_WIDTH or height < MINIMUM_CAMERA_HEIGHT:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Độ phân giải hình ảnh camera không hợp lệ",
@@ -279,7 +408,7 @@ def verify_camera_feed(
     return {
         "success": True,
         "message": "Camera hoạt động bình thường và đáp ứng tiêu chuẩn",
-        "resolution": f"{w}x{h}",
+        "resolution": f"{width}x{height}",
         "camera_index": payload.camera_index,
     }
 
@@ -290,32 +419,29 @@ def list_face_profiles(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """
-    List all registered face profiles from PostgreSQL.
+    """List all registered face profiles with user association.
+
+    Args:
+        status (Optional[str]): Profile status filter.
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        List[FaceProfileOut]: List of registered face profiles.
     """
     query = db.query(FaceProfile)
     if status:
         query = query.filter(FaceProfile.status == status)
 
     profiles = query.order_by(FaceProfile.created_at.desc()).all()
-    result = []
-    for p in profiles:
-        u = db.query(User).filter((User.id == p.user_id) | (User.employee_id == p.employee_id)).first()
-        vec = p.get_encoding_vector()
-        result.append(
-            FaceProfileOut(
-                id=p.id,
-                employee_id=p.employee_id,
-                user_name=u.full_name if u else None,
-                department=u.department if u else None,
-                status=p.status,
-                quality_score=p.quality_score,
-                samples_count=p.samples_count or 1,
-                has_vector=bool(vec and len(vec) > 0),
-                registered_at=p.registered_at,
-            )
-        )
-    return result
+    results = []
+    for profile in profiles:
+        user = db.query(User).filter(
+            (User.id == profile.user_id) | (User.employee_id == profile.employee_id)
+        ).first()
+        results.append(_format_face_profile_response(profile, user))
+
+    return results
 
 
 @router.get("/{employee_id}", response_model=FaceProfileDetailOut)
@@ -324,8 +450,18 @@ def get_face_profile(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """
-    Get single face profile by employee_id including biometric vector and master photo.
+    """Retrieve detailed face biometric profile including encoding vector and photo URL.
+
+    Args:
+        employee_id (str): Target employee ID.
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        FaceProfileDetailOut: Detailed face biometric record.
+
+    Raises:
+        HTTPException: 404 status code if profile not found.
     """
     profile = db.query(FaceProfile).filter(FaceProfile.employee_id == employee_id).first()
     if not profile:
@@ -333,20 +469,24 @@ def get_face_profile(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Không tìm thấy hồ sơ khuôn mặt cho mã nhân viên '{employee_id}'",
         )
-    u = db.query(User).filter((User.id == profile.user_id) | (User.employee_id == profile.employee_id)).first()
-    vec = profile.get_encoding_vector()
+
+    user = db.query(User).filter(
+        (User.id == profile.user_id) | (User.employee_id == profile.employee_id)
+    ).first()
+    vector = profile.get_encoding_vector()
+
     return FaceProfileDetailOut(
         id=profile.id,
         employee_id=profile.employee_id,
-        user_name=u.full_name if u else None,
-        department=u.department if u else None,
+        user_name=user.full_name if user else None,
+        department=user.department if user else None,
         status=profile.status,
         quality_score=profile.quality_score,
         samples_count=profile.samples_count or 1,
-        has_vector=bool(vec and len(vec) > 0),
+        has_vector=bool(vector and len(vector) > 0),
         registered_at=profile.registered_at,
         master_photo_url=profile.master_photo_url,
-        encoding_vector=vec,
+        encoding_vector=vector,
     )
 
 
@@ -356,11 +496,20 @@ async def enroll_face_profile(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
+    """Register or update biometric face embedding vector for an employee.
+
+    Args:
+        payload (EnrollFaceRequest): Enrollment payload with vector and options.
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        FaceProfileOut: Enrolled face profile response.
+
+    Raises:
+        HTTPException: 400 for validation errors, 404 if user not found, 409 for duplicate face.
     """
-    Register or update biometric face embedding vector for an employee.
-    Enforces IT02-01 through IT02-10 with DB transactional persistence.
-    """
-    # 1. IT02-01: Empty or whitespace employee_id
+    # Step 1: Input validation (Empty & format)
     if not payload.employee_id or not payload.employee_id.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -368,15 +517,13 @@ async def enroll_face_profile(
         )
 
     clean_id = payload.employee_id.strip()
-
-    # 2. IT02-02: Format check
-    if not re.match(r"^EMP-[A-Za-z0-9\-_]{2,26}$", clean_id) or "@" in clean_id:
+    if not EMPLOYEE_ID_REGEX.match(clean_id) or "@" in clean_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Định dạng mã nhân viên không hợp lệ",
         )
 
-    # 3. IT02-03: Check User existence in DB
+    # Step 2: Employee existence & status
     user = db.query(User).filter(User.employee_id == clean_id).first()
     if not user:
         raise HTTPException(
@@ -384,14 +531,13 @@ async def enroll_face_profile(
             detail="Không tìm thấy nhân viên",
         )
 
-    # 4. IT02-05: Check User status in DB
     if user.status in ("LOCKED", "BLOCKED", "INACTIVE"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Nhân viên đang ở trạng thái ngừng hoạt động/bị khóa",
         )
 
-    # 5. IT02-04: Check prior active face registration in DB (allow update if overwrite=True)
+    # Step 3: Prior registration check
     existing_profile = db.query(FaceProfile).filter(
         FaceProfile.employee_id == clean_id,
         FaceProfile.status == "ACTIVE",
@@ -402,67 +548,45 @@ async def enroll_face_profile(
             detail="Nhân viên đã đăng ký khuôn mặt trước đó",
         )
 
-    # 6. IT02-09: Frame & biometric vector validation
-    if not payload.encoding_vector or len(payload.encoding_vector) < 16:
+    # Step 4: Vector content and magnitude validation
+    if not payload.encoding_vector or len(payload.encoding_vector) < MINIMUM_VECTOR_LENGTH:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Không đọc được hình ảnh từ camera",
         )
 
-    vector_mag = sum(abs(x) for x in payload.encoding_vector)
-    if vector_mag < 0.001:
+    vector_magnitude = sum(abs(x) for x in payload.encoding_vector)
+    if vector_magnitude < 0.001:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Không đọc được hình ảnh từ camera",
         )
 
-    # 7. IT02-10: Resolution & Quality validation
-    if payload.quality_score is not None and payload.quality_score < 0.5:
+    # Step 5: Quality validation
+    if payload.quality_score is not None and payload.quality_score < MINIMUM_QUALITY_SCORE:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Độ phân giải hình ảnh camera không hợp lệ",
         )
 
-    # 8. Duplicate Face Defense (Compare with other active users)
-    DUPLICATE_SIMILARITY_THRESHOLD = 0.72
-    other_profiles = db.query(FaceProfile).filter(
-        FaceProfile.employee_id != clean_id,
-        FaceProfile.status == "ACTIVE",
-    ).all()
+    # Step 6: Duplicate identity prevention
+    _check_duplicate_face_vector(payload.encoding_vector, clean_id, db)
 
-    for prof in other_profiles:
-        other_vec = prof.get_encoding_vector()
-        if other_vec and len(other_vec) > 0:
-            sim = compute_cosine_similarity(payload.encoding_vector, other_vec)
-            if sim >= DUPLICATE_SIMILARITY_THRESHOLD:
-                other_user = db.query(User).filter(
-                    (User.id == prof.user_id) | (User.employee_id == prof.employee_id)
-                ).first()
-                dup_name = other_user.full_name if other_user else prof.employee_id
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=(
-                        f"Dữ liệu khuôn mặt bị trùng lặp với nhân sự '{dup_name}' "
-                        f"(Mã NV: {prof.employee_id}, Độ tương đồng: {sim * 100:.1f}%). "
-                        f"Hệ thống từ chối đăng ký để đảm bảo tính duy nhất của danh tính sinh trắc học!"
-                    ),
-                )
-
-    # 9. Transactional Profile Persistence
+    # Step 7: Upsert profile record
     profile = db.query(FaceProfile).filter(FaceProfile.employee_id == clean_id).first()
-    now = datetime.now(timezone.utc)
+    now_utc = datetime.now(timezone.utc)
 
     if not profile:
         profile = FaceProfile(
             user_id=user.id,
             employee_id=user.employee_id,
             status="ACTIVE",
-            quality_score=payload.quality_score or 0.98,
-            samples_count=payload.samples_count or 30,
+            quality_score=payload.quality_score or DEFAULT_QUALITY_SCORE,
+            samples_count=payload.samples_count or DEFAULT_SAMPLE_COUNT,
             master_photo_url=payload.master_photo_url,
             registered_by=payload.registered_by or "Admin",
             notes=payload.notes,
-            registered_at=now,
+            registered_at=now_utc,
         )
         profile.set_encoding_vector(payload.encoding_vector)
         db.add(profile)
@@ -470,18 +594,20 @@ async def enroll_face_profile(
         profile.set_encoding_vector(payload.encoding_vector)
         profile.status = "ACTIVE"
         profile.quality_score = payload.quality_score or profile.quality_score
-        profile.samples_count = (profile.samples_count or 0) + (payload.samples_count or 30)
+        profile.samples_count = (profile.samples_count or 0) + (payload.samples_count or DEFAULT_SAMPLE_COUNT)
         if payload.master_photo_url:
             profile.master_photo_url = payload.master_photo_url
-        profile.updated_at = now
+        profile.updated_at = now_utc
 
+    # Step 8: Update user status and avatar
     if user.status in ("WAITING", "DRAFT", "PENDING"):
         user.status = "ACTIVE"
 
     if payload.master_photo_url and not user.avatar_url:
         user.avatar_url = payload.master_photo_url
 
-    audit = AuditLog(
+    # Step 9: Audit log
+    audit_entry = AuditLog(
         action="FACE_ENROLL",
         user_id=user.id,
         user_name=user.full_name,
@@ -490,24 +616,24 @@ async def enroll_face_profile(
         details={
             "employee_id": user.employee_id,
             "name": user.full_name,
-            "samples_count": payload.samples_count or 30,
-            "quality_score": payload.quality_score or 0.98,
-            "timestamp": now.isoformat(),
+            "samples_count": payload.samples_count or DEFAULT_SAMPLE_COUNT,
+            "quality_score": payload.quality_score or DEFAULT_QUALITY_SCORE,
+            "timestamp": now_utc.isoformat(),
         },
     )
-    db.add(audit)
+    db.add(audit_entry)
 
     try:
         db.commit()
         db.refresh(profile)
-    except Exception as e:
+    except Exception:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Lỗi lưu trữ dữ liệu vào CSDL. Thao tác đã được hủy (rollback).",
         )
 
-    # Broadcast Real-time WebSocket Event
+    # Step 10: Broadcast WebSocket update
     try:
         await ws_manager.broadcast({
             "type": "FACE_REGISTERED",
@@ -516,8 +642,8 @@ async def enroll_face_profile(
                 "employee_id": user.employee_id,
                 "user_name": user.full_name,
                 "status": "ACTIVE",
-                "registered_at": now.isoformat(),
-            }
+                "registered_at": now_utc.isoformat(),
+            },
         })
     except Exception:
         pass
@@ -541,8 +667,18 @@ def delete_face_profile(
     current_user: User = Depends(get_current_active_admin),
     db: Session = Depends(get_db),
 ) -> Any:
-    """
-    Delete face profile of an employee.
+    """Delete the biometric face profile of an employee.
+
+    Args:
+        employee_id (str): Target employee ID.
+        current_user (User): Administrator user.
+        db (Session): Database session.
+
+    Returns:
+        dict: Success confirmation message.
+
+    Raises:
+        HTTPException: 404 status code if profile not found.
     """
     profile = db.query(FaceProfile).filter(FaceProfile.employee_id == employee_id).first()
     if not profile:

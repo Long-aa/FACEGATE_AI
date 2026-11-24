@@ -1,12 +1,16 @@
 """
 User management endpoints for FaceGate AI.
-Provides full CRUD, searching, filtering, status toggling, and access history directly from PostgreSQL.
+Provides complete user CRUD, searching, filtering, role assignment,
+door access permission synchronization, status toggling, and access telemetry history.
 """
+from __future__ import annotations
+
 from datetime import datetime, timezone
 import math
 import re
-from typing import Any, Optional
+from typing import Any, List, Optional
 import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -31,13 +35,40 @@ from app.schemas.common import (
 
 router = APIRouter()
 
+# ─────────────────────────────────────────────────────────────────────────────
+# CONSTANTS & CONFIGURATION
+# ─────────────────────────────────────────────────────────────────────────────
 
-def _to_user_out(user: User) -> UserOut:
+MIN_FULL_NAME_LENGTH: int = 2
+DEFAULT_PAGE_SIZE: int = 5
+MAX_PAGE_SIZE: int = 100
+ROOT_ADMIN_EMPLOYEE_ID: str = "EMP-0001"
+VALID_USER_STATUSES: tuple[str, ...] = ("ACTIVE", "WAITING", "DRAFT", "LOCKED", "INACTIVE", "BLOCKED")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# HELPER & SERIALIZATION FUNCTIONS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _format_user_response(user: User) -> UserOut:
+    """
+    Transform a User ORM instance into the standardized UserOut schema.
+
+    Args:
+        user (User): Database User entity.
+
+    Returns:
+        UserOut: Validated Pydantic output model.
+    """
     has_face = bool(user.face_profile and user.face_profile.status == "ACTIVE")
     reg_date = user.created_at.strftime("%d/%m/%Y") if user.created_at else ""
-    access_areas = []
+
+    access_areas: List[str] = []
     if user.access_rules:
         access_areas = [r.door.name for r in user.access_rules if r.door and r.is_active]
+
+    avatar = user.avatar_url or (user.face_profile.master_photo_url if user.face_profile else None)
+
     return UserOut(
         id=user.id,
         employee_id=user.employee_id,
@@ -49,7 +80,7 @@ def _to_user_out(user: User) -> UserOut:
         role=user.role,
         status=user.status,
         card_number=user.card_number,
-        avatar_url=user.avatar_url or (user.face_profile.master_photo_url if user.face_profile else None),
+        avatar_url=avatar,
         access_areas=access_areas,
         has_face_profile=has_face,
         face_status="ok" if has_face else "missing",
@@ -59,59 +90,134 @@ def _to_user_out(user: User) -> UserOut:
     )
 
 
+def _sync_user_access_areas(
+    user: User,
+    access_areas: List[str],
+    db: Session,
+    replace_existing: bool = True,
+) -> None:
+    """
+    Synchronize user access permissions across designated doors.
+
+    Args:
+        user (User): The target user entity.
+        access_areas (List[str]): List of door names, door IDs or codes.
+        db (Session): Database session.
+        replace_existing (bool): If True, clear old rules prior to synchronization.
+    """
+    if replace_existing:
+        db.query(AccessRule).filter(AccessRule.user_id == user.id).delete(synchronize_session=False)
+
+    if not access_areas:
+        return
+
+    all_doors = db.query(Door).all()
+
+    for area_name in access_areas:
+        name_clean = area_name.strip()
+        matched_door = next(
+            (
+                d for d in all_doors
+                if d.name.strip().lower() == name_clean.lower()
+                or d.id == name_clean
+                or d.door_code.strip().lower() == name_clean.lower()
+            ),
+            None,
+        )
+
+        if not matched_door:
+            door_code = f"D-{len(all_doors) + 1:03d}"
+            matched_door = Door(
+                door_code=door_code,
+                name=name_clean,
+                location="Khu vực tòa nhà",
+                door_type="entrance",
+                status="Online",
+                lock_status="Locked",
+            )
+            db.add(matched_door)
+            db.flush()
+            all_doors.append(matched_door)
+
+        rule = AccessRule(
+            name=f"Quyền {matched_door.name} - {user.full_name}",
+            user_id=user.id,
+            door_id=matched_door.id,
+            start_time="00:00:00",
+            end_time="23:59:59",
+            allowed_days=[1, 2, 3, 4, 5, 6, 7],
+            is_active=True,
+        )
+        db.add(rule)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# USER API ROUTES
+# ─────────────────────────────────────────────────────────────────────────────
+
 @router.get("", response_model=UserListResponse)
 def list_users(
-    q: Optional[str] = Query(None, description="Search by name, employee ID, or email"),
-    department: Optional[str] = Query(None, description="Filter by department"),
+    q: Optional[str] = Query(None, description="Search keyword in name, employee ID, or email"),
+    department: Optional[str] = Query(None, description="Filter by department name"),
     status: Optional[str] = Query(None, description="Filter by status (ACTIVE, WAITING, DRAFT, LOCKED)"),
-    page: int = Query(1, ge=1),
-    limit: int = Query(5, ge=1, le=100),
+    page: int = Query(1, ge=1, description="Page number"),
+    limit: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="Items per page"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    List users with search, department/status filtering, and pagination.
+    Retrieve paginated user list with search and multi-criteria filters.
+
+    Args:
+        q (Optional[str]): Keyword query.
+        department (Optional[str]): Department filter.
+        status (Optional[str]): User account status.
+        page (int): Page index (1-based).
+        limit (int): Number of records per page.
+        current_user (User): Current authenticated operator.
+        db (Session): Database session.
+
+    Returns:
+        UserListResponse: Paginated user items and total counter.
     """
     query = db.query(User).filter(User.is_deleted == False)
 
-    if q:
-        search_str = f"%{q.strip()}%"
+    if q and q.strip():
+        search_pattern = f"%{q.strip()}%"
         query = query.filter(
             or_(
-                User.full_name.ilike(search_str),
-                User.employee_id.ilike(search_str),
-                User.email.ilike(search_str),
+                User.full_name.ilike(search_pattern),
+                User.employee_id.ilike(search_pattern),
+                User.email.ilike(search_pattern),
             )
         )
 
-    if department:
+    if department and department.strip():
+        dept_pattern = f"%{department.strip()}%"
         query = query.filter(
             or_(
                 User.department == department,
-                User.department.ilike(f"%{department.strip()}%"),
+                User.department.ilike(dept_pattern),
             )
         )
 
-    if status:
-        query = query.filter(User.status == status)
+    if status and status.strip():
+        query = query.filter(User.status == status.strip())
 
-    total = query.count()
-    users = (
+    total_count = query.count()
+    user_items = (
         query.order_by(User.created_at.desc())
         .offset((page - 1) * limit)
         .limit(limit)
         .all()
     )
 
-    items = [_to_user_out(u) for u in users]
-    total_pages = math.ceil(total / limit) if total > 0 else 1
-
     return UserListResponse(
-        items=items,
-        total=total,
+        items=[_format_user_response(u) for u in user_items],
+        total=total_count,
         page=page,
         limit=limit,
-        total_pages=total_pages,
+        total_pages=math.ceil(total_count / limit) if total_count > 0 else 1,
     )
 
 
@@ -122,142 +228,124 @@ async def create_user(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Create a new user/employee in the database following E2E Step 1 & Step 2.
+    Register a new employee/user record in the system.
+
+    Args:
+        payload (UserCreate): Input data for user registration.
+        current_user (User): Admin executing the creation.
+        db (Session): Database session.
+
+    Returns:
+        UserOut: Formatted response of the created user.
+
+    Raises:
+        HTTPException: If input validation fails or duplicates exist.
     """
-    # 1. Validate full_name
-    if not payload.full_name or len(payload.full_name.strip()) < 2:
+    # 1. Validation: Full name length check
+    cleaned_name = payload.full_name.strip()
+    if len(cleaned_name) < MIN_FULL_NAME_LENGTH:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Họ và tên người dùng phải có ít nhất 2 ký tự.",
         )
 
-    # 2. Check / Generate employee_id according to rules
-    employee_id = payload.employee_id.strip() if payload.employee_id else None
-    if not employee_id:
-        # Auto generate EMP-XXXX with no collision
+    # 2. Validation: Email format and uniqueness check
+    cleaned_email = payload.email.strip() if payload.email and payload.email.strip() else None
+    if cleaned_email:
+        email_pattern = r"^[\w\.\+\-]+@[\w\-]+\.[a-zA-Z]{2,}$"
+        if not re.match(email_pattern, cleaned_email):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Email '{cleaned_email}' không đúng định dạng.",
+            )
+        if db.query(User).filter(User.email == cleaned_email).first():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Email '{cleaned_email}' đã được sử dụng.",
+            )
+
+    # 3. Validation: Auto-generate or check Employee ID
+    if payload.employee_id and payload.employee_id.strip():
+        final_emp_id = payload.employee_id.strip().upper()
+        if db.query(User).filter(User.employee_id == final_emp_id).first():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Mã nhân viên '{final_emp_id}' đã tồn tại.",
+            )
+    else:
         max_num = 1000
         existing_emp_ids = db.query(User.employee_id).filter(User.employee_id.like("EMP-%")).all()
         for (eid,) in existing_emp_ids:
-            m = re.match(r"^EMP-(\d+)$", eid)
-            if m:
-                num = int(m.group(1))
-                if num > max_num:
-                    max_num = num
-        employee_id = f"EMP-{max_num + 1:04d}"
-    else:
-        # Validate format
-        if not re.match(r"^[A-Za-z0-9\-_]{3,30}$", employee_id):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Mã nhân viên '{employee_id}' không đúng định dạng quy chuẩn (3-30 ký tự gồm chữ cái, số, gạch nối hoặc gạch dưới).",
-            )
-        # Check duplicate employee_id
-        if db.query(User).filter(User.employee_id == employee_id, User.is_deleted == False).first():
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Mã nhân viên '{employee_id}' đã tồn tại trong hệ thống.",
-            )
+            match = re.match(r"^EMP-(\d+)$", eid)
+            if match:
+                val = int(match.group(1))
+                if val > max_num:
+                    max_num = val
+        final_emp_id = f"EMP-{max_num + 1:04d}"
 
-    # 3. Check / Validate email
-    email = payload.email.strip() if payload.email else None
-    if email:
-        email_pattern = r"^[\w\.\+\-]+@[\w\-]+\.[a-zA-Z]{2,}$"
-        if not re.match(email_pattern, email):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Email '{email}' không đúng định dạng.",
-            )
-        if db.query(User).filter(User.email == email, User.is_deleted == False).first():
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Email '{email}' đã được sử dụng bởi người dùng khác.",
-            )
+    # 4. Hash password if supplied
+    hashed_pw = get_password_hash(payload.password) if payload.password else None
 
-    # 4. Check phone if provided
-    phone = payload.phone.strip() if payload.phone else None
-    if phone:
-        if not re.match(r"^\+?[0-9\s\.\-]{8,20}$", phone):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Số điện thoại '{phone}' không hợp lệ.",
-            )
-
-    hashed_pw = get_password_hash(payload.password) if payload.password else get_password_hash("Password@123")
-
-    # Ready for Face ID -> default WAITING if not specified
-    user_status = payload.status if payload.status in ("ACTIVE", "WAITING", "DRAFT", "LOCKED") else "WAITING"
-
-    user = User(
-        employee_id=employee_id,
-        full_name=payload.full_name.strip(),
-        email=email,
-        phone=phone,
-        department=payload.department.strip() if payload.department else "Khối Kỹ thuật & R&D",
-        position=payload.position.strip() if payload.position else "Nhân viên",
+    # 5. Persist User entity
+    new_user = User(
+        employee_id=final_emp_id,
+        full_name=cleaned_name,
+        email=cleaned_email,
+        phone=payload.phone.strip() if payload.phone else None,
+        department=payload.department.strip() if payload.department else None,
+        position=payload.position.strip() if payload.position else None,
         role=payload.role or "STAFF",
-        status=user_status,
-        card_number=payload.card_number,
+        status=payload.status or "WAITING",
+        card_number=payload.card_number.strip() if payload.card_number else None,
         avatar_url=payload.avatar_url,
         hashed_password=hashed_pw,
     )
 
     role_record = db.query(Role).filter(Role.code == (payload.role or "STAFF")).first()
     if role_record:
-        user.roles.append(role_record)
+        new_user.roles.append(role_record)
 
-    db.add(user)
+    db.add(new_user)
     db.flush()
 
-    # Step 2: Access Control Mapping - create AccessRule for each assigned door
-    if payload.access_areas and len(payload.access_areas) > 0:
-        all_doors = db.query(Door).all()
-        for area_name in payload.access_areas:
-            matched_door = next((d for d in all_doors if d.name == area_name or d.id == area_name or d.door_code == area_name), None)
-            if matched_door:
-                rule = AccessRule(
-                    name=f"Quyền {matched_door.name} - {user.full_name}",
-                    user_id=user.id,
-                    door_id=matched_door.id,
-                    start_time="00:00:00",
-                    end_time="23:59:59",
-                    allowed_days=[1, 2, 3, 4, 5, 6, 7],
-                    is_active=True,
-                )
-                db.add(rule)
+    # 6. Synchronize assigned access areas
+    if payload.access_areas:
+        _sync_user_access_areas(new_user, payload.access_areas, db, replace_existing=False)
 
+    # 7. Audit log & Commit
     audit = AuditLog(
         action="USER_CREATE",
         user_id=current_user.id,
         user_name=current_user.full_name,
         entity_type="user",
-        entity_id=user.id,
+        entity_id=new_user.id,
         details={
-            "employee_id": user.employee_id,
-            "name": user.full_name,
-            "status": user.status,
-            "has_avatar": bool(user.avatar_url),
+            "employee_id": new_user.employee_id,
+            "name": new_user.full_name,
+            "status": new_user.status,
+            "has_avatar": bool(new_user.avatar_url),
             "access_areas": payload.access_areas or [],
         },
     )
     db.add(audit)
     db.commit()
-    db.refresh(user)
+    db.refresh(new_user)
 
-    # Real-time WebSocket Broadcast
+    # 8. Broadcast WebSocket Event
     try:
         await ws_manager.broadcast({
             "type": "USER_CREATED",
             "data": {
-                "id": user.id,
-                "employee_id": user.employee_id,
-                "full_name": user.full_name,
-                "status": user.status,
+                "id": new_user.id,
+                "employee_id": new_user.employee_id,
+                "full_name": new_user.full_name,
+                "status": new_user.status,
             }
         })
     except Exception:
         pass
 
-    return _to_user_out(user)
+    return _format_user_response(new_user)
 
 
 @router.get("/next-employee-id")
@@ -266,16 +354,24 @@ def get_next_employee_id(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Generate next available employee ID in format EMP-xxxx (read-only auto ID).
+    Generate the next recommended employee ID in standardized EMP-xxxx format.
+
+    Args:
+        current_user (User): Current user session.
+        db (Session): Database session.
+
+    Returns:
+        Dict[str, Any]: Generated next employee ID and format hint.
     """
     max_num = 1000
     existing_emp_ids = db.query(User.employee_id).filter(User.employee_id.like("EMP-%")).all()
     for (eid,) in existing_emp_ids:
-        m = re.match(r"^EMP-(\d+)$", eid)
-        if m:
-            num = int(m.group(1))
+        match = re.match(r"^EMP-(\d+)$", eid)
+        if match:
+            num = int(match.group(1))
             if num > max_num:
                 max_num = num
+
     next_id = f"EMP-{max_num + 1:04d}"
     return {"employee_id": next_id, "locked": True, "format": "EMP-xxxx"}
 
@@ -287,18 +383,31 @@ def get_user_detail(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Get detailed information of a single user.
+    Retrieve single user details by ID or Employee Code.
+
+    Args:
+        user_id (str): User UUID or Employee ID.
+        current_user (User): Current user session.
+        db (Session): Database session.
+
+    Returns:
+        UserOut: Detailed user record.
+
+    Raises:
+        HTTPException: If user not found.
     """
     user = db.query(User).filter(
         (User.id == user_id) | (User.employee_id == user_id),
         User.is_deleted == False,
     ).first()
+
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Không tìm thấy người dùng",
         )
-    return _to_user_out(user)
+
+    return _format_user_response(user)
 
 
 @router.put("/{user_id}", response_model=UserOut)
@@ -309,12 +418,22 @@ async def update_user(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Update user information, access areas, and avatar.
+    Update user profile attributes, assigned roles, and door access permissions.
+
+    Args:
+        user_id (str): User ID or employee ID to update.
+        payload (UserUpdate): Update payload fields.
+        current_user (User): Admin performing update.
+        db (Session): Database session.
+
+    Returns:
+        UserOut: Updated user profile.
     """
     user = db.query(User).filter(
         (User.id == user_id) | (User.employee_id == user_id),
         User.is_deleted == False,
     ).first()
+
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -323,7 +442,7 @@ async def update_user(
 
     if "full_name" in payload.model_fields_set and payload.full_name is not None:
         cleaned_name = payload.full_name.strip()
-        if len(cleaned_name) < 2:
+        if len(cleaned_name) < MIN_FULL_NAME_LENGTH:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Họ và tên người dùng phải có ít nhất 2 ký tự.",
@@ -336,7 +455,7 @@ async def update_user(
             email_pattern = r"^[\w\.\+\-]+@[\w\-]+\.[a-zA-Z]{2,}$"
             if not re.match(email_pattern, email):
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Email '{email}' không đúng định dạng.")
-            dup = db.query(User).filter(User.email == email, User.id != user.id, User.is_deleted == False).first()
+            dup = db.query(User).filter(User.email == email, User.id != user.id).first()
             if dup:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Email '{email}' đã được sử dụng.")
         user.email = email
@@ -357,8 +476,7 @@ async def update_user(
             user.roles = [role_record]
 
     if "status" in payload.model_fields_set and payload.status is not None:
-        valid_statuses = ("ACTIVE", "WAITING", "DRAFT", "LOCKED", "INACTIVE", "BLOCKED")
-        if payload.status in valid_statuses:
+        if payload.status in VALID_USER_STATUSES:
             user.status = payload.status
 
     if "card_number" in payload.model_fields_set:
@@ -373,38 +491,8 @@ async def update_user(
     if payload.password:
         user.hashed_password = get_password_hash(payload.password)
 
-    # Sync access areas into access_rules
     if payload.access_areas is not None:
-        db.query(AccessRule).filter(AccessRule.user_id == user.id).delete(synchronize_session=False)
-        all_doors = db.query(Door).all()
-        for area_name in payload.access_areas:
-            name_clean = area_name.strip()
-            matched_door = next((d for d in all_doors if d.name.strip().lower() == name_clean.lower() or d.id == name_clean or d.door_code.strip().lower() == name_clean.lower()), None)
-            if not matched_door:
-                # Auto-register new door if not exists
-                door_code = f"D-{len(all_doors) + 1:03d}"
-                matched_door = Door(
-                    door_code=door_code,
-                    name=name_clean,
-                    location="Khu vực tòa nhà",
-                    door_type="entrance",
-                    status="Online",
-                    lock_status="Locked",
-                )
-                db.add(matched_door)
-                db.flush()
-                all_doors.append(matched_door)
-
-            rule = AccessRule(
-                name=f"Quyền {matched_door.name} - {user.full_name}",
-                user_id=user.id,
-                door_id=matched_door.id,
-                start_time="00:00:00",
-                end_time="23:59:59",
-                allowed_days=[1, 2, 3, 4, 5, 6, 7],
-                is_active=True,
-            )
-            db.add(rule)
+        _sync_user_access_areas(user, payload.access_areas, db, replace_existing=True)
 
     user.updated_at = datetime.now(timezone.utc)
 
@@ -421,11 +509,11 @@ async def update_user(
     try:
         db.commit()
         db.refresh(user)
-    except Exception as e:
+    except Exception as exc:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Lỗi khi lưu thông tin người dùng vào CSDL: {str(e)}",
+            detail=f"Lỗi khi lưu thông tin người dùng vào CSDL: {str(exc)}",
         )
 
     try:
@@ -441,7 +529,7 @@ async def update_user(
     except Exception:
         pass
 
-    return _to_user_out(user)
+    return _format_user_response(user)
 
 
 @router.put("/{user_id}/status", response_model=UserOut)
@@ -452,12 +540,22 @@ def update_user_status(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Update status of user (e.g. ACTIVE -> LOCKED, or LOCKED -> ACTIVE).
+    Toggle or update the active status of a user account.
+
+    Args:
+        user_id (str): Target user identifier.
+        payload (UserStatusUpdate): New status value.
+        current_user (User): Admin performing update.
+        db (Session): Database session.
+
+    Returns:
+        UserOut: Updated user profile.
     """
     user = db.query(User).filter(
         (User.id == user_id) | (User.employee_id == user_id),
         User.is_deleted == False,
     ).first()
+
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -479,7 +577,7 @@ def update_user_status(
     db.commit()
     db.refresh(user)
 
-    return _to_user_out(user)
+    return _format_user_response(user)
 
 
 @router.delete("/{user_id}")
@@ -489,29 +587,31 @@ async def delete_user(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Delete a user from PostgreSQL database:
-    1. Check authorization and prevent deletion of root admin (EMP-0001, is_superuser).
-    2. Explicitly remove associated FaceProfile biometric records.
-    3. Remove user-specific AccessRules.
-    4. Disconnect user_id on AccessLogs to maintain security audit history.
-    5. Write AuditLog entry.
-    6. Delete User entity.
-    7. Broadcast real-time WebSocket event USER_DELETED.
+    Soft-delete a user and safely clean up biometric and permission associations.
+
+    Args:
+        user_id (str): User identifier to delete.
+        current_user (User): Admin performing deletion.
+        db (Session): Database session.
+
+    Returns:
+        Dict[str, Any]: Confirmation message and deleted entity metadata.
     """
     user = db.query(User).filter(
         (User.id == user_id) | (User.employee_id == user_id),
         User.is_deleted == False,
     ).first()
+
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Không tìm thấy người dùng",
         )
 
-    if user.is_superuser or user.employee_id == "EMP-0001":
+    if user.is_superuser or user.employee_id == ROOT_ADMIN_EMPLOYEE_ID:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Không thể xóa tài khoản Quản trị viên tối cao (EMP-0001) của hệ thống",
+            detail=f"Không thể xóa tài khoản Quản trị viên tối cao ({ROOT_ADMIN_EMPLOYEE_ID}) của hệ thống",
         )
 
     user_full_name = user.full_name
@@ -528,7 +628,7 @@ async def delete_user(
         AccessRule.user_id == user_uuid
     ).delete(synchronize_session=False)
 
-    # 3. Disconnect user_id on AccessLogs to maintain history without foreign key conflicts
+    # 3. Disconnect user_id on AccessLogs to maintain history
     db.query(AccessLog).filter(
         (AccessLog.user_id == user_uuid) | (AccessLog.employee_id == employee_code)
     ).update({"user_id": None}, synchronize_session=False)
@@ -549,7 +649,7 @@ async def delete_user(
     )
     db.add(audit)
 
-    # 5. Soft Delete User (preserve data integrity and free unique email & employee_id for reuse)
+    # 5. Soft Delete User
     user.is_deleted = True
     user.status = "DELETED"
     if user.email:
@@ -581,17 +681,27 @@ async def delete_user(
 @router.get("/{user_id}/access-history")
 def get_user_access_history(
     user_id: str,
-    limit: int = 10,
+    limit: int = Query(10, ge=1, le=50, description="Max history logs to return"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Get recent access history for a specific user from database.
+    Retrieve access history for a specific user from database logs.
+
+    Args:
+        user_id (str): User identifier.
+        limit (int): Maximum history items.
+        current_user (User): Current user session.
+        db (Session): Database session.
+
+    Returns:
+        List[Dict[str, Any]]: List of historical access entries.
     """
     user = db.query(User).filter(
         (User.id == user_id) | (User.employee_id == user_id),
         User.is_deleted == False,
     ).first()
+
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

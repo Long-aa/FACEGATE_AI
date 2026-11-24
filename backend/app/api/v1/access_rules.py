@@ -2,7 +2,10 @@
 Access rules management endpoints for FaceGate AI.
 Allows defining time-based and department-based access control policies per door.
 """
+from __future__ import annotations
+
 from typing import Any, List, Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
@@ -20,8 +23,29 @@ from app.schemas.common import (
 
 router = APIRouter()
 
+# ─────────────────────────────────────────────────────────────────────────────
+# CONSTANTS
+# ─────────────────────────────────────────────────────────────────────────────
 
-def _to_rule_out(rule: AccessRule) -> AccessRuleOut:
+DEFAULT_START_TIME: str = "00:00:00"
+DEFAULT_END_TIME: str = "23:59:59"
+ALL_DAYS_OF_WEEK: list[int] = [1, 2, 3, 4, 5, 6, 7]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SERIALIZATION HELPER
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _format_access_rule_response(rule: AccessRule) -> AccessRuleOut:
+    """
+    Format an AccessRule ORM instance into the AccessRuleOut response schema.
+
+    Args:
+        rule (AccessRule): Database access rule entity.
+
+    Returns:
+        AccessRuleOut: Validated output model.
+    """
     return AccessRuleOut(
         id=str(rule.id),
         name=str(rule.name),
@@ -31,36 +55,56 @@ def _to_rule_out(rule: AccessRule) -> AccessRuleOut:
         user_id=str(rule.user_id) if rule.user_id else None,
         user_name=getattr(rule.user, "full_name", None) if rule.user else None,
         department=str(rule.department) if rule.department else None,
-        start_time=str(rule.start_time or "00:00:00"),
-        end_time=str(rule.end_time or "23:59:59"),
-        allowed_days=list(rule.allowed_days) if isinstance(rule.allowed_days, (list, tuple)) else [1, 2, 3, 4, 5, 6, 7],
+        start_time=str(rule.start_time or DEFAULT_START_TIME),
+        end_time=str(rule.end_time or DEFAULT_END_TIME),
+        allowed_days=list(rule.allowed_days) if isinstance(rule.allowed_days, (list, tuple)) else ALL_DAYS_OF_WEEK,
         is_active=bool(rule.is_active),
         created_at=rule.created_at,
         updated_at=rule.updated_at,
     )
 
 
+_to_rule_out = _format_access_rule_response
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# API ROUTES
+# ─────────────────────────────────────────────────────────────────────────────
+
 @router.get("", response_model=List[AccessRuleOut])
 def list_access_rules(
-    door_id: Optional[str] = Query(None, description="Filter by door ID"),
-    department: Optional[str] = Query(None, description="Filter by department"),
-    is_active: Optional[bool] = Query(None, description="Filter by active status"),
+    door_id: Optional[str] = Query(None, description="Filter rules by specific door ID"),
+    department: Optional[str] = Query(None, description="Filter rules by department name"),
+    is_active: Optional[bool] = Query(None, description="Filter rules by active state"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    List all access rules with optional filters.
+    Retrieve all access control rules matching optional filter parameters.
+
+    Args:
+        door_id (Optional[str]): Target door ID.
+        department (Optional[str]): Target department filter.
+        is_active (Optional[bool]): Active flag filter.
+        current_user (User): Current user session.
+        db (Session): Database session.
+
+    Returns:
+        List[AccessRuleOut]: Formatted access control rule list.
     """
     query = db.query(AccessRule)
+
     if door_id:
         query = query.filter(AccessRule.door_id == door_id)
+
     if department:
         query = query.filter(AccessRule.department.ilike(f"%{department.strip()}%"))
+
     if is_active is not None:
         query = query.filter(AccessRule.is_active == is_active)
 
     rules = query.order_by(AccessRule.created_at.desc()).all()
-    return [_to_rule_out(r) for r in rules]
+    return [_format_access_rule_response(r) for r in rules]
 
 
 @router.post("", response_model=AccessRuleOut, status_code=status.HTTP_201_CREATED)
@@ -70,9 +114,20 @@ def create_access_rule(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Create a new access rule for a door. Requires ADMIN role.
+    Register a new access control rule for a designated door.
+
+    Args:
+        payload (AccessRuleCreate): Rule parameters.
+        current_user (User): Admin performing rule creation.
+        db (Session): Database session.
+
+    Returns:
+        AccessRuleOut: Created access rule entity.
+
+    Raises:
+        HTTPException: If target door or specified user does not exist.
     """
-    # Verify door exists
+    # 1. Validation: Verify door existence
     door = db.query(Door).filter(Door.id == payload.door_id).first()
     if not door:
         raise HTTPException(
@@ -80,7 +135,7 @@ def create_access_rule(
             detail=f"Cửa với ID '{payload.door_id}' không tồn tại",
         )
 
-    # Verify user exists if specified
+    # 2. Validation: Verify user existence if specified
     if payload.user_id:
         user = db.query(User).filter(User.id == payload.user_id).first()
         if not user:
@@ -89,19 +144,21 @@ def create_access_rule(
                 detail=f"Nhân viên với ID '{payload.user_id}' không tồn tại",
             )
 
+    # 3. Create AccessRule entity
     rule = AccessRule(
         name=payload.name,
         description=payload.description,
         door_id=payload.door_id,
         user_id=payload.user_id,
         department=payload.department,
-        start_time=payload.start_time,
-        end_time=payload.end_time,
-        allowed_days=payload.allowed_days,
+        start_time=payload.start_time or DEFAULT_START_TIME,
+        end_time=payload.end_time or DEFAULT_END_TIME,
+        allowed_days=payload.allowed_days or ALL_DAYS_OF_WEEK,
         is_active=payload.is_active,
     )
     db.add(rule)
 
+    # 4. Audit Log & Commit
     audit = AuditLog(
         action="ACCESS_RULE_CREATE",
         user_id=current_user.id,
@@ -114,7 +171,7 @@ def create_access_rule(
     db.commit()
     db.refresh(rule)
 
-    return _to_rule_out(rule)
+    return _format_access_rule_response(rule)
 
 
 @router.get("/{rule_id}", response_model=AccessRuleOut)
@@ -124,12 +181,26 @@ def get_access_rule(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Get detailed information of a single access rule.
+    Retrieve single access rule details by rule ID.
+
+    Args:
+        rule_id (str): Unique rule identifier.
+        current_user (User): Current user session.
+        db (Session): Database session.
+
+    Returns:
+        AccessRuleOut: Detailed rule configuration.
+
+    Raises:
+        HTTPException: If rule does not exist.
     """
     rule = db.query(AccessRule).filter(AccessRule.id == rule_id).first()
     if not rule:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy quy tắc truy cập")
-    return _to_rule_out(rule)
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy quy tắc truy cập",
+        )
+    return _format_access_rule_response(rule)
 
 
 @router.put("/{rule_id}", response_model=AccessRuleOut)
@@ -140,11 +211,26 @@ def update_access_rule(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Update an access rule. Requires ADMIN role.
+    Update access rule attributes, schedules, and active status.
+
+    Args:
+        rule_id (str): Rule identifier to update.
+        payload (AccessRuleUpdate): Updated values.
+        current_user (User): Admin executing update.
+        db (Session): Database session.
+
+    Returns:
+        AccessRuleOut: Updated rule details.
+
+    Raises:
+        HTTPException: If rule does not exist.
     """
     rule = db.query(AccessRule).filter(AccessRule.id == rule_id).first()
     if not rule:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy quy tắc truy cập")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy quy tắc truy cập",
+        )
 
     if payload.name is not None:
         rule.name = payload.name
@@ -177,7 +263,7 @@ def update_access_rule(
     db.commit()
     db.refresh(rule)
 
-    return _to_rule_out(rule)
+    return _format_access_rule_response(rule)
 
 
 @router.delete("/{rule_id}")
@@ -187,11 +273,25 @@ def delete_access_rule(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Delete an access rule. Requires ADMIN role.
+    Remove an access control policy from the database.
+
+    Args:
+        rule_id (str): Rule identifier to remove.
+        current_user (User): Admin performing deletion.
+        db (Session): Database session.
+
+    Returns:
+        Dict[str, Any]: Confirmation message.
+
+    Raises:
+        HTTPException: If rule does not exist.
     """
     rule = db.query(AccessRule).filter(AccessRule.id == rule_id).first()
     if not rule:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy quy tắc truy cập")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy quy tắc truy cập",
+        )
 
     rule_name = rule.name
     db.delete(rule)

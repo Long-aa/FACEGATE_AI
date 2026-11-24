@@ -1,7 +1,10 @@
 """
 Role and permission management endpoints for FaceGate AI.
+
+Provides role queries, permission matrix retrieval, and administrative
+role permission assignments with structured audit logging.
 """
-from typing import Any, List
+from typing import Any, Dict, List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
@@ -13,7 +16,10 @@ from app.schemas.common import RoleOut, RoleUpdatePermissions
 
 router = APIRouter()
 
-AVAILABLE_PERMISSIONS = [
+# ---------------------------------------------------------------------------
+# Constants & Permission Registry
+# ---------------------------------------------------------------------------
+AVAILABLE_PERMISSIONS: List[Dict[str, str]] = [
     {"category": "Dashboard", "key": "dashboard:view", "name": "Xem Dashboard & Thống kê"},
     {"category": "Users", "key": "users:view", "name": "Xem danh sách người dùng"},
     {"category": "Users", "key": "users:create", "name": "Tạo mới người dùng"},
@@ -34,12 +40,60 @@ AVAILABLE_PERMISSIONS = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# Helper Functions
+# ---------------------------------------------------------------------------
+def _calculate_role_user_count(role: Role, db: Session) -> int:
+    """Calculate the number of active users assigned to a specific role.
+
+    Args:
+        role (Role): Target role entity.
+        db (Session): Database session.
+
+    Returns:
+        int: Number of assigned users.
+    """
+    count = db.query(user_roles).filter(user_roles.c.role_id == role.id).count()
+    if count == 0:
+        count = db.query(User).filter(User.role == role.code, User.is_deleted == False).count()
+    return count
+
+
+def _format_role_response(role: Role, user_count: int) -> RoleOut:
+    """Format Role model and user count into RoleOut schema.
+
+    Args:
+        role (Role): Target role model.
+        user_count (int): Computed assigned users count.
+
+    Returns:
+        RoleOut: Serialized role output model.
+    """
+    return RoleOut(
+        id=role.id,
+        code=role.code,
+        name=role.name,
+        description=role.description,
+        permissions=role.permissions if isinstance(role.permissions, list) else [],
+        user_count=user_count,
+        created_at=role.created_at,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Router Endpoints
+# ---------------------------------------------------------------------------
 @router.get("/permissions/available", response_model=List[dict])
 def get_available_permissions(
     current_user: User = Depends(get_current_user),
 ) -> Any:
-    """
-    Get full list of system permission keys available for role assignment.
+    """Retrieve full catalog of system permissions available for role assignment.
+
+    Args:
+        current_user (User): Authenticated user session.
+
+    Returns:
+        List[dict]: Complete list of permission dictionary items.
     """
     return AVAILABLE_PERMISSIONS
 
@@ -49,30 +103,22 @@ def list_roles(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """
-    List all defined system roles and assigned users count.
+    """List all system roles with their assigned permission lists and member counts.
+
+    Args:
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        List[RoleOut]: Collection of registered roles.
     """
     roles = db.query(Role).all()
-    res = []
+    results = []
     for r in roles:
-        # Count users assigned to this role
-        cnt = db.query(user_roles).filter(user_roles.c.role_id == r.id).count()
-        # Fallback count if users have string user.role
-        if cnt == 0:
-            cnt = db.query(User).filter(User.role == r.code, User.is_deleted == False).count()
+        user_count = _calculate_role_user_count(r, db)
+        results.append(_format_role_response(r, user_count))
 
-        res.append(
-            RoleOut(
-                id=r.id,
-                code=r.code,
-                name=r.name,
-                description=r.description,
-                permissions=r.permissions if isinstance(r.permissions, list) else [],
-                user_count=cnt,
-                created_at=r.created_at,
-            )
-        )
-    return res
+    return results
 
 
 @router.get("/{code}", response_model=RoleOut)
@@ -81,26 +127,28 @@ def get_role_detail(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """
-    Get details of a specific role by its code (ADMIN, OPERATOR, STAFF, SECURITY).
+    """Retrieve detailed role configuration by unique role code.
+
+    Args:
+        code (str): Role identifier code (ADMIN, OPERATOR, STAFF, SECURITY).
+        current_user (User): Authenticated user session.
+        db (Session): Database session.
+
+    Returns:
+        RoleOut: Role details and assigned user count.
+
+    Raises:
+        HTTPException: 404 status code if role does not exist.
     """
     role = db.query(Role).filter(Role.code == code.upper()).first()
     if not role:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy vai trò")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy vai trò",
+        )
 
-    cnt = db.query(user_roles).filter(user_roles.c.role_id == role.id).count()
-    if cnt == 0:
-        cnt = db.query(User).filter(User.role == role.code, User.is_deleted == False).count()
-
-    return RoleOut(
-        id=role.id,
-        code=role.code,
-        name=role.name,
-        description=role.description,
-        permissions=role.permissions if isinstance(role.permissions, list) else [],
-        user_count=cnt,
-        created_at=role.created_at,
-    )
+    user_count = _calculate_role_user_count(role, db)
+    return _format_role_response(role, user_count)
 
 
 @router.put("/{code}/permissions", response_model=RoleOut)
@@ -110,16 +158,33 @@ def update_role_permissions(
     current_user: User = Depends(get_current_active_admin),
     db: Session = Depends(get_db),
 ) -> Any:
+    """Update granted permission keys for a system role. Requires ADMIN privileges.
+
+    Args:
+        code (str): Target role code.
+        payload (RoleUpdatePermissions): New permission keys list.
+        current_user (User): Administrator user.
+        db (Session): Database session.
+
+    Returns:
+        RoleOut: Updated role profile.
+
+    Raises:
+        HTTPException: 404 status code if role not found.
     """
-    Update permission list for a role. Requires ADMIN role.
-    """
+    # Step 1: Find role
     role = db.query(Role).filter(Role.code == code.upper()).first()
     if not role:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy vai trò")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy vai trò",
+        )
 
+    # Step 2: Apply new permissions
     role.permissions = payload.permissions
 
-    audit = AuditLog(
+    # Step 3: Write audit entry
+    audit_entry = AuditLog(
         action="ROLE_PERMISSIONS_UPDATE",
         user_id=current_user.id,
         user_name=current_user.full_name,
@@ -127,17 +192,10 @@ def update_role_permissions(
         entity_id=role.id,
         details={"code": role.code, "permissions_count": len(payload.permissions)},
     )
-    db.add(audit)
+    db.add(audit_entry)
     db.commit()
     db.refresh(role)
 
-    cnt = db.query(user_roles).filter(user_roles.c.role_id == role.id).count()
-    return RoleOut(
-        id=role.id,
-        code=role.code,
-        name=role.name,
-        description=role.description,
-        permissions=role.permissions,
-        user_count=cnt,
-        created_at=role.created_at,
-    )
+    # Step 4: Format and return
+    user_count = _calculate_role_user_count(role, db)
+    return _format_role_response(role, user_count)

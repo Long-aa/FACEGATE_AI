@@ -1,17 +1,21 @@
 """
 Door access control endpoints for FaceGate AI.
-Provides real door management, lock/unlock control with database state persistence and audit logging.
+Provides real door management, lock/unlock control with database state persistence,
+virtual door simulation, emergency state transitions, and audit logging.
 """
-import asyncio
+from __future__ import annotations
+
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.security import get_current_active_admin, get_current_user
 from app.database.session import get_db
 from app.models.audit import AuditLog
+from app.models.camera import Camera
 from app.models.door import Door
 from app.models.user import User
 from app.schemas.common import (
@@ -21,12 +25,32 @@ from app.schemas.common import (
     DoorUpdate,
 )
 from app.services.virtual_door_service import virtual_door_manager
-from app.websocket.manager import ws_manager
 
 router = APIRouter()
 
+# ─────────────────────────────────────────────────────────────────────────────
+# CONSTANTS
+# ─────────────────────────────────────────────────────────────────────────────
 
-def _to_door_out(door: Door) -> DoorOut:
+DEFAULT_UNLOCK_DURATION_SECONDS: int = 10
+DEFAULT_DOOR_STATUS: str = "Online"
+DEFAULT_LOCK_STATUS: str = "Locked"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SERIALIZATION HELPER
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _format_door_response(door: Door) -> DoorOut:
+    """
+    Format a Door ORM instance into the DoorOut response schema.
+
+    Args:
+        door (Door): Database door entity.
+
+    Returns:
+        DoorOut: Formatted Pydantic model.
+    """
     return DoorOut(
         id=door.id,
         door_code=door.door_code,
@@ -42,25 +66,52 @@ def _to_door_out(door: Door) -> DoorOut:
     )
 
 
+_to_door_out = _format_door_response
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# REQUEST SCHEMAS
+# ─────────────────────────────────────────────────────────────────────────────
+
+class SimulateDoorRequest(BaseModel):
+    """Payload for simulating hardware door sensor events."""
+    event: str = Field(..., description="Sensor event: OPEN, CLOSE, HELD, FORCE, RESET_ALARM")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DOOR CRUD & CONTROL ROUTES
+# ─────────────────────────────────────────────────────────────────────────────
+
 @router.get("", response_model=List[DoorOut])
 def list_doors(
-    q: Optional[str] = Query(None, description="Search by door name or code"),
-    status: Optional[str] = Query(None, description="Filter by status"),
+    q: Optional[str] = Query(None, description="Search keyword in door name or code"),
+    status: Optional[str] = Query(None, description="Filter doors by status (Online, Offline)"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    List all doors from database with real lock status.
+    Retrieve all doors from the database with current lock and connectivity status.
+
+    Args:
+        q (Optional[str]): Keyword query.
+        status (Optional[str]): Online/Offline status filter.
+        current_user (User): Current user session.
+        db (Session): Database session.
+
+    Returns:
+        List[DoorOut]: List of active doors.
     """
     query = db.query(Door).filter(Door.is_deleted == False)
-    if q:
-        search_str = f"%{q.strip()}%"
-        query = query.filter((Door.name.ilike(search_str)) | (Door.door_code.ilike(search_str)))
-    if status:
-        query = query.filter(Door.status == status)
+
+    if q and q.strip():
+        search_pattern = f"%{q.strip()}%"
+        query = query.filter((Door.name.ilike(search_pattern)) | (Door.door_code.ilike(search_pattern)))
+
+    if status and status.strip():
+        query = query.filter(Door.status == status.strip())
 
     doors = query.order_by(Door.door_code.asc()).all()
-    return [_to_door_out(d) for d in doors]
+    return [_format_door_response(d) for d in doors]
 
 
 @router.post("", response_model=DoorOut, status_code=status.HTTP_201_CREATED)
@@ -70,24 +121,36 @@ def create_door(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Create a new access control door point.
+    Register a new physical access control door point.
+
+    Args:
+        payload (DoorCreate): Configuration details for the new door.
+        current_user (User): Admin executing door creation.
+        db (Session): Database session.
+
+    Returns:
+        DoorOut: Created door entity.
+
+    Raises:
+        HTTPException: If door code already exists.
     """
-    if db.query(Door).filter(Door.door_code == payload.door_code).first():
+    clean_code = payload.door_code.strip().upper()
+    if db.query(Door).filter(Door.door_code == clean_code).first():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Mã cửa '{payload.door_code}' đã tồn tại trong hệ thống.",
+            detail=f"Mã cửa '{clean_code}' đã tồn tại trong hệ thống.",
         )
 
     door = Door(
-        door_code=payload.door_code,
-        name=payload.name,
-        location=payload.location,
+        door_code=clean_code,
+        name=payload.name.strip(),
+        location=payload.location.strip(),
         door_type=payload.door_type,
-        unlock_duration=payload.unlock_duration,
+        unlock_duration=payload.unlock_duration or DEFAULT_UNLOCK_DURATION_SECONDS,
         relay_pin=payload.relay_pin,
-        controller_ip=payload.controller_ip,
-        status="Online",
-        lock_status="Locked",
+        controller_ip=payload.controller_ip.strip() if payload.controller_ip else None,
+        status=DEFAULT_DOOR_STATUS,
+        lock_status=DEFAULT_LOCK_STATUS,
     )
     db.add(door)
     db.flush()
@@ -104,15 +167,12 @@ def create_door(
     db.commit()
     db.refresh(door)
 
-    return _to_door_out(door)
+    return _format_door_response(door)
 
 
-# ── Virtual Door Simulation & Emergency Endpoints (Phase 3) ──────────────────
-
-
-class SimulateDoorRequest(BaseModel):
-    event: str  # OPEN, CLOSE, HELD, FORCE, RESET_ALARM
-
+# ─────────────────────────────────────────────────────────────────────────────
+# VIRTUAL DOOR SIMULATION & EMERGENCY ENDPOINTS
+# ─────────────────────────────────────────────────────────────────────────────
 
 @router.get("/virtual-states", response_model=Dict[str, Any])
 def get_all_virtual_door_states(
@@ -120,11 +180,18 @@ def get_all_virtual_door_states(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Get live virtual state machine status for all doors.
+    Retrieve live virtual finite state machine status for all registered doors.
+
+    Args:
+        current_user (User): Authenticated operator.
+        db (Session): Database session.
+
+    Returns:
+        Dict[str, Any]: Map of door IDs to their state machine representations.
     """
     doors = db.query(Door).filter(Door.is_deleted == False).all()
     for d in doors:
-        virtual_door_manager._ensure_door_init(d.id, d.name, d.unlock_duration or 5)
+        virtual_door_manager._ensure_door_init(d.id, d.name, d.unlock_duration or DEFAULT_UNLOCK_DURATION_SECONDS)
     return virtual_door_manager.get_all_states()
 
 
@@ -134,14 +201,20 @@ async def trigger_emergency_evacuate(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Emergency Evacuation: Releases all doors across the entire system.
+    Trigger emergency evacuation mode to instantly release all access doors.
+
+    Args:
+        current_user (User): Admin executing emergency evacuation.
+        db (Session): Database session.
+
+    Returns:
+        Dict[str, Any]: Outcome confirmation with affected doors list.
     """
     doors = db.query(Door).filter(Door.is_deleted == False).all()
     for d in doors:
-        virtual_door_manager._ensure_door_init(d.id, d.name, d.unlock_duration or 5)
+        virtual_door_manager._ensure_door_init(d.id, d.name, d.unlock_duration or DEFAULT_UNLOCK_DURATION_SECONDS)
 
-    res = await virtual_door_manager.emergency_evacuate(user_name=current_user.full_name)
-    return res
+    return await virtual_door_manager.emergency_evacuate(user_name=current_user.full_name)
 
 
 @router.post("/emergency/lockdown", response_model=Dict[str, Any])
@@ -150,14 +223,20 @@ async def trigger_emergency_lockdown(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Emergency Lockdown: Hard locks all doors, preventing access.
+    Trigger emergency lockdown to rigidly secure and lock all doors across the facility.
+
+    Args:
+        current_user (User): Admin executing emergency lockdown.
+        db (Session): Database session.
+
+    Returns:
+        Dict[str, Any]: Lockdown outcome details.
     """
     doors = db.query(Door).filter(Door.is_deleted == False).all()
     for d in doors:
-        virtual_door_manager._ensure_door_init(d.id, d.name, d.unlock_duration or 5)
+        virtual_door_manager._ensure_door_init(d.id, d.name, d.unlock_duration or DEFAULT_UNLOCK_DURATION_SECONDS)
 
-    res = await virtual_door_manager.emergency_lockdown(user_name=current_user.full_name)
-    return res
+    return await virtual_door_manager.emergency_lockdown(user_name=current_user.full_name)
 
 
 @router.post("/emergency/reset", response_model=Dict[str, Any])
@@ -167,14 +246,24 @@ async def reset_emergency_mode(
 ) -> Any:
     """
     Reset emergency mode and restore all doors to normal operational status.
+
+    Args:
+        current_user (User): Admin resetting emergency state.
+        db (Session): Database session.
+
+    Returns:
+        Dict[str, Any]: State restoration report.
     """
     doors = db.query(Door).filter(Door.is_deleted == False).all()
     for d in doors:
-        virtual_door_manager._ensure_door_init(d.id, d.name, d.unlock_duration or 5)
+        virtual_door_manager._ensure_door_init(d.id, d.name, d.unlock_duration or DEFAULT_UNLOCK_DURATION_SECONDS)
 
-    res = await virtual_door_manager.emergency_reset(user_name=current_user.full_name)
-    return res
+    return await virtual_door_manager.emergency_reset(user_name=current_user.full_name)
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SINGLE DOOR DETAIL & MANIPULATION
+# ─────────────────────────────────────────────────────────────────────────────
 
 @router.get("/{door_id}", response_model=DoorOut)
 def get_door(
@@ -183,15 +272,30 @@ def get_door(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Get detailed information of a single door.
+    Retrieve single door details by ID or Door Code.
+
+    Args:
+        door_id (str): Door UUID or code.
+        current_user (User): Current user session.
+        db (Session): Database session.
+
+    Returns:
+        DoorOut: Door details.
+
+    Raises:
+        HTTPException: If door not found.
     """
-    door = db.query(Door).filter(((Door.id == door_id) | (Door.door_code == door_id)), Door.is_deleted == False).first()
+    door = db.query(Door).filter(
+        ((Door.id == door_id) | (Door.door_code == door_id)),
+        Door.is_deleted == False,
+    ).first()
+
     if not door:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Không tìm thấy cửa",
         )
-    return _to_door_out(door)
+    return _format_door_response(door)
 
 
 @router.put("/{door_id}", response_model=DoorOut)
@@ -202,9 +306,22 @@ def update_door(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Update door configuration.
+    Update door attributes, location, and relay settings.
+
+    Args:
+        door_id (str): Door identifier to update.
+        payload (DoorUpdate): Updated fields.
+        current_user (User): Admin performing update.
+        db (Session): Database session.
+
+    Returns:
+        DoorOut: Updated door entity.
     """
-    door = db.query(Door).filter(((Door.id == door_id) | (Door.door_code == door_id)), Door.is_deleted == False).first()
+    door = db.query(Door).filter(
+        ((Door.id == door_id) | (Door.door_code == door_id)),
+        Door.is_deleted == False,
+    ).first()
+
     if not door:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -228,7 +345,7 @@ def update_door(
 
     db.commit()
     db.refresh(door)
-    return _to_door_out(door)
+    return _format_door_response(door)
 
 
 @router.delete("/{door_id}")
@@ -238,16 +355,27 @@ def delete_door(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Delete a door from the database.
+    Soft-delete a door point and unlink referencing cameras.
+
+    Args:
+        door_id (str): Door identifier to delete.
+        current_user (User): Admin performing deletion.
+        db (Session): Database session.
+
+    Returns:
+        Dict[str, Any]: Confirmation message.
     """
-    door = db.query(Door).filter(((Door.id == door_id) | (Door.door_code == door_id)), Door.is_deleted == False).first()
+    door = db.query(Door).filter(
+        ((Door.id == door_id) | (Door.door_code == door_id)),
+        Door.is_deleted == False,
+    ).first()
+
     if not door:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Không tìm thấy cửa",
         )
 
-    # Unlink any cameras referencing this door
     db.query(Camera).filter(Camera.door_id == door.id).update({Camera.door_id: None}, synchronize_session=False)
 
     audit = AuditLog(
@@ -272,10 +400,21 @@ async def unlock_door(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Remotely unlock a door. Updates door lock_status in database, logs to audit_logs,
-    and returns auto-lock duration.
+    Remotely actuate unlocking of a physical door with automated countdown relock.
+
+    Args:
+        door_id (str): Door identifier to unlock.
+        current_user (Optional[User]): Operator requesting unlock.
+        db (Session): Database session.
+
+    Returns:
+        DoorActionResponse: Action outcome and lock status.
     """
-    door = db.query(Door).filter(((Door.id == door_id) | (Door.door_code == door_id)), Door.is_deleted == False).first()
+    door = db.query(Door).filter(
+        ((Door.id == door_id) | (Door.door_code == door_id)),
+        Door.is_deleted == False,
+    ).first()
+
     if not door:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -283,9 +422,10 @@ async def unlock_door(
         )
 
     now = datetime.now(timezone.utc)
+    user_name = current_user.full_name if current_user else "Admin"
+
     door.lock_status = "Unlocked"
     door.last_activity = now
-    user_name = current_user.full_name if current_user else "Admin"
     door.last_user_name = user_name
 
     audit = AuditLog(
@@ -299,11 +439,11 @@ async def unlock_door(
     db.add(audit)
     db.commit()
 
-    # Update Virtual Door State Machine
-    v_state = await virtual_door_manager.unlock(
+    # Trigger Virtual Door State Machine countdown
+    await virtual_door_manager.unlock(
         door_id=door.id,
         door_name=door.name,
-        duration=door.unlock_duration or 10,
+        duration=door.unlock_duration or DEFAULT_UNLOCK_DURATION_SECONDS,
         user_name=user_name,
     )
 
@@ -323,8 +463,20 @@ async def lock_door(
 ) -> Any:
     """
     Remotely lock a door immediately.
+
+    Args:
+        door_id (str): Door identifier to lock.
+        current_user (Optional[User]): Operator requesting lock.
+        db (Session): Database session.
+
+    Returns:
+        DoorActionResponse: Action confirmation.
     """
-    door = db.query(Door).filter(((Door.id == door_id) | (Door.door_code == door_id)), Door.is_deleted == False).first()
+    door = db.query(Door).filter(
+        ((Door.id == door_id) | (Door.door_code == door_id)),
+        Door.is_deleted == False,
+    ).first()
+
     if not door:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -332,9 +484,10 @@ async def lock_door(
         )
 
     now = datetime.now(timezone.utc)
+    user_name = current_user.full_name if current_user else "Admin"
+
     door.lock_status = "Locked"
     door.last_activity = now
-    user_name = current_user.full_name if current_user else "Admin"
 
     audit = AuditLog(
         action="DOOR_LOCK_MANUAL",
@@ -347,7 +500,6 @@ async def lock_door(
     db.add(audit)
     db.commit()
 
-    # Update Virtual Door State Machine
     await virtual_door_manager.lock(
         door_id=door.id,
         door_name=door.name,
@@ -369,12 +521,25 @@ def get_virtual_door_state(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Get live state machine details for a specific virtual door.
+    Retrieve live state machine telemetry for a specific virtual door.
+
+    Args:
+        door_id (str): Door identifier.
+        current_user (User): Current user session.
+        db (Session): Database session.
+
+    Returns:
+        Dict[str, Any]: Door state machine attributes.
     """
-    door = db.query(Door).filter(((Door.id == door_id) | (Door.door_code == door_id)), Door.is_deleted == False).first()
+    door = db.query(Door).filter(
+        ((Door.id == door_id) | (Door.door_code == door_id)),
+        Door.is_deleted == False,
+    ).first()
+
     if not door:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy cửa")
-    return virtual_door_manager.get_state(door.id, door.name, door.unlock_duration or 5)
+
+    return virtual_door_manager.get_state(door.id, door.name, door.unlock_duration or DEFAULT_UNLOCK_DURATION_SECONDS)
 
 
 @router.post("/{door_id}/simulate", response_model=Dict[str, Any])
@@ -385,21 +550,28 @@ async def simulate_door_event(
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Simulate hardware door sensor and security events:
-    - OPEN: Door contact sensor opened.
-    - CLOSE: Door contact sensor closed.
-    - HELD: Door held open past allowed duration (warning).
-    - FORCE: Door forced open without authorization (critical alarm!).
-    - RESET_ALARM: Clear alarm and restore normal locked state.
+    Simulate hardware sensor and door contact state transitions.
+
+    Args:
+        door_id (str): Door identifier to simulate event on.
+        payload (SimulateDoorRequest): Event type (OPEN, CLOSE, HELD, FORCE, RESET_ALARM).
+        current_user (User): Current operator session.
+        db (Session): Database session.
+
+    Returns:
+        Dict[str, Any]: Simulated event outcome report.
     """
-    door = db.query(Door).filter(((Door.id == door_id) | (Door.door_code == door_id)), Door.is_deleted == False).first()
+    door = db.query(Door).filter(
+        ((Door.id == door_id) | (Door.door_code == door_id)),
+        Door.is_deleted == False,
+    ).first()
+
     if not door:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy cửa")
 
-    res = await virtual_door_manager.simulate_event(
+    return await virtual_door_manager.simulate_event(
         door_id=door.id,
         event=payload.event,
         door_name=door.name,
         user_name=current_user.full_name,
     )
-    return res
