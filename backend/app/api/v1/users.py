@@ -112,21 +112,31 @@ def _sync_user_access_areas(
         return
 
     all_doors = db.query(Door).all()
+    existing_codes = {(d.door_code or "").strip().upper() for d in all_doors if d.door_code}
+    next_door_num = len(all_doors) + 1
 
     for area_name in access_areas:
-        name_clean = area_name.strip()
+        name_clean = (area_name or "").strip()
+        if not name_clean:
+            continue
         matched_door = next(
             (
                 d for d in all_doors
-                if d.name.strip().lower() == name_clean.lower()
+                if (d.name or "").strip().lower() == name_clean.lower()
                 or d.id == name_clean
-                or d.door_code.strip().lower() == name_clean.lower()
+                or (d.door_code or "").strip().lower() == name_clean.lower()
             ),
             None,
         )
 
         if not matched_door:
-            door_code = f"D-{len(all_doors) + 1:03d}"
+            door_code = f"D-{next_door_num:03d}"
+            while door_code.upper() in existing_codes:
+                next_door_num += 1
+                door_code = f"D-{next_door_num:03d}"
+            existing_codes.add(door_code.upper())
+            next_door_num += 1
+
             matched_door = Door(
                 door_code=door_code,
                 name=name_clean,

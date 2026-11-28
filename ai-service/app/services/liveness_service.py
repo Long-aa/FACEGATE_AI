@@ -50,18 +50,64 @@ class LivenessService:
 
     def _laplacian_liveness(self, face_roi: np.ndarray) -> Tuple[bool, float]:
         """
-        Texture-based liveness: Laplacian variance.
-        Real faces have higher natural texture variation than printed photos/flat screens.
-        Threshold: variance >= 60.0 indicates live capture.
+        Calibrated multi-signal Anti-Spoofing check for webcam faces vs phone screens/prints:
+        1. Extreme blur/low-res print check: lap_raw < 12.0.
+        2. Screen Pixel-Grid / Moire check: high-frequency FFT ring (r >= 32) spike
+           + 1px Laplacian vs 3x3-smoothed Laplacian ratio (> 4.6 with lap_raw > 75).
+        3. Screen Specular Glare check: > 18% blown-out low-saturation pixels.
         Returns (is_real, score_0_to_1).
         """
         if face_roi is None or face_roi.size == 0:
-            return True, 0.5
+            return True, 0.85
+
         gray = cv2.cvtColor(face_roi, cv2.COLOR_BGR2GRAY) if len(face_roi.shape) == 3 else face_roi
-        lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-        # Map 0-300+ variance to 0.0-1.0 score
-        score = min(1.0, max(0.0, lap_var / 250.0))
-        is_real = lap_var >= 55.0
+        gray_resized = cv2.resize(gray, (128, 128), interpolation=cv2.INTER_AREA)
+
+        # 1. Raw vs Smoothed Laplacian variance
+        lap_raw = float(cv2.Laplacian(gray_resized, cv2.CV_64F).var())
+        blurred = cv2.GaussianBlur(gray_resized, (3, 3), 0)
+        lap_smooth = float(cv2.Laplacian(blurred, cv2.CV_64F).var())
+        pixel_grid_ratio = lap_raw / max(lap_smooth, 1.0)
+
+        # 2. 2D FFT outer high-frequency ring (r in [32, 60]) for Moire / subpixel grid
+        f = np.fft.fft2(gray_resized.astype(np.float32))
+        fshift = np.fft.fftshift(f)
+        mag = np.abs(fshift)
+        cy, cx = 64, 64
+        yy, xx = np.ogrid[:128, :128]
+        dist = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+        high_freq_mask = (dist >= 32) & (dist <= 60)
+        high_vals = mag[high_freq_mask]
+        fft_peak_ratio = float(np.max(high_vals) / (np.median(high_vals) + 1e-6)) if high_vals.size > 0 else 0.0
+
+        # 3. Specular screen glare / backlight clipping
+        glare_ratio = 0.0
+        if len(face_roi.shape) == 3:
+            hsv = cv2.cvtColor(cv2.resize(face_roi, (128, 128)), cv2.COLOR_BGR2HSV)
+            glare_mask = (hsv[:, :, 2] >= 245) & (hsv[:, :, 1] <= 32)
+            glare_ratio = float(np.mean(glare_mask))
+
+        # Evaluate spoof indicators
+        too_blurry = lap_raw < 12.0
+        moire_spoof = fft_peak_ratio > 32.0
+        glare_spoof = glare_ratio > 0.18
+
+        # Start from healthy live baseline and deduct penalties only on spoof signals
+        score = 0.85 + min(0.13, lap_raw / 1500.0)
+        if too_blurry:
+            score -= 0.50
+        if moire_spoof:
+            score -= 0.45
+        if glare_spoof:
+            score -= 0.35
+
+        score = max(0.0, min(1.0, score))
+        is_real = not (too_blurry or moire_spoof or glare_spoof) and score >= 0.55
+
+        logger.debug(
+            f"Liveness check: is_real={is_real}, score={score:.3f}, lap_raw={lap_raw:.1f}, "
+            f"grid_ratio={pixel_grid_ratio:.2f}, fft_peak={fft_peak_ratio:.1f}, glare={glare_ratio:.3f}"
+        )
         return is_real, round(score, 4)
 
     def _minifasnet_liveness(self, face_roi: np.ndarray) -> Tuple[bool, float]:

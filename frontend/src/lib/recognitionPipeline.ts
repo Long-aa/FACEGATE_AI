@@ -241,6 +241,7 @@ export class RecognitionPipelineController {
   // 2. "Người đúng có hiện tên": chỉ gửi cảnh báo về hệ thống 1 lần per session
   private activeRecognizedUser: string | null = null;
   private hasAlertedRecognizedUser = false;
+  private lastRecognizedAt = 0;
 
   // Active configurations
   private threshold = 0.60;
@@ -456,12 +457,16 @@ export class RecognitionPipelineController {
     // 3. Biometric Vector Extraction
     const faceVector = extractGeometricFaceVector(landmarks);
 
-    // Rate-limiting check based on user request:
-    // 1. "người đúng có hiện tên và chỉ gửi cảnh báo về hệ thống 1 lần"
+    // Rate-limiting check: hold recognized result for 4s before allowing re-verification of new person
     if (this.hasAlertedRecognizedUser && this.activeRecognizedUser) {
-      emptyAnalysis.verificationResult = this.lastVerificationResult;
-      emptyAnalysis.state = this.state;
-      return emptyAnalysis;
+      if (now - this.lastRecognizedAt < 4000) {
+        emptyAnalysis.verificationResult = this.lastVerificationResult;
+        emptyAnalysis.state = this.state;
+        return emptyAnalysis;
+      }
+      this.hasAlertedRecognizedUser = false;
+      this.activeRecognizedUser = null;
+      this.predictionQueue = [];
     }
 
     // 2. "người không xác định thì gửi cảnh báo về hệ thống 5s một lần"
@@ -491,6 +496,43 @@ export class RecognitionPipelineController {
           threshold: this.threshold,
           face_count: 1,
         });
+
+        if (verifyResp.result === "LIVENESS_FAILED") {
+          this.state = "LIVENESS_CHECK";
+          emptyAnalysis.state = "LIVENESS_CHECK";
+          emptyAnalysis.livenessPassed = false;
+          emptyAnalysis.statusText = "✕ CẢNH BÁO GIẢ MẠO: Phát hiện ảnh chụp / màn hình điện thoại! Cửa khóa an toàn.";
+          this.predictionQueue = [];
+          this.activeRecognizedUser = null;
+          this.hasAlertedRecognizedUser = false;
+
+          this.lastVerificationResult = {
+            result: "LIVENESS_FAILED",
+            confidence: verifyResp.confidence,
+            userName: verifyResp.user_name || "Cảnh báo giả mạo",
+            employeeId: verifyResp.employee_id,
+            department: verifyResp.department,
+            doorName: verifyResp.door_name,
+            cameraName: verifyResp.camera_name,
+            doorUnlocked: false,
+            autoLockSeconds: verifyResp.auto_lock_seconds || 10,
+            livenessPassed: false,
+            message: verifyResp.message || "Phát hiện nghi vấn giả mạo qua ảnh/màn hình điện thoại. Cửa tiếp tục khóa.",
+            logId: verifyResp.log_id,
+            timestamp: verifyResp.timestamp,
+          };
+          emptyAnalysis.verificationResult = this.lastVerificationResult;
+
+          const shouldSpoofAlert = now - this.lastUnknownAlertTime >= 4000 || this.lastUnknownAlertTime === 0;
+          if (shouldSpoofAlert) {
+            this.lastUnknownAlertTime = now;
+            toast.error(
+              "Phát hiện nghi vấn sử dụng ảnh chụp / màn hình điện thoại! Cửa tiếp tục khóa an toàn.",
+              "CẢNH BÁO GIẢ MẠO (ANTI-SPOOFING)"
+            );
+          }
+          return emptyAnalysis;
+        }
 
         if (verifyResp.result === "UNKNOWN") {
           // Immediately enter UNKNOWN state: Red bounding box & Warning Banner (Fail-Safe)
@@ -548,12 +590,21 @@ export class RecognitionPipelineController {
         }
 
         // Add registered face prediction to multi-frame sliding window
-        this.predictionQueue.push({
-          userName: verifyResp.user_name,
-          employeeId: verifyResp.employee_id || null,
-          confidence: verifyResp.confidence,
-          result: verifyResp.result,
-        });
+        const incomingEmpId = verifyResp.employee_id || null;
+        const lastQueued = this.predictionQueue[this.predictionQueue.length - 1];
+        if (!incomingEmpId || (lastQueued && lastQueued.employeeId !== incomingEmpId)) {
+          // Reset sliding window immediately when identity changes to prevent jumping between users
+          this.predictionQueue = [];
+        }
+
+        if (incomingEmpId) {
+          this.predictionQueue.push({
+            userName: verifyResp.user_name,
+            employeeId: incomingEmpId,
+            confidence: verifyResp.confidence,
+            result: verifyResp.result,
+          });
+        }
 
         if (this.predictionQueue.length > this.REQUIRED_CONFIRMED_FRAMES) {
           this.predictionQueue.shift();
@@ -562,7 +613,10 @@ export class RecognitionPipelineController {
         // Check Multi-Frame Consistency (Requirement 4)
         const isQueueFull = this.predictionQueue.length >= this.REQUIRED_CONFIRMED_FRAMES;
         const allSameResult = isQueueFull && this.predictionQueue.every((p) => p.result === verifyResp.result);
-        const allSameUser = isQueueFull && this.predictionQueue.every((p) => p.userName === verifyResp.user_name);
+        const allSameUser =
+          isQueueFull &&
+          Boolean(incomingEmpId) &&
+          this.predictionQueue.every((p) => p.employeeId === incomingEmpId);
 
         if (isQueueFull && allSameResult && allSameUser) {
           // Identity CONFIRMED across consecutive frames
@@ -588,6 +642,7 @@ export class RecognitionPipelineController {
             // "người đúng có hiện tên và chỉ gửi cảnh báo về hệ thống 1 lần"
             this.activeRecognizedUser = verifyResp.employee_id;
             this.hasAlertedRecognizedUser = true;
+            this.lastRecognizedAt = now;
           }
 
           if (verifyResp.result === "GRANTED" && verifyResp.door_unlocked) {

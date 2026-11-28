@@ -1,23 +1,39 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
-import { getSession } from "@/lib/auth";
+import { useRouter, usePathname } from "next/navigation";
+import { getSession, normalizeRole, getAllowedRoutes, getDefaultRouteForRole } from "@/lib/auth";
 import { Sidebar } from "@/components/navigation/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const router = useRouter();
+  const pathname = usePathname();
   const [checked, setChecked] = useState(false);
 
   useEffect(() => {
     const session = getSession();
     if (!session) {
       router.replace("/login");
-    } else {
-      setChecked(true);
+      return;
     }
-  }, [router]);
+
+    const role = normalizeRole(session.user.role);
+    const allowed = getAllowedRoutes(role);
+
+    // Kiểm tra trang hiện tại có được phép không
+    const currentAllowed = allowed.some(
+      (r) => pathname === r || pathname.startsWith(r + "/")
+    );
+
+    if (!currentAllowed) {
+      // Redirect về trang mặc định của role
+      router.replace(getDefaultRouteForRole(role));
+      return;
+    }
+
+    setChecked(true);
+  }, [router, pathname]);
 
   if (!checked) {
     return (

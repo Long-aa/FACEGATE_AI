@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user
+from app.core.security import require_permission
 from app.database.session import get_db
 from app.models.access_log import AccessLog
 from app.models.user import User
@@ -34,6 +34,7 @@ WORK_DAY_END_MINUTES = 1050        # 17:30 in minutes
 OVERTIME_MINIMUM_HOURS = 8.5
 MINIMUM_STANDARD_WORK_HOURS = 7.5
 VIETNAM_UTC_OFFSET_HOURS = 7
+VIETNAM_TIMEZONE = timezone(timedelta(hours=VIETNAM_UTC_OFFSET_HOURS))
 
 TOP_USERS_LIMIT = 5
 SECONDS_PER_HOUR = 3600.0
@@ -103,8 +104,10 @@ def _compute_daily_attendance(
     Returns:
         Tuple[AttendanceSummary, List[AttendanceRecord]]: Aggregated summary and itemized records.
     """
-    # Step 1: Establish UTC query bounds for target day
-    day_start = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=timezone.utc)
+    # Step 1: Establish Vietnam local day bounds (00:00:00 -> 23:59:59 UTC+7) converted to UTC
+    day_start = datetime(
+        target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=VIETNAM_TIMEZONE
+    ).astimezone(timezone.utc)
     day_end = day_start + timedelta(days=1)
 
     # Step 2: Query active users
@@ -171,24 +174,31 @@ def _compute_daily_attendance(
         first_log = emp_logs[0]
         last_log = emp_logs[-1]
 
-        # Convert timestamps to Vietnam local time (UTC+7)
-        first_vn = (
-            first_log.timestamp + timedelta(hours=VIETNAM_UTC_OFFSET_HOURS)
-            if first_log.timestamp else datetime.now(timezone.utc)
-        )
-        last_vn = (
-            last_log.timestamp + timedelta(hours=VIETNAM_UTC_OFFSET_HOURS)
-            if last_log.timestamp else datetime.now(timezone.utc)
-        )
+        # Convert timestamps to Vietnam local time (UTC+7).
+        # Use proper astimezone() to handle both naive and tz-aware datetime objects,
+        # avoiding DST or offset errors from naive timedelta addition.
+        def _to_vietnam_time(ts: Optional[datetime]) -> datetime:
+            """Convert a UTC timestamp (naive or aware) to Vietnam local time (UTC+7)."""
+            if ts is None:
+                return datetime.now(VIETNAM_TIMEZONE)
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            return ts.astimezone(VIETNAM_TIMEZONE)
+
+        first_vn = _to_vietnam_time(first_log.timestamp)
+        last_vn = _to_vietnam_time(last_log.timestamp)
 
         check_in_str = first_vn.strftime("%H:%M:%S")
-        check_out_str = last_vn.strftime("%H:%M:%S") if len(emp_logs) > 1 else check_in_str
+        # Check-out chỉ hiển thị khi có ít nhất 2 lượt quét khác nhau.
+        # Nếu chỉ có 1 lần quét → nhân viên chưa ra → hiển thị None ("Chưa ra")
+        check_out_str = last_vn.strftime("%H:%M:%S") if len(emp_logs) > 1 else None
 
         # Calculate working duration
         if len(emp_logs) > 1 and last_log.timestamp and first_log.timestamp:
             elapsed_seconds = max(0, (last_log.timestamp - first_log.timestamp).total_seconds())
             hours_worked = round(elapsed_seconds / SECONDS_PER_HOUR, 2)
         else:
+            # Single punch: nhân viên chưa ra hoặc chỉ có 1 lượt ghi nhận
             hours_worked = 0.0
 
         total_worked_hours += hours_worked
@@ -243,7 +253,7 @@ def _compute_daily_attendance(
 @router.get("/summary", response_model=ReportSummaryOut)
 def get_report_summary(
     range_type: str = Query("today", description="today, 7days, or 30days"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("reports:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """Compute aggregated operational report metrics for the requested timeframe.
@@ -380,7 +390,7 @@ def get_report_summary(
 @router.get("/export")
 def export_report_csv(
     range_type: str = Query("today"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("reports:export")),
     db: Session = Depends(get_db),
 ) -> Response:
     """Export aggregated operational summary report into a CSV attachment.
@@ -430,7 +440,7 @@ def get_daily_attendance(
     date: Optional[str] = Query(None, description="Target date YYYY-MM-DD (defaults to today)"),
     department: Optional[str] = Query(None, description="Filter by department"),
     status: Optional[str] = Query("ALL", description="Filter by status: ALL, ON_TIME, LATE, ABSENT, etc."),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("reports:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """Retrieve daily First-IN / Last-OUT time attendance records from FaceGate logs.
@@ -449,9 +459,9 @@ def get_daily_attendance(
         try:
             target_date = datetime.strptime(date, "%Y-%m-%d").date()
         except ValueError:
-            target_date = datetime.now(timezone.utc).date()
+            target_date = datetime.now(VIETNAM_TIMEZONE).date()
     else:
-        target_date = datetime.now(timezone.utc).date()
+        target_date = datetime.now(VIETNAM_TIMEZONE).date()
 
     summary, records = _compute_daily_attendance(db, target_date, department, status)
 
@@ -467,7 +477,7 @@ def export_attendance_csv(
     date: Optional[str] = Query(None, description="Target date YYYY-MM-DD"),
     department: Optional[str] = Query(None),
     status: Optional[str] = Query("ALL"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("reports:export")),
     db: Session = Depends(get_db),
 ) -> Response:
     """Export First-IN / Last-OUT Attendance Report to CSV with UTF-8 BOM for Microsoft Excel.
@@ -486,9 +496,9 @@ def export_attendance_csv(
         try:
             target_date = datetime.strptime(date, "%Y-%m-%d").date()
         except ValueError:
-            target_date = datetime.now(timezone.utc).date()
+            target_date = datetime.now(VIETNAM_TIMEZONE).date()
     else:
-        target_date = datetime.now(timezone.utc).date()
+        target_date = datetime.now(VIETNAM_TIMEZONE).date()
 
     date_str = target_date.strftime("%Y-%m-%d")
     summary, records = _compute_daily_attendance(db, target_date, department, status)

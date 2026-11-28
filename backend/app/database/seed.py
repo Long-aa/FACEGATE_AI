@@ -3,9 +3,10 @@ Seed initial realistic data for FaceGate AI.
 Matches frontend UI specifications and functional workflows.
 """
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import random
+from sqlalchemy import func
 
 # Ensure backend root is on sys.path
 backend_path = Path(__file__).resolve().parent.parent.parent
@@ -71,8 +72,14 @@ def seed_data():
             {
                 "code": "STAFF",
                 "name": "Nhân viên tiêu chuẩn",
-                "description": "Nhân viên văn phòng đăng ký ra vào cửa",
-                "permissions": ["profile:read"],
+                "description": "Nhân viên văn phòng đăng ký khuôn mặt và nhận diện ra vào cửa",
+                "permissions": ["faces:enroll", "recognition:verify"],
+            },
+            {
+                "code": "DEVICE",
+                "name": "Thiết bị phần cứng",
+                "description": "Camera nhận diện và bộ điều khiển rờ-le cửa",
+                "permissions": ["recognition:verify", "doors:control"],
             },
         ]
 
@@ -87,6 +94,9 @@ def seed_data():
                     permissions=r_info["permissions"],
                 )
                 db.add(role)
+                db.flush()
+            else:
+                role.permissions = r_info["permissions"]
                 db.flush()
             roles_dict[r_info["code"]] = role
 
@@ -108,6 +118,42 @@ def seed_data():
                 "status": "ACTIVE",
                 "is_superuser": True,
                 "hashed_password": admin_hashed_pw,
+            },
+            {
+                "employee_id": "SEC-0001",
+                "full_name": "Cán Bộ An Ninh",
+                "email": "security@facegate.ai",
+                "phone": "0900 000 002",
+                "department": "Phòng An Ninh",
+                "position": "Cán bộ trực an ninh",
+                "role": "SECURITY",
+                "status": "ACTIVE",
+                "is_superuser": False,
+                "hashed_password": staff_hashed_pw,
+            },
+            {
+                "employee_id": "DEV-0001",
+                "full_name": "Thiết Bị Cổng Chính",
+                "email": "device@facegate.ai",
+                "phone": "0900 000 003",
+                "department": "Hệ Thống Phần Cứng",
+                "position": "Thiết bị nhận diện & Rờ-le cửa",
+                "role": "DEVICE",
+                "status": "ACTIVE",
+                "is_superuser": False,
+                "hashed_password": staff_hashed_pw,
+            },
+            {
+                "employee_id": "MGR-0001",
+                "full_name": "Quản Lý Nhân Sự",
+                "email": "manager@facegate.ai",
+                "phone": "0900 000 004",
+                "department": "Phòng Nhân Sự",
+                "position": "Trưởng phòng Nhân sự",
+                "role": "STAFF",
+                "status": "ACTIVE",
+                "is_superuser": False,
+                "hashed_password": staff_hashed_pw,
             },
             {
                 "employee_id": "EMP-2045",
@@ -173,7 +219,9 @@ def seed_data():
 
         users_dict = {}
         for u_info in users_data:
-            user = db.query(User).filter(User.employee_id == u_info["employee_id"]).first()
+            user = db.query(User).filter(
+                (User.employee_id == u_info["employee_id"]) | (User.email == u_info["email"])
+            ).first()
             if not user:
                 user = User(
                     employee_id=u_info["employee_id"],
@@ -194,7 +242,10 @@ def seed_data():
             else:
                 if not user.hashed_password:
                     user.hashed_password = u_info["hashed_password"]
-                    db.flush()
+                target_role = roles_dict.get(u_info["role"])
+                if target_role and target_role not in user.roles:
+                    user.roles.append(target_role)
+                db.flush()
             users_dict[u_info["employee_id"]] = user
 
         print(f"Users seeded/verified: {len(users_dict)}")
@@ -214,7 +265,7 @@ def seed_data():
                         quality_score=0.98,
                         samples_count=3,
                         master_photo_url=f"/photos/{emp_id.lower()}_master.jpg",
-                        registered_at=datetime.utcnow() - timedelta(days=30),
+                        registered_at=datetime.now(timezone.utc) - timedelta(days=30),
                         registered_by="EMP-0001",
                         notes="Đăng ký nhận diện hoàn tất tại phòng HR",
                     )
@@ -284,7 +335,7 @@ def seed_data():
                     lock_status=d_info["lock_status"],
                     relay_pin=d_info["relay_pin"],
                     unlock_duration=d_info["unlock_duration"],
-                    last_activity=datetime.utcnow() - timedelta(minutes=random.randint(2, 120)),
+                    last_activity=datetime.now(timezone.utc) - timedelta(minutes=random.randint(2, 120)),
                     last_user_name=d_info["last_user_name"],
                 )
                 db.add(door)
@@ -454,7 +505,8 @@ def seed_data():
         # ── 7. Access Logs (Expanded to 45 realistic logs) ────────
         existing_logs = db.query(AccessLog).count()
         if existing_logs < 20:
-            now = datetime.utcnow()
+            now = datetime.now(timezone.utc)
+            max_log_num = db.query(func.max(AccessLog.log_number)).scalar() or 1299
             active_users = [users_dict["EMP-2045"], users_dict["EMP-2105"], users_dict["EMP-1988"], users_dict["EMP-0001"]]
             cams = [cameras_dict["CAM-01"], cameras_dict["CAM-02"], cameras_dict["CAM-04"]]
             doors = [doors_dict["D-001"], doors_dict["D-002"], doors_dict["D-003"]]
@@ -474,10 +526,11 @@ def seed_data():
             ]
 
             # Logs for past 5 days (hourly distribution for charts)
-            base_log_num = 1200
             for day_offset in range(1, 6):
                 for hour in [8, 9, 10, 11, 12, 14, 15, 16, 17]:
-                    log_time = (now - timedelta(days=day_offset)).replace(hour=hour, minute=random.randint(5, 55))
+                    log_time = (now - timedelta(days=day_offset)).replace(
+                        hour=hour, minute=random.randint(5, 55), second=0, microsecond=0, tzinfo=timezone.utc
+                    )
                     u = random.choice(active_users + [None])
                     d = random.choice(doors)
                     c = random.choice(cams)
@@ -497,7 +550,6 @@ def seed_data():
                         is_unk = False
                         note = None
 
-                    base_log_num += 1
                     sample_logs.append((
                         log_time, u, d, c, res, conf,
                         round(conf / 100, 3), round(1.0 - (conf / 100), 2),
@@ -506,7 +558,7 @@ def seed_data():
 
             for idx, (t, u, d, c, res, conf, cos_s, f_dist, liv, lat, unk, note) in enumerate(sample_logs):
                 log = AccessLog(
-                    log_number=1300 + idx,
+                    log_number=max_log_num + 1 + idx,
                     timestamp=t,
                     user_id=u.id if u else None,
                     employee_id=u.employee_id if u else None,
@@ -536,7 +588,7 @@ def seed_data():
         # ── 8. Alerts (8-10 realistic alerts) ────────────────────
         existing_alerts = db.query(Alert).count()
         if existing_alerts < 6:
-            now = datetime.utcnow()
+            now = datetime.now(timezone.utc)
             alerts_data = [
                 {
                     "alert_type": "Người không xác định",

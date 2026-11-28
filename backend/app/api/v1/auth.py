@@ -13,6 +13,8 @@ from app.core.config import settings
 from app.core.security import (
     create_access_token,
     get_current_user,
+    get_permissions_for_role,
+    normalize_role,
     verify_password,
 )
 from app.database.session import get_db
@@ -34,23 +36,23 @@ router = APIRouter()
 # Helper Functions
 # ---------------------------------------------------------------------------
 def _resolve_user_permissions(user: User) -> List[str]:
-    """Resolve effective permission keys based on user roles and administrative status.
+    """Resolve effective permission keys based on user role, M2M roles, and admin status.
 
     Args:
         user (User): Target user entity.
 
     Returns:
-        List[str]: Combined list of permitted action strings.
+        List[str]: Combined, deduplicated list of permitted action strings.
     """
-    if user.is_superuser or user.role == "ADMIN":
+    if user.is_superuser or normalize_role(user.role) == "ADMIN":
         return ADMIN_WILDCARD_PERMISSION
 
-    permissions: List[str] = []
+    permissions = set(get_permissions_for_role(user.role))
     for role in user.roles:
         if role.permissions and isinstance(role.permissions, list):
-            permissions.extend(role.permissions)
+            permissions.update(role.permissions)
 
-    return permissions
+    return sorted(permissions)
 
 
 def _has_active_face_registration(user: User) -> bool:
@@ -92,9 +94,10 @@ def login(
     user = (
         db.query(User)
         .filter(
+            User.is_deleted == False,
             (User.email.ilike(query_identity))
             | (User.employee_id.ilike(query_identity))
-            | (User.full_name.ilike(query_identity))
+            | (User.full_name.ilike(query_identity)),
         )
         .first()
     )
@@ -106,17 +109,30 @@ def login(
         )
 
     # Step 2: Verify password hash
+    if not user.hashed_password:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tài khoản chưa được thiết lập mật khẩu. Vui lòng liên hệ Quản trị viên.",
+        )
+
     if not verify_password(payload.password, user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Tài khoản hoặc mật khẩu không chính xác",
         )
 
-    # Step 3: Check account lockout status
+    # Step 3: Check account lockout status & allowed login roles
     if user.status == "LOCKED":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tài khoản của bạn đã bị khóa. Vui lòng liên hệ Quản trị viên.",
+        )
+
+    canonical_role = normalize_role(user.role)
+    if canonical_role == "DEVICE":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tài khoản thiết bị phần cứng không được phép đăng nhập cổng quản trị web.",
         )
 
     # Step 4: Resolve permissions and generate JWT

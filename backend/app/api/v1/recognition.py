@@ -92,6 +92,7 @@ class VerifyRequest(BaseModel):
     threshold: Optional[float] = Field(None, description="Dynamic confidence threshold override")
     multi_frame_count: Optional[int] = Field(None, description="Consecutive confirmed frames counter")
     face_count: Optional[int] = Field(1, description="Number of detected faces in the frame")
+    is_uploaded_photo: Optional[bool] = Field(False, description="True only for static uploaded photo verification")
 
 
 class VerifyResponse(BaseModel):
@@ -121,8 +122,12 @@ def compute_face_similarity(vec_a: List[float], vec_b: List[float]) -> float:
     """
     Compute biometric similarity score between two facial encoding vectors.
 
-    Supports both geometric landmark distance vectors (128D) and zero-centered
-    unit embeddings (512D ArcFace).
+    Dispatches to the correct algorithm based on vector dimension:
+    - len >= 256 (512D ArcFace/ResNet): cosine similarity.
+    - len < 256 (128D dlib landmarks): normalized Euclidean distance mapping.
+
+    Using dimension-based dispatch prevents false duplicate positives that occurred
+    with the old mean-even heuristic when 512D embeddings happened to have positive means.
 
     Args:
         vec_a (List[float]): First embedding vector.
@@ -138,29 +143,36 @@ def compute_face_similarity(vec_a: List[float], vec_b: List[float]) -> float:
     if min_len == 0:
         return 0.0
 
-    even_a = [vec_a[i] for i in range(0, min_len, 2)]
-    even_b = [vec_b[i] for i in range(0, min_len, 2)]
-    is_geom_a = (sum(even_a) / len(even_a)) > 0.4
-    is_geom_b = (sum(even_b) / len(even_b)) > 0.4
+    # Dimension-based type detection (replaces fragile mean-even heuristic)
+    deep_a = len(vec_a) >= 256
+    deep_b = len(vec_b) >= 256
 
-    if is_geom_a and is_geom_b:
-        dist = math.sqrt(sum((vec_a[i] - vec_b[i]) ** 2 for i in range(min_len)))
-        threshold_d = 0.58
-        if dist <= threshold_d:
-            sim = 1.0 - (dist / threshold_d) * 0.40
-        else:
-            sim = max(0.0, 0.55 - ((dist - threshold_d) / 0.65) * 0.55)
-        return round(sim, 4)
-    elif is_geom_a != is_geom_b:
+    # Incompatible vector types → cannot compare
+    if deep_a != deep_b:
         return 0.0
 
-    dot = sum(vec_a[i] * vec_b[i] for i in range(min_len))
-    norm_a = math.sqrt(sum(vec_a[i] * vec_a[i] for i in range(min_len)))
-    norm_b = math.sqrt(sum(vec_b[i] * vec_b[i] for i in range(min_len)))
-    if norm_a == 0.0 or norm_b == 0.0:
-        return 0.0
+    if deep_a:
+        # Cosine similarity for 512D unit embeddings
+        dot = sum(vec_a[i] * vec_b[i] for i in range(min_len))
+        norm_a = math.sqrt(sum(vec_a[i] * vec_a[i] for i in range(min_len)))
+        norm_b = math.sqrt(sum(vec_b[i] * vec_b[i] for i in range(min_len)))
+        if norm_a == 0.0 or norm_b == 0.0:
+            return 0.0
+        return max(0.0, min(1.0, dot / (norm_a * norm_b)))
 
-    return max(0.0, min(1.0, dot / (norm_a * norm_b)))
+    # Normalized Euclidean distance mapping for 128D geometric landmark vectors
+    # Calibrated for real webcam landmark jitter across same-person frames:
+    #   dist <= 0.45 -> [0.80, 1.00] (same-person match)
+    #   0.45 < dist <= 0.75 -> [0.50, 0.80) (ambiguous zone)
+    #   dist > 0.75 -> [0.00, 0.50) (different person)
+    dist = math.sqrt(sum((vec_a[i] - vec_b[i]) ** 2 for i in range(min_len)))
+    if dist <= 0.45:
+        sim = 1.0 - (dist / 0.45) * 0.20
+    elif dist <= 0.75:
+        sim = 0.80 - ((dist - 0.45) / 0.30) * 0.30
+    else:
+        sim = max(0.0, 0.50 - ((dist - 0.75) / 0.75) * 0.50)
+    return round(sim, 4)
 
 
 def compute_cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
@@ -290,18 +302,79 @@ async def _extract_ai_features_if_present(payload: VerifyRequest) -> None:
         return
 
     try:
-        ai_result = await ai_client.run_pipeline(payload.image_base64, check_liveness=True)
+        should_check_liveness = not bool(payload.is_uploaded_photo)
+        ai_result = await ai_client.run_pipeline(payload.image_base64, check_liveness=should_check_liveness)
         if ai_result and ai_result.get("face_detected"):
             emb = ai_result.get("embedding")
             if emb and len(emb) == 512:
                 payload.face_vector = emb
-            if payload.liveness_passed is None:
-                payload.liveness_passed = ai_result.get("liveness_passed", True)
-                payload.liveness_score = ai_result.get("liveness_score", 1.0)
+            if should_check_liveness and "liveness_passed" in ai_result:
+                ai_live = bool(ai_result.get("liveness_passed", True))
+                ai_score = float(ai_result.get("liveness_score", 1.0))
+                if payload.liveness_passed is None:
+                    payload.liveness_passed = ai_live
+                    payload.liveness_score = ai_score
+                else:
+                    # Enforce both client-side and server-side anti-spoofing
+                    payload.liveness_passed = bool(payload.liveness_passed) and ai_live
+                    payload.liveness_score = min(float(payload.liveness_score or 1.0), ai_score)
+            elif payload.liveness_passed is None:
+                payload.liveness_passed = True
+                payload.liveness_score = 1.0
             if ai_result.get("face_count", 1) > 1:
                 payload.face_count = ai_result.get("face_count")
     except Exception as exc:
         logger.warning(f"AI Service feature extraction skipped: {exc}")
+
+
+# Track profile IDs already attempted for lazy 128D -> 512D upgrade in this process
+_UPGRADE_ATTEMPTED_IDS: set[str] = set()
+
+
+async def _upgrade_legacy_profiles_to_512d(db: Session) -> int:
+    """
+    Lazily upgrade any ACTIVE 128D FaceProfile that has a master_photo_url
+    to a 512D ArcFace embedding via AI Service so 512D probes can match all users.
+    """
+    upgraded = 0
+    try:
+        active_profiles = db.query(FaceProfile).filter(FaceProfile.status == "ACTIVE").all()
+        for prof in active_profiles:
+            if prof.id in _UPGRADE_ATTEMPTED_IDS:
+                continue
+            vec = prof.get_encoding_vector()
+            if vec and len(vec) >= 256:
+                continue
+            photo = prof.master_photo_url or ""
+            b64_img = photo
+            if photo.startswith("http://") or photo.startswith("https://"):
+                try:
+                    import base64
+                    import httpx
+                    async with httpx.AsyncClient(timeout=5.0) as client:
+                        resp = await client.get(photo)
+                        if resp.status_code == 200 and resp.content:
+                            b64_img = "data:image/jpeg;base64," + base64.b64encode(resp.content).decode("utf-8")
+                except Exception:
+                    b64_img = ""
+
+            if not (b64_img.startswith("data:image") or len(b64_img) > 200):
+                _UPGRADE_ATTEMPTED_IDS.add(prof.id)
+                continue
+
+            _UPGRADE_ATTEMPTED_IDS.add(prof.id)
+            ai_res = await ai_client.run_pipeline(b64_img, check_liveness=False)
+            if ai_res and ai_res.get("face_detected"):
+                emb = ai_res.get("embedding")
+                if isinstance(emb, list) and len(emb) == 512:
+                    prof.set_encoding_vector(emb)
+                    upgraded += 1
+        if upgraded > 0:
+            db.commit()
+            logger.info(f"Auto-upgraded {upgraded} legacy 128D face profile(s) to 512D ArcFace.")
+    except Exception as exc:
+        logger.debug(f"Legacy profile auto-upgrade skipped: {exc}")
+    return upgraded
 
 
 def _match_face_profile(
@@ -325,12 +398,13 @@ def _match_face_profile(
     best_similarity = 0.0
 
     if payload.face_vector and len(payload.face_vector) > 0:
-        # Step 1: pgvector 512D HNSW search
+        # Step 1: pgvector 512D HNSW search (top-2 for ambiguity margin check)
         if len(payload.face_vector) == 512:
             try:
                 from app.models.face import PGVECTOR_AVAILABLE
                 if PGVECTOR_AVAILABLE and hasattr(FaceProfile, "embedding") and hasattr(FaceProfile.embedding, "cosine_distance"):
-                    candidate = (
+                    effective_512 = max(threshold_val, 0.55)
+                    candidates = (
                         db.query(
                             FaceProfile,
                             (1.0 - FaceProfile.embedding.cosine_distance(payload.face_vector)).label("sim")
@@ -338,37 +412,72 @@ def _match_face_profile(
                         .filter(FaceProfile.status == "ACTIVE")
                         .filter(FaceProfile.embedding.isnot(None))
                         .order_by(FaceProfile.embedding.cosine_distance(payload.face_vector))
-                        .first()
+                        .limit(2)
+                        .all()
                     )
-                    if candidate and candidate[0] and candidate[1] is not None:
-                        sim_score = float(candidate[1])
-                        if sim_score >= threshold_val:
-                            face_profile = candidate[0]
+                    if candidates and candidates[0][0] and candidates[0][1] is not None:
+                        top1_prof = candidates[0][0]
+                        sim_score = float(candidates[0][1])
+                        top2_sim = 0.0
+                        if len(candidates) > 1 and candidates[1][0] and candidates[1][1] is not None:
+                            if candidates[1][0].employee_id != top1_prof.employee_id:
+                                top2_sim = float(candidates[1][1])
+                        margin_ok = (top2_sim == 0.0) or ((sim_score - top2_sim) >= 0.05)
+                        if sim_score >= effective_512 and margin_ok:
+                            face_profile = top1_prof
                             best_similarity = sim_score
                             user = db.query(User).filter(
                                 (User.id == face_profile.user_id) | (User.employee_id == face_profile.employee_id),
                                 User.is_deleted == False
                             ).first()
+                        elif sim_score >= effective_512 and not margin_ok:
+                            logger.warning(
+                                f"pgvector ambiguous match rejected: top1={top1_prof.employee_id} ({sim_score:.3f}) "
+                                f"vs top2 ({top2_sim:.3f})"
+                            )
             except Exception as exc:
                 logger.debug(f"pgvector search fallback: {exc}")
 
-        # Step 2: Fallback in-memory comparison
+        # Step 2: Fallback in-memory comparison with strict threshold & ambiguity margin
         if not face_profile:
+            is_deep = len(payload.face_vector) >= 256
+            effective_threshold = max(threshold_val, 0.58) if is_deep else max(threshold_val, 0.76)
             active_profiles = db.query(FaceProfile).filter(FaceProfile.status == "ACTIVE").all()
+            best_prof: Optional[FaceProfile] = None
+            second_best_sim = 0.0
+
             for prof in active_profiles:
                 stored_vec = prof.get_encoding_vector()
-                if stored_vec:
-                    sim = compute_cosine_similarity(payload.face_vector, stored_vec)
-                    if sim > best_similarity:
-                        best_similarity = sim
-                        if sim >= threshold_val:
-                            face_profile = prof
+                if not stored_vec:
+                    continue
+                sim = compute_cosine_similarity(payload.face_vector, stored_vec)
+                if sim > best_similarity:
+                    if best_prof is not None and best_prof.employee_id != prof.employee_id:
+                        second_best_sim = best_similarity
+                    best_similarity = sim
+                    best_prof = prof
+                elif best_prof is None or prof.employee_id != best_prof.employee_id:
+                    if sim > second_best_sim:
+                        second_best_sim = sim
 
-            if face_profile:
+            # Require both threshold pass AND clear separation from 2nd-closest candidate
+            margin_ok = (second_best_sim == 0.0) or ((best_similarity - second_best_sim) >= 0.05)
+            if best_prof:
+                logger.info(
+                    f"Face match ({len(payload.face_vector)}D): top1={best_prof.employee_id} ({best_similarity:.3f}), "
+                    f"top2=({second_best_sim:.3f}), threshold={effective_threshold:.2f}, margin_ok={margin_ok}"
+                )
+            if best_prof and best_similarity >= effective_threshold and margin_ok:
+                face_profile = best_prof
                 user = db.query(User).filter(
                     (User.id == face_profile.user_id) | (User.employee_id == face_profile.employee_id),
                     User.is_deleted == False
                 ).first()
+            elif best_prof and best_similarity >= effective_threshold and not margin_ok:
+                logger.warning(
+                    f"Ambiguous face match rejected: top1={best_prof.employee_id} ({best_similarity:.3f}) "
+                    f"vs top2 ({second_best_sim:.3f})"
+                )
 
     # Step 3: Direct employee_id fallback matching
     if not user and payload.employee_id:
@@ -640,7 +749,10 @@ async def verify_recognition(
     door, camera = _resolve_target_devices(payload.door_id, payload.camera_id, db)
 
     # 3. AI Service Feature Extraction (InsightFace 512D)
+    client_128d_vector = list(payload.face_vector) if payload.face_vector and len(payload.face_vector) < 256 else None
     await _extract_ai_features_if_present(payload)
+    if payload.face_vector and len(payload.face_vector) == 512:
+        await _upgrade_legacy_profiles_to_512d(db)
 
     # 4. Multi-Face Fail-Safe Check
     if payload.face_count and payload.face_count > 1:
@@ -678,6 +790,10 @@ async def verify_recognition(
 
     # 5. Biometric Profile Matching & Confidence Scoring
     matched_user, matched_profile, best_sim = _match_face_profile(payload, threshold_val, db)
+    if not matched_user and client_128d_vector and payload.face_vector and len(payload.face_vector) == 512:
+        # Fallback to client 128D vector only for legacy 128D-only profiles without photos
+        fallback_payload = payload.model_copy(update={"face_vector": client_128d_vector})
+        matched_user, matched_profile, best_sim = _match_face_profile(fallback_payload, threshold_val, db)
     confidence = _calculate_confidence_score(
         payload.simulated_confidence, best_sim, bool(matched_user), threshold_val
     )

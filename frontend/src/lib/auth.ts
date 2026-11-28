@@ -19,6 +19,51 @@ export interface Session {
 
 const SESSION_KEY = "facegate_session";
 
+/** Normalize role string to canonical uppercase */
+export function normalizeRole(role?: string): string {
+  const r = (role || "").trim().toUpperCase();
+  if (r === "EMPLOYEE" || r === "STAFF" || r === "USER" || r === "NHÂN VIÊN" || r === "NHAN VIEN") {
+    return "STAFF";
+  }
+  if (r === "GUARD" || r === "OPERATOR") return "SECURITY";
+  return r;
+}
+
+/**
+ * Nav items allowed per role.
+ * Returns array of hrefs the role can access.
+ */
+export function getAllowedRoutes(role?: string): string[] {
+  const r = normalizeRole(role);
+  if (r === "ADMIN") {
+    return [
+      "/dashboard",
+      "/recognition",
+      "/users",
+      "/face-registration",
+      "/departments",
+      "/access-logs",
+      "/cameras",
+      "/doors",
+      "/reports",
+      "/alerts",
+      "/settings",
+    ];
+  }
+  if (r === "SECURITY") {
+    return [
+      "/dashboard",
+      "/access-logs",
+      "/cameras",
+      "/doors",
+      "/reports",
+      "/alerts",
+    ];
+  }
+  // STAFF / nhân viên (cho phép vào /users/enroll khi chuyển tiếp từ /face-registration)
+  return ["/my-attendance", "/face-registration", "/users/enroll"];
+}
+
 export async function login(usernameOrEmail: string, password: string): Promise<Session> {
   const res = await api.auth.login(usernameOrEmail, password);
   
@@ -30,7 +75,7 @@ export async function login(usernameOrEmail: string, password: string): Promise<
     role: res.user.role,
     avatar: res.user.name.split(" ").map((n: string) => n[0]).slice(-2).join(""),
     department: res.user.department || "Quản Trị",
-    permissions: res.user.permissions || ["*"],
+    permissions: Array.isArray(res.user.permissions) ? res.user.permissions : [],
   };
 
   const session: Session = {
@@ -73,4 +118,18 @@ export function getSession(): Session | null {
 
 export function isAuthenticated(): boolean {
   return getSession() !== null;
+}
+
+export function getDefaultRouteForRole(role?: string): string {
+  const r = normalizeRole(role);
+  if (r === "DEVICE") return "/recognition";
+  if (r === "ADMIN" || r === "SECURITY") return "/dashboard";
+  return "/my-attendance";
+}
+
+export function hasPermission(permission: string, session?: Session | null): boolean {
+  const activeSession = session ?? getSession();
+  if (!activeSession) return false;
+  const perms = activeSession.user.permissions || [];
+  return perms.includes("*") || perms.includes(permission);
 }

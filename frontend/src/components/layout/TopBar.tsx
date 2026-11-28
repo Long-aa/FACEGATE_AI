@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useRouter } from "next/navigation";
-import { getSession, logout } from "@/lib/auth";
+import { getSession, logout, getAllowedRoutes, normalizeRole } from "@/lib/auth";
 import { api } from "@/lib/api";
 import { toast } from "@/components/ui/ToastNotification";
 
@@ -28,6 +28,7 @@ const SYSTEM_NAV_ITEMS: NavigationSearchItem[] = [
   { title: "Quản lý phòng ban & Khối", category: "Tổ chức", path: "/departments", icon: "🏢", desc: "Danh mục phòng ban và phân cấp quyền" },
   { title: "Cài đặt & Tham số thuật toán AI", category: "Cài đặt", path: "/settings", icon: "⚙️", desc: "Cấu hình ngưỡng nhận diện, độ nhạy và hệ thống" },
   { title: "Tổng quan hệ thống FaceGate", category: "Dashboard", path: "/dashboard", icon: "🖥️", desc: "Bảng điều khiển và biểu đồ chỉ số vận hành" },
+  { title: "Chấm công của tôi", category: "Cá nhân", path: "/my-attendance", icon: "🗓️", desc: "Xem giờ check-in, check-out và bảng chấm công theo tháng/ngày" },
 ];
 
 export function TopBar() {
@@ -85,14 +86,17 @@ export function TopBar() {
       document.documentElement.classList.remove("light");
     }
 
-    // Fetch real unread alert count from backend if possible
-    api.alerts.getUnresolvedCount()
-      .then((res) => {
-        if (typeof res?.count === "number") {
-          setUnreadCount(res.count);
-        }
-      })
-      .catch(() => {});
+    // Fetch real unread alert count only for roles with alerts:view permission
+    const role = normalizeRole(session?.user?.role);
+    if (role === "ADMIN" || role === "SECURITY") {
+      api.alerts.getUnresolvedCount()
+        .then((res) => {
+          if (typeof res?.count === "number") {
+            setUnreadCount(res.count);
+          }
+        })
+        .catch(() => {});
+    }
 
     return () => clearInterval(t);
   }, []);
@@ -116,8 +120,12 @@ export function TopBar() {
       return;
     }
     const q = searchQuery.toLowerCase().trim();
+    const session = getSession();
+    const allowed = getAllowedRoutes(session?.user?.role);
     const filtered = SYSTEM_NAV_ITEMS.filter(
-      (item) => item.title.toLowerCase().includes(q) || item.category.toLowerCase().includes(q) || (item.desc && item.desc.toLowerCase().includes(q))
+      (item) =>
+        allowed.includes(item.path) &&
+        (item.title.toLowerCase().includes(q) || item.category.toLowerCase().includes(q) || (item.desc && item.desc.toLowerCase().includes(q)))
     );
     setSearchResults(filtered);
   }, [searchQuery]);
@@ -126,10 +134,6 @@ export function TopBar() {
     if (e) e.preventDefault();
     if (searchResults.length > 0) {
       router.push(searchResults[0].path);
-      setActiveMenu(null);
-      setSearchQuery("");
-    } else if (searchQuery.trim()) {
-      router.push(`/users?q=${encodeURIComponent(searchQuery.trim())}`);
       setActiveMenu(null);
       setSearchQuery("");
     }

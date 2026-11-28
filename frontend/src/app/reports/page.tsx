@@ -442,9 +442,10 @@ export default function ReportsPage() {
   const [reportData, setReportData] = useState<any>(null);
 
   // Time attendance state
-  const [attendanceDate, setAttendanceDate] = useState<string>(
-    new Date().toISOString().slice(0, 10)
-  );
+  const [attendanceDate, setAttendanceDate] = useState<string>(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  });
   const [attendanceDept, setAttendanceDept] = useState<string>("");
   const [attendanceStatus, setAttendanceStatus] = useState<string>("ALL");
   const [attendanceData, setAttendanceData] = useState<any>(null);

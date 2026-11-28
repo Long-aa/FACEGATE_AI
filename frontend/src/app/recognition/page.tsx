@@ -6,6 +6,7 @@ import Image from "next/image";
 import { Sidebar } from "@/components/navigation/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
 import { api } from "@/lib/api";
+import { getSession, getAllowedRoutes, hasPermission } from "@/lib/auth";
 import { toast } from "@/components/ui/ToastNotification";
 import {
   RecognitionPipelineController,
@@ -164,6 +165,10 @@ export default function RecognitionPage() {
 
   // 3. Load DB data: Cameras, Doors, Stats, Logs, Settings
   const fetchData = useCallback(async () => {
+    const session = getSession();
+    if (!session || !getAllowedRoutes(session.user.role).includes("/recognition")) {
+      return;
+    }
     try {
       // Fetch cameras
       const camData = await api.cameras.list();
@@ -192,19 +197,23 @@ export default function RecognitionPage() {
         setDoorOpen(mainDoor.lock_status === "Unlocked");
       }
 
-      // Fetch stats
-      const stats = await api.dashboard.getStats();
-      if (stats) {
-        const total = stats.today_access_count ?? stats.today_entries ?? 0;
-        const granted = stats.granted_count ?? stats.success_recognitions ?? 0;
-        const denied = stats.denied_count ?? stats.denied_access ?? 0;
-        const avgConfidence = Number(stats.success_rate ?? stats.recognition_rate ?? 0);
-        setStatsData({
-          total,
-          granted,
-          denied,
-          avgConfidence,
-        });
+      // Fetch stats (only for roles with dashboard:view permission)
+      if (hasPermission("dashboard:view", session)) {
+        try {
+          const stats = await api.dashboard.getStats();
+          if (stats) {
+            const total = stats.today_access_count ?? stats.today_entries ?? 0;
+            const granted = stats.granted_count ?? stats.success_recognitions ?? 0;
+            const denied = stats.denied_count ?? stats.denied_access ?? 0;
+            const avgConfidence = Number(stats.success_rate ?? stats.recognition_rate ?? 0);
+            setStatsData({
+              total,
+              granted,
+              denied,
+              avgConfidence,
+            });
+          }
+        } catch {}
       }
 
       // Fetch real recognition logs from PostgreSQL
@@ -240,15 +249,17 @@ export default function RecognitionPage() {
         }
       }
 
-      // Fetch settings
-      const res = await api.settings.get();
-      const settings = res?.settings || {};
-      if (settings) {
-        if (settings["detection_threshold"]) setThreshold(parseFloat(settings["detection_threshold"]));
-        if (settings["ai_model"]) setSelectedModel(settings["ai_model"]);
-      }
+      // Fetch settings (optional, skip silently if role lacks settings permission)
+      try {
+        const res = await api.settings.get();
+        const settings = res?.settings || {};
+        if (settings) {
+          if (settings["detection_threshold"]) setThreshold(parseFloat(settings["detection_threshold"]));
+          if (settings["ai_model"]) setSelectedModel(settings["ai_model"]);
+        }
+      } catch {}
     } catch (err) {
-      console.error("Error fetching recognition data from DB:", err);
+      console.warn("Error fetching recognition data from DB:", err);
     }
   }, [liveVerification]);
 
@@ -544,6 +555,59 @@ export default function RecognitionPage() {
       console.error("Error during AI scan:", err);
     } finally {
       setTimeout(() => setIsScanning(false), 1000);
+    }
+  };
+
+  // 9b. Nhận diện khuôn mặt trực tiếp từ ảnh tải lên (512D ArcFace qua AI Service)
+  const handleImageUploadVerify = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setIsScanning(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("Không thể đọc tệp ảnh"));
+        reader.readAsDataURL(file);
+      });
+
+      const res = await api.recognition.verify({
+        image_base64: dataUrl,
+        camera_id: activeChannel?.id,
+        door_id: activeDoor?.id,
+        threshold,
+        liveness_passed: true,
+        liveness_score: 0.99,
+        is_uploaded_photo: true,
+      });
+
+      setLiveVerification({
+        result: res.result === "GRANTED" ? "GRANTED" : res.result === "DENIED" ? "DENIED" : "UNKNOWN",
+        userName: res.user_name || "Người lạ (Unknown)",
+        employeeId: res.employee_id || "--",
+        department: res.department || "Khách",
+        confidence: Number(res.confidence || 0),
+        livenessPassed: res.liveness_passed ?? true,
+        timestamp: new Date().toLocaleTimeString("vi-VN"),
+        doorName: activeDoor?.name || "--",
+        cameraName: activeChannel?.name || "--",
+        doorUnlocked: res.result === "GRANTED",
+        autoLockSeconds: 5,
+        message: res.message || "",
+      });
+
+      if (res.result === "GRANTED") {
+        toast.success(`Nhận diện thành công: ${res.user_name} (${Number(res.confidence || 0).toFixed(1)}%)`, "MỞ CỬA");
+      } else {
+        toast.warning(res.message || `Không khớp nhân viên (${res.result})`, "CẢNH BÁO NHẬN DIỆN");
+      }
+      await fetchData();
+    } catch (err: any) {
+      toast.error(err?.message || "Lỗi khi nhận diện từ ảnh tải lên", "LỖI NHẬN DIỆN ẢNH");
+    } finally {
+      setIsScanning(false);
     }
   };
 
@@ -1260,6 +1324,31 @@ export default function RecognitionPage() {
                     >
                       {isScanning ? "Đang quét AI..." : "Làm mới AI"}
                     </button>
+
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        padding: "6px 12px",
+                        background: "rgba(59, 130, 246, 0.14)",
+                        border: "1px solid rgba(59, 130, 246, 0.35)",
+                        borderRadius: 6,
+                        color: "#60A5FA",
+                        fontSize: 11,
+                        fontWeight: 600,
+                        cursor: isScanning ? "not-allowed" : "pointer",
+                      }}
+                    >
+                      <span>📷 Nhận diện Ảnh</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        disabled={isScanning}
+                        onChange={handleImageUploadVerify}
+                        style={{ display: "none" }}
+                      />
+                    </label>
 
                     <button
                       onClick={useWebcam ? stopWebcam : startWebcam}

@@ -11,7 +11,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_active_admin, get_current_user
+from app.core.security import get_current_active_admin, require_permission
 from app.database.session import get_db
 from app.models.alert import Alert
 from app.models.audit import AuditLog
@@ -78,7 +78,7 @@ def list_alerts(
     status: Optional[str] = Query(None, description="UNRESOLVED, INVESTIGATING, PENDING, RESOLVED"),
     time_range: Optional[str] = Query(None, description="24h, 7d, all"),
     limit: Optional[int] = Query(None, ge=1, le=1000, description="Max alerts to return"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("alerts:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -127,7 +127,7 @@ def list_alerts(
 
 @router.get("/unresolved-count")
 def get_unresolved_alerts_count(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("alerts:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -147,7 +147,7 @@ def get_unresolved_alerts_count(
 @router.put("/{alert_id}/resolve", response_model=AlertOut)
 def resolve_alert(
     alert_id: str,
-    current_user: Optional[User] = Depends(get_current_user),
+    current_user: Optional[User] = Depends(require_permission("alerts:resolve")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -195,7 +195,7 @@ def resolve_alert(
 
 @router.put("/acknowledge-all")
 def acknowledge_all_alerts(
-    current_user: Optional[User] = Depends(get_current_user),
+    current_user: Optional[User] = Depends(require_permission("alerts:resolve")),
     db: Session = Depends(get_db),
 ) -> Any:
     """

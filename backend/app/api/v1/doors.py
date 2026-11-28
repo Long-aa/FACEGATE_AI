@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_active_admin, get_current_user
+from app.core.security import get_current_active_admin, get_current_user, require_permission
 from app.database.session import get_db
 from app.models.audit import AuditLog
 from app.models.camera import Camera
@@ -396,7 +396,7 @@ def delete_door(
 @router.post("/{door_id}/unlock", response_model=DoorActionResponse)
 async def unlock_door(
     door_id: str,
-    current_user: Optional[User] = Depends(get_current_user),
+    current_user: Optional[User] = Depends(require_permission("doors:control")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -458,7 +458,7 @@ async def unlock_door(
 @router.post("/{door_id}/lock", response_model=DoorActionResponse)
 async def lock_door(
     door_id: str,
-    current_user: Optional[User] = Depends(get_current_user),
+    current_user: Optional[User] = Depends(require_permission("doors:control")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -546,7 +546,7 @@ def get_virtual_door_state(
 async def simulate_door_event(
     door_id: str,
     payload: SimulateDoorRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("doors:control")),
     db: Session = Depends(get_db),
 ) -> Any:
     """

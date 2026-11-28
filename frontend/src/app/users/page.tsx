@@ -2241,6 +2241,7 @@ export default function UsersPage() {
         quality_score: 0.98,
         samples_count: 30,
         master_photo_url: photoUrl,
+        image_base64: enrollData?.photoUrl || undefined,
         overwrite: true,
       });
 

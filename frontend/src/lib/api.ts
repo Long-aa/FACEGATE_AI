@@ -5,7 +5,7 @@
  */
 
 const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
+  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 function getAuthHeader(): Record<string, string> {
   if (typeof window === "undefined") return {};
@@ -191,6 +191,15 @@ export const api = {
       return request<any>(`/api/v1/access-logs?${sp.toString()}`);
     },
     get: (id: string) => request<any>(`/api/v1/access-logs/${id}`),
+    /** Lấy lịch sử chấm công của chính nhân viên đang đăng nhập */
+    myLogs: (params: { date_from?: string; date_to?: string; page?: number; limit?: number } = {}) => {
+      const sp = new URLSearchParams();
+      if (params.date_from) sp.append("date_from", params.date_from);
+      if (params.date_to)   sp.append("date_to", params.date_to);
+      sp.append("page",  String(params.page  ?? 1));
+      sp.append("limit", String(params.limit ?? 100));
+      return request<any>(`/api/v1/access-logs/my?${sp.toString()}`);
+    },
     getExportUrl: (params?: { status?: string; format?: string; search?: string }) => {
       const sp = new URLSearchParams();
       if (params?.status) sp.append("result", params.status);
@@ -392,6 +401,7 @@ export const api = {
       threshold?: number;
       multi_frame_count?: number;
       face_count?: number;
+      is_uploaded_photo?: boolean;
       simulated_confidence?: number;
       confidence_threshold?: number;
     }) =>
@@ -432,6 +442,7 @@ export const api = {
       quality_score?: number;
       samples_count?: number;
       master_photo_url?: string;
+      image_base64?: string;
       overwrite?: boolean;
     }) =>
       request<any>("/api/v1/faces/enroll", {

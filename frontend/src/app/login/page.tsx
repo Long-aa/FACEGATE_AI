@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
-import { login, getSession } from "@/lib/auth";
+import { login, getSession, getDefaultRouteForRole } from "@/lib/auth";
 
 function Spinner() {
   return (
@@ -183,14 +183,15 @@ function FaceGateLogo() {
 function DemoHint({ onFill }: { onFill: (u: string, p: string) => void }) {
   const [open, setOpen] = useState(false);
   const demos = [
-    { label: "Super Admin", username: "admin@facegate.ai", password: "Admin@123", color: "#EF4444" },
-    { label: "Bảo Vệ", username: "security@facegate.ai", password: "Password@123", color: "#00D4AA" },
-    { label: "Quản Lý", username: "manager@facegate.ai", password: "Password@123", color: "#8B5CF6" },
+    { label: "Super Admin (Quản trị viên)", username: "admin@facegate.ai", password: "Admin@123", color: "#EF4444" },
+    { label: "Cán Bộ An Ninh", username: "security@facegate.ai", password: "Password@123", color: "#00D4AA" },
+    { label: "Nhân Viên", username: "an.nguyen@aiaccess.corp", password: "Password@123", color: "#3B82F6" },
   ];
 
   return (
-    <div style={{ position: "relative" }}>
+    <div style={{ position: "relative", display: "flex", justifyContent: "center", width: "100%" }}>
       <button
+        type="button"
         onClick={() => setOpen(!open)}
         style={{
           background: "none", border: "1px solid rgba(0,212,170,0.3)",
@@ -213,31 +214,32 @@ function DemoHint({ onFill }: { onFill: (u: string, p: string) => void }) {
         <div
           style={{
             position: "absolute",
-            bottom: "calc(100% + 8px)",
+            bottom: "calc(100% + 10px)",
             left: "50%",
             transform: "translateX(-50%)",
             background: "rgba(13,19,33,0.98)",
-            border: "1px solid rgba(0,212,170,0.2)",
+            border: "1px solid rgba(0,212,170,0.25)",
             borderRadius: 12,
-            padding: 16,
-            minWidth: 280,
-            boxShadow: "0 -20px 60px rgba(0,0,0,0.5)",
-            animation: "fadeInUp 0.2s ease both",
-            zIndex: 10,
+            padding: 14,
+            width: "min(330px, 100%)",
+            boxShadow: "0 -20px 60px rgba(0,0,0,0.6)",
+            zIndex: 30,
           }}
         >
-          <p style={{ color: "#94A3B8", fontSize: 11, marginBottom: 10, textTransform: "uppercase", letterSpacing: 1 }}>
+          <p style={{ color: "#94A3B8", fontSize: 11, marginBottom: 10, textTransform: "uppercase", letterSpacing: 1, textAlign: "left" }}>
             Tài Khoản Database Thật
           </p>
           {demos.map((d) => (
             <button
+              type="button"
               key={d.username}
               onClick={() => { onFill(d.username, d.password); setOpen(false); }}
               style={{
-                display: "flex", alignItems: "center", justifyContent: "space-between",
+                display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10,
                 width: "100%", padding: "10px 12px", marginBottom: 6,
                 background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.06)",
                 borderRadius: 8, cursor: "pointer", color: "white", fontSize: 13,
+                textAlign: "left",
                 transition: "all 0.15s",
               }}
               onMouseEnter={e => {
@@ -249,14 +251,14 @@ function DemoHint({ onFill }: { onFill: (u: string, p: string) => void }) {
                 (e.currentTarget as HTMLButtonElement).style.borderColor = "rgba(255,255,255,0.06)";
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <div style={{ width: 8, height: 8, borderRadius: "50%", background: d.color }} />
-                <div>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
+                <div style={{ width: 8, height: 8, borderRadius: "50%", background: d.color, flexShrink: 0 }} />
+                <div style={{ minWidth: 0 }}>
                   <div style={{ fontWeight: 600, color: "#F1F5F9" }}>{d.label}</div>
-                  <div style={{ fontSize: 11, color: "#64748B" }}>{d.username}</div>
+                  <div style={{ fontSize: 11, color: "#64748B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{d.username}</div>
                 </div>
               </div>
-              <span style={{ fontSize: 11, color: "#00D4AA", opacity: 0.7 }}>Dùng →</span>
+              <span style={{ fontSize: 11, color: "#00D4AA", opacity: 0.85, flexShrink: 0, whiteSpace: "nowrap" }}>Dùng →</span>
             </button>
           ))}
         </div>
@@ -279,9 +281,10 @@ export default function LoginPage() {
 
   useEffect(() => {
     setMounted(true);
-    // If already logged in → redirect
-    if (getSession()) {
-      router.replace("/dashboard");
+    // If already logged in → redirect to role-appropriate home route
+    const existing = getSession();
+    if (existing) {
+      router.replace(getDefaultRouteForRole(existing.user.role));
     }
   }, [router]);
 
@@ -300,7 +303,7 @@ export default function LoginPage() {
       if (session) {
         setSuccess(true);
         await new Promise((r) => setTimeout(r, 600));
-        router.replace("/dashboard");
+        router.replace(getDefaultRouteForRole(session.user.role));
       } else {
         setLoading(false);
         setError("Sai email/tên đăng nhập hoặc mật khẩu.");
@@ -545,7 +548,7 @@ export default function LoginPage() {
                   type="text"
                   value={username}
                   onChange={(e) => { setUsername(e.target.value); setError(""); }}
-                  placeholder="admin / security / manager"
+                  placeholder="admin / security / an.nguyen"
                   autoComplete="username"
                   className="input-focus"
                   style={{

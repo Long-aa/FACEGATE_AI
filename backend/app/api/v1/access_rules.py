@@ -4,12 +4,13 @@ Allows defining time-based and department-based access control policies per door
 """
 from __future__ import annotations
 
+import re
 from typing import Any, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_active_admin, get_current_user
+from app.core.security import get_current_user, require_permission
 from app.database.session import get_db
 from app.models.access_rule import AccessRule
 from app.models.audit import AuditLog
@@ -29,12 +30,91 @@ router = APIRouter()
 
 DEFAULT_START_TIME: str = "00:00:00"
 DEFAULT_END_TIME: str = "23:59:59"
-ALL_DAYS_OF_WEEK: list[int] = [1, 2, 3, 4, 5, 6, 7]
+ALL_DAYS_OF_WEEK: List[int] = [1, 2, 3, 4, 5, 6, 7]
+TIME_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SERIALIZATION HELPER
+# VALIDATION & SERIALIZATION HELPERS
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _normalize_optional_str(value: Optional[str]) -> Optional[str]:
+    """Strip whitespace and convert empty strings to None (prevents FK '' errors)."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned if cleaned else None
+
+
+def _normalize_time_str(time_val: Optional[str], default: str) -> str:
+    """Normalize HH:MM or HH:MM:SS string to HH:MM:SS and validate format.
+
+    Args:
+        time_val (Optional[str]): Input time string.
+        default (str): Fallback time if input is None or empty.
+
+    Returns:
+        str: Validated 8-character HH:MM:SS time string.
+
+    Raises:
+        HTTPException: 400 if the time format is invalid.
+    """
+    cleaned = _normalize_optional_str(time_val)
+    if cleaned is None:
+        return default
+    match = TIME_PATTERN.match(cleaned)
+    if not match:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Định dạng thời gian không hợp lệ '{cleaned}' (yêu cầu HH:MM hoặc HH:MM:SS)",
+        )
+    hour, minute, second = match.group(1), match.group(2), match.group(3) or "00"
+    return f"{hour}:{minute}:{second}"
+
+
+def _validate_time_window(start_time: str, end_time: str) -> None:
+    """Ensure start_time is not after end_time."""
+    if start_time > end_time:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Giờ bắt đầu ({start_time}) không được lớn hơn giờ kết thúc ({end_time})",
+        )
+
+
+def _validate_allowed_days(days: Optional[List[int]]) -> List[int]:
+    """Validate and deduplicate ISO weekday numbers (1=Mon .. 7=Sun)."""
+    if days is None:
+        return list(ALL_DAYS_OF_WEEK)
+    invalid = [d for d in days if not isinstance(d, int) or d < 1 or d > 7]
+    if invalid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Ngày trong tuần không hợp lệ: {invalid} (chỉ nhận 1..7)",
+        )
+    return sorted(set(days))
+
+
+def _validate_door_and_user(
+    db: Session,
+    door_id: Optional[str],
+    user_id: Optional[str],
+) -> None:
+    """Verify referenced Door and User exist before persisting an AccessRule."""
+    if door_id is not None:
+        door = db.query(Door).filter(Door.id == door_id).first()
+        if not door:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Cửa với ID '{door_id}' không tồn tại",
+            )
+
+    if user_id is not None:
+        user = db.query(User).filter(User.id == user_id).first()
+        if not user:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Nhân viên với ID '{user_id}' không tồn tại",
+            )
 
 def _format_access_rule_response(rule: AccessRule) -> AccessRuleOut:
     """
@@ -110,7 +190,7 @@ def list_access_rules(
 @router.post("", response_model=AccessRuleOut, status_code=status.HTTP_201_CREATED)
 def create_access_rule(
     payload: AccessRuleCreate,
-    current_user: User = Depends(get_current_active_admin),
+    current_user: User = Depends(require_permission("access_rules:manage")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -118,47 +198,47 @@ def create_access_rule(
 
     Args:
         payload (AccessRuleCreate): Rule parameters.
-        current_user (User): Admin performing rule creation.
+        current_user (User): Authorized user (Admin or Security) performing rule creation.
         db (Session): Database session.
 
     Returns:
         AccessRuleOut: Created access rule entity.
 
     Raises:
-        HTTPException: If target door or specified user does not exist.
+        HTTPException: If door/user does not exist or schedule parameters are invalid.
     """
-    # 1. Validation: Verify door existence
-    door = db.query(Door).filter(Door.id == payload.door_id).first()
-    if not door:
+    clean_name = payload.name.strip()
+    if not clean_name:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Cửa với ID '{payload.door_id}' không tồn tại",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tên quy tắc truy cập không được để trống",
         )
 
-    # 2. Validation: Verify user existence if specified
-    if payload.user_id:
-        user = db.query(User).filter(User.id == payload.user_id).first()
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Nhân viên với ID '{payload.user_id}' không tồn tại",
-            )
+    clean_user_id = _normalize_optional_str(payload.user_id)
+    clean_department = _normalize_optional_str(payload.department)
+    _validate_door_and_user(db, payload.door_id, clean_user_id)
 
-    # 3. Create AccessRule entity
+    start_time = _normalize_time_str(payload.start_time, DEFAULT_START_TIME)
+    end_time = _normalize_time_str(payload.end_time, DEFAULT_END_TIME)
+    _validate_time_window(start_time, end_time)
+    allowed_days = _validate_allowed_days(payload.allowed_days)
+
+    # Create AccessRule entity and flush so rule.id is populated for AuditLog
     rule = AccessRule(
-        name=payload.name,
-        description=payload.description,
+        name=clean_name,
+        description=_normalize_optional_str(payload.description),
         door_id=payload.door_id,
-        user_id=payload.user_id,
-        department=payload.department,
-        start_time=payload.start_time or DEFAULT_START_TIME,
-        end_time=payload.end_time or DEFAULT_END_TIME,
-        allowed_days=payload.allowed_days or ALL_DAYS_OF_WEEK,
+        user_id=clean_user_id,
+        department=clean_department,
+        start_time=start_time,
+        end_time=end_time,
+        allowed_days=allowed_days,
         is_active=payload.is_active,
     )
     db.add(rule)
+    db.flush()
 
-    # 4. Audit Log & Commit
+    # Audit Log & Commit
     audit = AuditLog(
         action="ACCESS_RULE_CREATE",
         user_id=current_user.id,
@@ -207,7 +287,7 @@ def get_access_rule(
 def update_access_rule(
     rule_id: str,
     payload: AccessRuleUpdate,
-    current_user: User = Depends(get_current_active_admin),
+    current_user: User = Depends(require_permission("access_rules:manage")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -216,14 +296,14 @@ def update_access_rule(
     Args:
         rule_id (str): Rule identifier to update.
         payload (AccessRuleUpdate): Updated values.
-        current_user (User): Admin executing update.
+        current_user (User): Authorized user (Admin or Security) executing update.
         db (Session): Database session.
 
     Returns:
         AccessRuleOut: Updated rule details.
 
     Raises:
-        HTTPException: If rule does not exist.
+        HTTPException: If rule/door/user does not exist or schedule parameters are invalid.
     """
     rule = db.query(AccessRule).filter(AccessRule.id == rule_id).first()
     if not rule:
@@ -233,21 +313,41 @@ def update_access_rule(
         )
 
     if payload.name is not None:
-        rule.name = payload.name
+        clean_name = payload.name.strip()
+        if not clean_name:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Tên quy tắc truy cập không được để trống",
+            )
+        rule.name = clean_name
     if payload.description is not None:
-        rule.description = payload.description
+        rule.description = _normalize_optional_str(payload.description)
     if payload.door_id is not None:
+        _validate_door_and_user(db, payload.door_id, None)
         rule.door_id = payload.door_id
     if payload.user_id is not None:
-        rule.user_id = payload.user_id
+        clean_user_id = _normalize_optional_str(payload.user_id)
+        _validate_door_and_user(db, None, clean_user_id)
+        rule.user_id = clean_user_id
     if payload.department is not None:
-        rule.department = payload.department
-    if payload.start_time is not None:
-        rule.start_time = payload.start_time
-    if payload.end_time is not None:
-        rule.end_time = payload.end_time
+        rule.department = _normalize_optional_str(payload.department)
+
+    new_start = (
+        _normalize_time_str(payload.start_time, DEFAULT_START_TIME)
+        if payload.start_time is not None
+        else rule.start_time
+    )
+    new_end = (
+        _normalize_time_str(payload.end_time, DEFAULT_END_TIME)
+        if payload.end_time is not None
+        else rule.end_time
+    )
+    _validate_time_window(new_start, new_end)
+    rule.start_time = new_start
+    rule.end_time = new_end
+
     if payload.allowed_days is not None:
-        rule.allowed_days = payload.allowed_days
+        rule.allowed_days = _validate_allowed_days(payload.allowed_days)
     if payload.is_active is not None:
         rule.is_active = payload.is_active
 
@@ -269,7 +369,7 @@ def update_access_rule(
 @router.delete("/{rule_id}")
 def delete_access_rule(
     rule_id: str,
-    current_user: User = Depends(get_current_active_admin),
+    current_user: User = Depends(require_permission("access_rules:manage")),
     db: Session = Depends(get_db),
 ) -> Any:
     """

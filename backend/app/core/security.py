@@ -4,7 +4,7 @@ Handles password hashing with bcrypt, JWT token generation/validation,
 and FastAPI authentication dependencies.
 """
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
@@ -165,3 +165,102 @@ def get_current_active_admin(
             detail="Bạn không có quyền truy cập chức năng này (Yêu cầu quyền Quản trị viên)",
         )
     return current_user
+
+
+# ---------------------------------------------------------------------------
+# Permission Matrix (theo Use Case diagram - 4 Actors)
+# ---------------------------------------------------------------------------
+# 4 Actors:
+#   - ADMIN    : Quản trị viên (UC1, UC2, UC4 báo cáo, UC5 toàn quyền)
+#   - SECURITY : Cán bộ an ninh (UC1 login, UC4 giám sát/cảnh báo/báo cáo, điều khiển cửa)
+#   - USER     : Nhân viên (UC1 login, UC2 tự đăng ký khuôn mặt, UC3 nhận diện khuôn mặt)
+#   - DEVICE   : Thiết bị phần cứng (UC3 thu nhận khung hình camera, kích hoạt mở rờ-le cửa)
+_ROLE_ALIASES: Dict[str, str] = {
+    "EMPLOYEE": "USER",
+    "STAFF": "USER",
+    "NHÂN VIÊN": "USER",
+    "NHAN VIEN": "USER",
+    "OPERATOR": "SECURITY",
+    "GUARD": "SECURITY",
+}
+
+_ROLE_PERMISSION_MAP: Dict[str, List[str]] = {
+    # UC1 - Xác thực & Phân quyền
+    "roles:manage":           ["ADMIN"],
+    # UC2 - Đăng ký sinh trắc học (Admin & Nhân viên tự đăng ký)
+    "faces:enroll":           ["ADMIN", "USER"],
+    "faces:delete":           ["ADMIN"],
+    # UC3 - Nhận diện & kiểm soát cửa
+    "recognition:verify":     ["ADMIN", "USER", "DEVICE"],
+    "doors:control":          ["ADMIN", "SECURITY", "DEVICE"],
+    "doors:manage":           ["ADMIN"],
+    "cameras:manage":         ["ADMIN"],
+    "access_rules:manage":    ["ADMIN"],
+    # UC4 - Giám sát & báo cáo (Admin & Cán bộ an ninh)
+    "dashboard:view":         ["ADMIN", "SECURITY"],
+    "reports:view":           ["ADMIN", "SECURITY"],
+    "reports:export":         ["ADMIN", "SECURITY"],
+    "alerts:view":            ["ADMIN", "SECURITY"],
+    "alerts:resolve":         ["ADMIN", "SECURITY"],
+    "access_logs:view":       ["ADMIN", "SECURITY"],
+    # UC5 - Quản trị hệ thống (chỉ Admin)
+    "users:manage":           ["ADMIN"],
+    "departments:manage":     ["ADMIN"],
+    "settings:edit":          ["ADMIN"],
+    "audit:view":             ["ADMIN"],
+}
+
+
+def normalize_role(role: Optional[str]) -> str:
+    """Normalize role aliases (EMPLOYEE/STAFF -> USER, OPERATOR -> SECURITY)."""
+    raw = (role or "USER").strip().upper()
+    return _ROLE_ALIASES.get(raw, raw)
+
+
+def get_permissions_for_role(role: Optional[str]) -> List[str]:
+    """Return all permission keys granted to a role by _ROLE_PERMISSION_MAP."""
+    normalized = normalize_role(role)
+    if normalized == "ADMIN":
+        return ["*"]
+    return sorted(
+        perm_key
+        for perm_key, allowed_roles in _ROLE_PERMISSION_MAP.items()
+        if normalized in allowed_roles
+    )
+
+
+def require_permission(permission_key: str) -> Callable[..., User]:
+    """FastAPI dependency factory: enforce role-based permission on an endpoint.
+
+    Usage::
+
+        @router.delete("/{id}")
+        def delete_item(
+            id: str,
+            current_user: User = Depends(require_permission("users:manage")),
+        ):
+            ...
+
+    Args:
+        permission_key (str): Permission key from _ROLE_PERMISSION_MAP.
+
+    Returns:
+        Callable: FastAPI ``Depends``-compatible dependency function.
+
+    Raises:
+        HTTPException: 403 if the user's role is not in the allowed list.
+    """
+    def _check(current_user: User = Depends(get_current_user)) -> User:
+        allowed_roles = _ROLE_PERMISSION_MAP.get(permission_key, [])
+        user_role = normalize_role(current_user.role)
+        is_superuser = getattr(current_user, "is_superuser", False)
+        if not is_superuser and user_role not in allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Bạn không có quyền thực hiện thao tác '{permission_key}'. "
+                    f"Yêu cầu một trong các vai trò: {', '.join(allowed_roles)}."
+                ),
+            )
+        return current_user
+    return _check

@@ -12,8 +12,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_active_admin, get_current_user
+from app.core.security import get_current_active_admin, get_current_user, normalize_role, require_permission
 from app.database.session import get_db
+from app.integrations.ai_service_client import ai_client
 from app.models.audit import AuditLog
 from app.models.face import FaceProfile
 from app.models.user import User
@@ -23,7 +24,14 @@ from app.websocket.manager import ws_manager
 # Constants
 # ---------------------------------------------------------------------------
 DEFAULT_SIMILARITY_THRESHOLD = 0.60
-DUPLICATE_SIMILARITY_THRESHOLD = 0.72
+
+# Threshold dùng để phát hiện khuôn mặt trùng lặp khi đăng ký mới.
+# - Vector 512D (ResNet/ArcFace): ngưỡng cao 0.85 (cosine similarity).
+# - Vector 128D (dlib geometric): ngưỡng thấp hơn 0.72 (Euclidean mapping).
+DUPLICATE_SIMILARITY_THRESHOLD_512D = 0.85
+DUPLICATE_SIMILARITY_THRESHOLD_128D = 0.72
+VECTOR_DIMENSION_BOUNDARY = 256   # >= 256 → deep embedding (512D); < 256 → landmark (128D)
+
 MINIMUM_VECTOR_LENGTH = 16
 MINIMUM_QUALITY_SCORE = 0.50
 MINIMUM_CAMERA_WIDTH = 640
@@ -31,7 +39,7 @@ MINIMUM_CAMERA_HEIGHT = 480
 DEFAULT_SAMPLE_COUNT = 30
 DEFAULT_QUALITY_SCORE = 0.98
 
-EMPLOYEE_ID_REGEX = re.compile(r"^EMP-[A-Za-z0-9\-_]{2,26}$")
+EMPLOYEE_ID_REGEX = re.compile(r"^[A-Za-z]{2,10}-[A-Za-z0-9\-_]{2,26}$")
 
 router = APIRouter()
 
@@ -68,6 +76,7 @@ class EnrollFaceRequest(BaseModel):
     quality_score: Optional[float] = 0.95
     samples_count: Optional[int] = DEFAULT_SAMPLE_COUNT
     master_photo_url: Optional[str] = None
+    image_base64: Optional[str] = None
     registered_by: Optional[str] = "Admin"
     notes: Optional[str] = None
     overwrite: Optional[bool] = False
@@ -87,12 +96,37 @@ class CameraCheckRequest(BaseModel):
 # ---------------------------------------------------------------------------
 # Biometric Math & Similarity Functions
 # ---------------------------------------------------------------------------
+def _is_deep_embedding(vec: List[float]) -> bool:
+    """Detect whether a face vector is a deep embedding (512D) or geometric landmark (128D).
+
+    Deep ResNet/ArcFace 512D embeddings are zero-centered unit vectors (many negative values),
+    while dlib 128D geometric landmark ratio vectors are strictly non-negative.
+    We use vector dimension as the primary discriminator (>= VECTOR_DIMENSION_BOUNDARY),
+    falling back to sign analysis to avoid false positives from the old mean-even heuristic.
+
+    Args:
+        vec (List[float]): Feature vector to classify.
+
+    Returns:
+        bool: True if deep embedding (cosine similarity should be used), False if geometric.
+    """
+    if len(vec) >= VECTOR_DIMENSION_BOUNDARY:
+        return True
+    # For shorter vectors: check presence of negative components (geometric landmark vectors
+    # are always non-negative, deep embeddings have roughly half negative values).
+    negative_count = sum(1 for v in vec if v < 0.0)
+    return negative_count > len(vec) // 4
+
+
 def compute_face_similarity(vec_a: List[float], vec_b: List[float]) -> float:
     """Compute biometric similarity between two face feature vectors.
 
-    Supports both geometric landmark distance ratio vectors and deep ResNet unit embeddings:
-    - Geometric vectors: uses normalized Euclidean distance mapping.
-    - Deep embeddings: uses cosine similarity.
+    Dispatches to the correct algorithm based on vector type:
+    - 512D ResNet / ArcFace deep embeddings → cosine similarity.
+    - 128D dlib geometric landmark vectors → normalized Euclidean distance mapping.
+
+    Using dimension-based dispatch (instead of mean-value heuristic) prevents false
+    duplicate positives when both 512D vectors happen to have positive mean values.
 
     Args:
         vec_a (List[float]): First feature vector.
@@ -108,34 +142,29 @@ def compute_face_similarity(vec_a: List[float], vec_b: List[float]) -> float:
     if min_len == 0:
         return 0.0
 
-    # Inspect vector nature (geometric vs unit embedding)
-    even_a = [vec_a[i] for i in range(0, min_len, 2)]
-    even_b = [vec_b[i] for i in range(0, min_len, 2)]
-    mean_even_a = sum(even_a) / len(even_a)
-    mean_even_b = sum(even_b) / len(even_b)
+    deep_a = _is_deep_embedding(vec_a)
+    deep_b = _is_deep_embedding(vec_b)
 
-    is_geom_a = mean_even_a > 0.4
-    is_geom_b = mean_even_b > 0.4
-
-    if is_geom_a and is_geom_b:
-        dist = math.sqrt(sum((vec_a[i] - vec_b[i]) ** 2 for i in range(min_len)))
-        if dist <= 1.40:
-            sim = 1.0 - (dist / 1.40) * 0.35
-        else:
-            sim = max(0.0, 0.60 - ((dist - 1.40) / 1.00) * 0.60)
-        return round(sim, 4)
-
-    if is_geom_a != is_geom_b:
+    # Incompatible vector types → cannot compare meaningfully
+    if deep_a != deep_b:
         return 0.0
 
-    dot = sum(vec_a[i] * vec_b[i] for i in range(min_len))
-    norm_a = math.sqrt(sum(vec_a[i] * vec_a[i] for i in range(min_len)))
-    norm_b = math.sqrt(sum(vec_b[i] * vec_b[i] for i in range(min_len)))
+    if deep_a:
+        # Cosine similarity for 512D unit embeddings
+        dot = sum(vec_a[i] * vec_b[i] for i in range(min_len))
+        norm_a = math.sqrt(sum(vec_a[i] * vec_a[i] for i in range(min_len)))
+        norm_b = math.sqrt(sum(vec_b[i] * vec_b[i] for i in range(min_len)))
+        if norm_a == 0.0 or norm_b == 0.0:
+            return 0.0
+        return max(0.0, min(1.0, dot / (norm_a * norm_b)))
 
-    if norm_a == 0.0 or norm_b == 0.0:
-        return 0.0
-
-    return max(0.0, min(1.0, dot / (norm_a * norm_b)))
+    # Normalized Euclidean distance for 128D geometric landmark vectors
+    dist = math.sqrt(sum((vec_a[i] - vec_b[i]) ** 2 for i in range(min_len)))
+    if dist <= 1.40:
+        sim = 1.0 - (dist / 1.40) * 0.35
+    else:
+        sim = max(0.0, 0.60 - ((dist - 1.40) / 1.00) * 0.60)
+    return round(sim, 4)
 
 
 def compute_cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
@@ -252,14 +281,21 @@ def _check_duplicate_face_vector(
 ) -> None:
     """Ensure biometric vector is not duplicate of an existing active user.
 
+    Applies a stricter similarity threshold for 512D deep embeddings (0.85) versus
+    128D geometric landmark vectors (0.72), preventing false duplicate flags when
+    two genuinely different high-dimensional ResNet vectors share similar cosine angles.
+
     Args:
         target_vector (List[float]): Incoming face vector.
         current_employee_id (str): ID of the employee undergoing enrollment.
         db (Session): Database session.
 
     Raises:
-        HTTPException: 409 status code if similarity exceeds duplicate threshold.
+        HTTPException: 409 status code if similarity exceeds the applicable duplicate threshold.
     """
+    is_deep = _is_deep_embedding(target_vector)
+    dup_threshold = DUPLICATE_SIMILARITY_THRESHOLD_512D if is_deep else DUPLICATE_SIMILARITY_THRESHOLD_128D
+
     other_profiles = db.query(FaceProfile).filter(
         FaceProfile.employee_id != current_employee_id,
         FaceProfile.status == "ACTIVE",
@@ -271,7 +307,7 @@ def _check_duplicate_face_vector(
             continue
 
         sim = compute_face_similarity(target_vector, other_vec)
-        if sim >= DUPLICATE_SIMILARITY_THRESHOLD:
+        if sim >= dup_threshold:
             other_user = db.query(User).filter(
                 (User.id == prof.user_id) | (User.employee_id == prof.employee_id)
             ).first()
@@ -493,7 +529,7 @@ def get_face_profile(
 @router.post("/enroll", response_model=FaceProfileOut)
 async def enroll_face_profile(
     payload: EnrollFaceRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("faces:enroll")),
     db: Session = Depends(get_db),
 ) -> Any:
     """Register or update biometric face embedding vector for an employee.
@@ -521,6 +557,17 @@ async def enroll_face_profile(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Định dạng mã nhân viên không hợp lệ",
+        )
+
+    # Non-admin employees (USER) can only enroll their own biometric face profile
+    if (
+        not getattr(current_user, "is_superuser", False)
+        and normalize_role(current_user.role) != "ADMIN"
+        and current_user.employee_id != clean_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Nhân viên chỉ được phép đăng ký khuôn mặt cho chính mình",
         )
 
     # Step 2: Employee existence & status
@@ -569,8 +616,30 @@ async def enroll_face_profile(
             detail="Độ phân giải hình ảnh camera không hợp lệ",
         )
 
+    # Step 5.5: Upgrade encoding_vector to 512D ArcFace if image_base64 or master_photo_url is provided and AI service is online
+    effective_vector = list(payload.encoding_vector)
+    source_photo = payload.image_base64 or payload.master_photo_url
+    if source_photo:
+        try:
+            b64_img = source_photo
+            if source_photo.startswith("http://") or source_photo.startswith("https://"):
+                import base64
+                import httpx
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    resp = await client.get(source_photo)
+                    if resp.status_code == 200 and resp.content:
+                        b64_img = "data:image/jpeg;base64," + base64.b64encode(resp.content).decode("utf-8")
+            if b64_img.startswith("data:image") or len(b64_img) > 200:
+                ai_res = await ai_client.run_pipeline(b64_img, check_liveness=False)
+                if ai_res and ai_res.get("face_detected"):
+                    emb = ai_res.get("embedding")
+                    if isinstance(emb, list) and len(emb) == 512:
+                        effective_vector = emb
+        except Exception:
+            pass
+
     # Step 6: Duplicate identity prevention
-    _check_duplicate_face_vector(payload.encoding_vector, clean_id, db)
+    _check_duplicate_face_vector(effective_vector, clean_id, db)
 
     # Step 7: Upsert profile record
     profile = db.query(FaceProfile).filter(FaceProfile.employee_id == clean_id).first()
@@ -588,10 +657,10 @@ async def enroll_face_profile(
             notes=payload.notes,
             registered_at=now_utc,
         )
-        profile.set_encoding_vector(payload.encoding_vector)
+        profile.set_encoding_vector(effective_vector)
         db.add(profile)
     else:
-        profile.set_encoding_vector(payload.encoding_vector)
+        profile.set_encoding_vector(effective_vector)
         profile.status = "ACTIVE"
         profile.quality_score = payload.quality_score or profile.quality_score
         profile.samples_count = (profile.samples_count or 0) + (payload.samples_count or DEFAULT_SAMPLE_COUNT)
@@ -661,10 +730,55 @@ async def enroll_face_profile(
     )
 
 
+@router.post("/upgrade-embeddings")
+async def upgrade_legacy_face_embeddings(
+    current_user: User = Depends(require_permission("faces:enroll")),
+    db: Session = Depends(get_db),
+) -> Any:
+    """Upgrade all ACTIVE legacy 128D face profiles with stored photos to 512D ArcFace."""
+    profiles = db.query(FaceProfile).filter(FaceProfile.status == "ACTIVE").all()
+    upgraded = 0
+    already_512d = 0
+    no_photo = 0
+    failed = 0
+
+    for prof in profiles:
+        vec = prof.get_encoding_vector()
+        if vec and len(vec) >= 256:
+            already_512d += 1
+            continue
+        photo = prof.master_photo_url or ""
+        if not (photo.startswith("data:image") or len(photo) > 200):
+            no_photo += 1
+            continue
+        try:
+            ai_res = await ai_client.run_pipeline(photo, check_liveness=False)
+            emb = ai_res.get("embedding") if ai_res and ai_res.get("face_detected") else None
+            if isinstance(emb, list) and len(emb) == 512:
+                prof.set_encoding_vector(emb)
+                upgraded += 1
+            else:
+                failed += 1
+        except Exception:
+            failed += 1
+
+    if upgraded > 0:
+        db.commit()
+
+    return {
+        "success": True,
+        "upgraded": upgraded,
+        "already_512d": already_512d,
+        "no_photo": no_photo,
+        "failed": failed,
+        "total": len(profiles),
+    }
+
+
 @router.delete("/{employee_id}")
 def delete_face_profile(
     employee_id: str,
-    current_user: User = Depends(get_current_active_admin),
+    current_user: User = Depends(require_permission("faces:delete")),
     db: Session = Depends(get_db),
 ) -> Any:
     """Delete the biometric face profile of an employee.

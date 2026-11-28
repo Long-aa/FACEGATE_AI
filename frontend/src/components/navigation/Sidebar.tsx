@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { logout } from "@/lib/auth";
+import { logout, getSession, normalizeRole, getAllowedRoutes, getDefaultRouteForRole } from "@/lib/auth";
 import { api } from "@/lib/api";
 
 interface NavItem {
@@ -13,7 +13,8 @@ interface NavItem {
   badge?: number;
 }
 
-const navItems: NavItem[] = [
+/** Tất cả menu items của hệ thống */
+const ALL_NAV_ITEMS: NavItem[] = [
   {
     href: "/dashboard",
     label: "Tổng quan",
@@ -21,6 +22,16 @@ const navItems: NavItem[] = [
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
         <rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" />
         <rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" />
+      </svg>
+    ),
+  },
+  {
+    href: "/my-attendance",
+    label: "Chấm công của tôi",
+    icon: (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <rect x="3" y="4" width="18" height="18" rx="2" /><line x1="16" y1="2" x2="16" y2="6" /><line x1="8" y1="2" x2="8" y2="6" />
+        <line x1="3" y1="10" x2="21" y2="10" /><path d="M9 16l2 2 4-4" />
       </svg>
     ),
   },
@@ -48,12 +59,8 @@ const navItems: NavItem[] = [
     label: "Đăng ký khuôn mặt",
     icon: (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M4 7V4h3" />
-        <path d="M20 7V4h-3" />
-        <path d="M4 17v3h3" />
-        <path d="M20 17v3h-3" />
-        <circle cx="12" cy="11" r="3" />
-        <path d="M10 16c1 .6 3 .6 4 0" />
+        <path d="M4 7V4h3" /><path d="M20 7V4h-3" /><path d="M4 17v3h3" /><path d="M20 17v3h-3" />
+        <circle cx="12" cy="11" r="3" /><path d="M10 16c1 .6 3 .6 4 0" />
       </svg>
     ),
   },
@@ -62,18 +69,16 @@ const navItems: NavItem[] = [
     label: "Quản lý phòng ban",
     icon: (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-        <rect x="4" y="2" width="16" height="20" rx="2" />
-        <path d="M9 22v-4h6v4" />
+        <rect x="4" y="2" width="16" height="20" rx="2" /><path d="M9 22v-4h6v4" />
         <path d="M8 6h.01" /><path d="M16 6h.01" /><path d="M12 6h.01" />
         <path d="M8 10h.01" /><path d="M16 10h.01" /><path d="M12 10h.01" />
         <path d="M8 14h.01" /><path d="M16 14h.01" /><path d="M12 14h.01" />
       </svg>
     ),
   },
-
   {
     href: "/access-logs",
-    label: "Lịch sử",
+    label: "Lịch sử ra vào",
     icon: (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
         <circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" />
@@ -129,36 +134,71 @@ const navItems: NavItem[] = [
   },
 ];
 
+/** Nhãn role hiển thị trong sidebar */
+function getRoleBadge(role: string): { label: string; color: string } {
+  const r = normalizeRole(role);
+  if (r === "ADMIN")    return { label: "Quản trị viên", color: "#EF4444" };
+  if (r === "SECURITY") return { label: "Cán bộ an ninh", color: "#00D4AA" };
+  return { label: "Nhân viên", color: "#3B82F6" };
+}
+
 export function Sidebar() {
   const pathname = usePathname();
   const router = useRouter();
   const [hoveredItem, setHoveredItem] = useState<string | null>(null);
   const [unresolvedAlerts, setUnresolvedAlerts] = useState<number>(0);
+  const [userRole, setUserRole] = useState<string>("STAFF");
+  const [userName, setUserName] = useState<string>("");
 
   const isActive = (href: string) => pathname === href || pathname.startsWith(href + "/");
 
+  // Lấy role từ session và kiểm tra quyền truy cập route hiện tại
   useEffect(() => {
+    const session = getSession();
+    if (!session) {
+      router.replace("/login");
+      return;
+    }
+    const role = session.user.role || "STAFF";
+    setUserRole(role);
+    setUserName(session.user.name || "");
+
+    const allowed = getAllowedRoutes(role);
+    const isRouteAllowed = allowed.some(
+      (r) => pathname === r || pathname.startsWith(r + "/")
+    );
+    if (!isRouteAllowed) {
+      router.replace(getDefaultRouteForRole(role));
+    }
+  }, [pathname, router]);
+
+  // Chỉ fetch alert count nếu role có quyền xem alerts
+  useEffect(() => {
+    const r = normalizeRole(userRole);
+    if (r !== "ADMIN" && r !== "SECURITY") return;
+
     let isMounted = true;
     const fetchAlertCount = async () => {
       try {
         const data = await api.alerts.getUnresolvedCount();
-        if (isMounted) {
-          setUnresolvedAlerts(data.count || 0);
-        }
+        if (isMounted) setUnresolvedAlerts(data.count || 0);
       } catch {}
     };
     fetchAlertCount();
     const interval = setInterval(fetchAlertCount, 10000);
-    return () => {
-      isMounted = false;
-      clearInterval(interval);
-    };
-  }, []);
+    return () => { isMounted = false; clearInterval(interval); };
+  }, [userRole]);
 
   const handleLogout = async () => {
     await logout();
     router.replace("/login");
   };
+
+  // Lọc nav items theo role
+  const allowedRoutes = getAllowedRoutes(userRole);
+  const navItems = ALL_NAV_ITEMS.filter((item) => allowedRoutes.includes(item.href));
+
+  const roleBadge = getRoleBadge(userRole);
 
   return (
     <aside
@@ -215,6 +255,32 @@ export function Sidebar() {
         </div>
       </div>
 
+      {/* Role badge */}
+      {userName && (
+        <div
+          style={{
+            margin: "10px 10px 0",
+            padding: "8px 12px",
+            borderRadius: 8,
+            background: `${roleBadge.color}14`,
+            border: `1px solid ${roleBadge.color}30`,
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <div style={{ width: 7, height: 7, borderRadius: "50%", background: roleBadge.color, flexShrink: 0 }} />
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 11, fontWeight: 700, color: roleBadge.color, letterSpacing: "0.04em" }}>
+              {roleBadge.label}
+            </div>
+            <div style={{ fontSize: 10, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {userName}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Nav */}
       <nav style={{ flex: 1, padding: "10px 8px", overflowY: "auto" }}>
         {navItems.map((item) => {
@@ -248,7 +314,7 @@ export function Sidebar() {
             >
               <span style={{ flexShrink: 0, opacity: active ? 1 : 0.7 }}>{item.icon}</span>
               <span style={{ fontSize: 13, fontWeight: active ? 600 : 400, flex: 1 }}>{item.label}</span>
-              {((item.href === "/alerts" && unresolvedAlerts > 0) || item.badge) && (
+              {item.href === "/alerts" && unresolvedAlerts > 0 && (
                 <span
                   style={{
                     background: "var(--accent-red)",
@@ -261,7 +327,7 @@ export function Sidebar() {
                     textAlign: "center",
                   }}
                 >
-                  {item.href === "/alerts" ? unresolvedAlerts : item.badge}
+                  {unresolvedAlerts}
                 </span>
               )}
             </Link>

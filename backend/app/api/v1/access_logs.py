@@ -12,9 +12,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import not_, or_
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user
+from app.core.security import get_current_user, require_permission
 from app.database.session import get_db
 from app.models.access_log import AccessLog
+from app.models.user import User
 from app.schemas.common import AccessLogListResponse, AccessLogOut
 
 router = APIRouter()
@@ -57,13 +58,16 @@ def _parse_date_param(val: Optional[str], is_end: bool = False) -> Optional[date
 
 def _to_log_out(log: AccessLog) -> AccessLogOut:
     ts = log.timestamp or datetime.now(timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    ts_vn = ts.astimezone(TZ_VN)
     return AccessLogOut(
         id=log.id,
         log_number=log.log_number or 0,
-        timestamp=ts,
-        time=ts.strftime("%H:%M:%S"),
-        date=ts.strftime("%d/%m/%Y"),
-        full_timestamp=ts.strftime("%H:%M:%S.%f")[:-3] + " - " + ts.strftime("%d/%m/%Y"),
+        timestamp=ts_vn,
+        time=ts_vn.strftime("%H:%M:%S"),
+        date=ts_vn.strftime("%d/%m/%Y"),
+        full_timestamp=ts_vn.strftime("%H:%M:%S.%f")[:-3] + " - " + ts_vn.strftime("%d/%m/%Y"),
         user_id=log.user_id,
         employee_id=log.employee_id,
         user_name=log.user_name or "Người lạ (Unknown)",
@@ -100,7 +104,7 @@ def list_access_logs(
     date_to: Optional[str] = Query(None, description="ISO or YYYY-MM-DD end date"),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("access_logs:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -231,7 +235,7 @@ def list_access_logs(
 
 @router.get("/export")
 def export_access_logs_csv(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("access_logs:view")),
     db: Session = Depends(get_db),
 ) -> Response:
     """
@@ -279,10 +283,60 @@ def export_access_logs_csv(
     )
 
 
+@router.get("/my", response_model=AccessLogListResponse)
+def list_my_access_logs(
+    result: Optional[str] = Query(None, description="Filter by result (GRANTED, DENIED)"),
+    date_from: Optional[str] = Query(None, description="ISO or YYYY-MM-DD start date"),
+    date_to: Optional[str] = Query(None, description="ISO or YYYY-MM-DD end date"),
+    page: int = Query(1, ge=1),
+    limit: int = Query(200, ge=1, le=500),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Any:
+    """
+    List access / attendance logs belonging strictly to the authenticated user.
+    """
+    filters = [AccessLog.user_id == current_user.id]
+    if current_user.employee_id:
+        filters.append(AccessLog.employee_id == current_user.employee_id)
+
+    query = db.query(AccessLog).filter(or_(*filters))
+
+    if result and result != "all":
+        query = query.filter(AccessLog.result == result.upper().strip())
+
+    d_from = _parse_date_param(date_from, is_end=False)
+    if d_from:
+        query = query.filter(AccessLog.timestamp >= d_from)
+
+    d_to = _parse_date_param(date_to, is_end=True)
+    if d_to:
+        query = query.filter(AccessLog.timestamp <= d_to)
+
+    total = query.count()
+    logs = (
+        query.order_by(AccessLog.timestamp.desc())
+        .offset((page - 1) * limit)
+        .limit(limit)
+        .all()
+    )
+
+    items = [_to_log_out(l) for l in logs]
+    total_pages = math.ceil(total / limit) if total > 0 else 1
+
+    return AccessLogListResponse(
+        items=items,
+        total=total,
+        page=page,
+        limit=limit,
+        total_pages=total_pages,
+    )
+
+
 @router.get("/{log_id}", response_model=AccessLogOut)
 def get_access_log_detail(
     log_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("access_logs:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """

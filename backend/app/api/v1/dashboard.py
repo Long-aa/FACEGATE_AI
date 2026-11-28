@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user
+from app.core.security import require_permission
 from app.database.session import get_db
 from app.models.access_log import AccessLog
 from app.models.alert import Alert
@@ -275,7 +275,7 @@ def _aggregate_interval_buckets(
 # ---------------------------------------------------------------------------
 @router.get("/stats", response_model=DashboardStatsOut)
 def get_dashboard_stats(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("dashboard:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """Calculate aggregated KPI metrics across users, access logs, cameras, and alerts.
@@ -333,7 +333,7 @@ def get_dashboard_stats(
 @router.get("/recent-logs", response_model=List[AccessLogOut])
 def get_dashboard_recent_logs(
     limit: int = DEFAULT_RECENT_LOGS_LIMIT,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("dashboard:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """Retrieve the most recent access log entries for dashboard activity feeds.
@@ -357,7 +357,7 @@ def get_dashboard_recent_logs(
 
 @router.get("/ai-engine", response_model=AiEngineStatusOut)
 def get_ai_engine_status(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("dashboard:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """Retrieve operational telemetry and performance indicators for the AI inference engine.
@@ -407,7 +407,7 @@ def get_dashboard_analytics(
     range_type: Optional[str] = Query(None, alias="range"),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("dashboard:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """Compute aggregated access traffic analytics across custom or preset calendar spans.
