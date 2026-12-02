@@ -12,9 +12,12 @@ from enum import Enum
 import logging
 from typing import Any, Dict, Optional
 
+from app.integrations.device_service_client import device_client
 from app.websocket.manager import ws_manager
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_HELD_OPEN_THRESHOLD_SECONDS: int = 15
 
 
 class VirtualDoorState(str, Enum):
@@ -109,8 +112,9 @@ class VirtualDoorManager:
         d["last_event"] = f"UNLOCK_REQUEST ({user_name})"
         d["last_updated"] = datetime.now(timezone.utc).isoformat()
 
-        # Update database
+        # Update database & hardware relay bridge (best-effort)
         self._sync_db_lock_status(door_id, "Unlocked", user_name)
+        await device_client.unlock_door(door_id=door_id, duration=duration, door_name=d["door_name"])
         await self._broadcast_state(door_id)
 
         # Start countdown background task
@@ -151,8 +155,38 @@ class VirtualDoorManager:
         d["last_updated"] = datetime.now(timezone.utc).isoformat()
 
         self._sync_db_lock_status(door_id, "Locked", user_name)
+        await device_client.lock_door(door_id=door_id, door_name=d["door_name"])
         await self._broadcast_state(door_id)
         return d
+
+    async def _start_held_open_monitor(self, door_id: str, threshold_seconds: int = DEFAULT_HELD_OPEN_THRESHOLD_SECONDS) -> None:
+        """Automatically transition OPEN -> HELD_OPEN_WARNING if door remains open past threshold."""
+        if door_id in self._tasks and not self._tasks[door_id].done():
+            self._tasks[door_id].cancel()
+
+        async def _held_open_watcher() -> None:
+            try:
+                await asyncio.sleep(max(1, threshold_seconds))
+                d = self._doors.get(door_id)
+                if d and d["state"] == VirtualDoorState.OPEN.value and d["contact_sensor"] == "OPEN":
+                    d["state"] = VirtualDoorState.HELD_OPEN_WARNING.value
+                    d["alarm_active"] = True
+                    d["alarm_message"] = f"CẢNH BÁO: Cửa {d['door_name']} bị giữ mở quá {threshold_seconds}s!"
+                    d["last_event"] = "SENSOR: AUTO_HELD_OPEN_WARNING"
+                    d["last_updated"] = datetime.now(timezone.utc).isoformat()
+                    self._create_security_alert(
+                        door_id=door_id,
+                        door_name=d["door_name"],
+                        alert_type="Giữ cửa quá lâu (Door Held Open)",
+                        description=d["alarm_message"],
+                        severity="WARNING",
+                        event_code="DOOR_HELD_OPEN",
+                    )
+                    await self._broadcast_state(door_id)
+            except asyncio.CancelledError:
+                pass
+
+        self._tasks[door_id] = asyncio.create_task(_held_open_watcher())
 
     async def simulate_event(self, door_id: str, event: str, door_name: str = "Cửa", user_name: str = "Admin") -> Dict[str, Any]:
         """
@@ -182,10 +216,11 @@ class VirtualDoorManager:
                     severity="CRITICAL",
                 )
             else:
-                # Authorized passage
+                # Authorized passage -> start automatic held-open safety watchdog
                 d["state"] = VirtualDoorState.OPEN.value
                 d["contact_sensor"] = "OPEN"
                 d["last_event"] = "SENSOR: DOOR_OPENED"
+                await self._start_held_open_monitor(door_id)
 
         elif evt in ("DOOR_CLOSE", "CLOSE"):
             # Door closed -> bolt locks immediately
@@ -262,6 +297,7 @@ class VirtualDoorManager:
             self._sync_db_lock_status(door_id, "Unlocked", user_name)
             await self._broadcast_state(door_id)
 
+        await device_client.emergency_action("evacuate", list(self._doors.keys()))
         self._create_security_alert(
             door_id=None,
             door_name="Toàn hệ thống",
@@ -286,6 +322,7 @@ class VirtualDoorManager:
             self._sync_db_lock_status(door_id, "Locked", user_name)
             await self._broadcast_state(door_id)
 
+        await device_client.emergency_action("lockdown", list(self._doors.keys()))
         self._create_security_alert(
             door_id=None,
             door_name="Toàn hệ thống",
@@ -311,6 +348,7 @@ class VirtualDoorManager:
             self._sync_db_lock_status(door_id, "Locked", user_name)
             await self._broadcast_state(door_id)
 
+        await device_client.emergency_action("reset", list(self._doors.keys()))
         return {"success": True, "action": "EMERGENCY_RESET", "affected_doors": len(self._doors)}
 
     def _sync_db_lock_status(self, door_id: str, lock_status: str, user_name: str):
@@ -331,40 +369,52 @@ class VirtualDoorManager:
         except Exception as e:
             logger.debug(f"DB sync lock_status error: {e}")
 
-    def _create_security_alert(self, door_id: Optional[str], door_name: str, alert_type: str, description: str, severity: str):
-        """Record an alert in the PostgreSQL database and broadcast ALERT_NEW."""
+    def _create_security_alert(
+        self,
+        door_id: Optional[str],
+        door_name: str,
+        alert_type: str,
+        description: str,
+        severity: str,
+        event_code: Optional[str] = None,
+    ):
+        """Record an SLA-tracked incident in PostgreSQL via Phase 2 AlertEngine and broadcast."""
         try:
             from app.database.session import SessionLocal
-            from app.models.alert import Alert
+            from app.models.door import Door
+            from app.services.alert_engine import create_or_correlate_incident
+
+            resolved_code = event_code
+            if not resolved_code:
+                lower = alert_type.lower()
+                if "cạy cửa" in lower or "forced" in lower or "phá khóa" in lower:
+                    resolved_code = "FORCED_ENTRY"
+                elif "giữ cửa" in lower or "held" in lower:
+                    resolved_code = "DOOR_HELD_OPEN"
+                elif "sơ tán" in lower or "evacuate" in lower:
+                    resolved_code = "EMERGENCY_EVACUATE"
+                elif "phong tỏa" in lower or "lockdown" in lower:
+                    resolved_code = "EMERGENCY_LOCKDOWN"
+                else:
+                    resolved_code = "FORCED_ENTRY" if severity == "CRITICAL" else "DOOR_HELD_OPEN"
+
             db = SessionLocal()
             try:
-                alert = Alert(
-                    door_id=door_id,
-                    door_name=door_name,
+                door_obj = None
+                if door_id:
+                    door_obj = db.query(Door).filter((Door.id == door_id) | (Door.door_code == door_id)).first()
+
+                create_or_correlate_incident(
+                    db,
+                    event_code=resolved_code,
                     alert_type=alert_type,
                     description=description,
-                    severity=severity,
-                    status="UNRESOLVED",
-                    location=door_name,
-                    timestamp=datetime.now(timezone.utc),
-                )
-                db.add(alert)
-                db.commit()
-                db.refresh(alert)
-
-                asyncio.create_task(
-                    ws_manager.broadcast({
-                        "type": "ALERT_NEW",
-                        "data": {
-                            "id": alert.id,
-                            "title": alert_type,
-                            "alert_type": alert_type,
-                            "description": description,
-                            "severity": severity,
-                            "door_name": door_name,
-                            "timestamp": alert.timestamp.isoformat(),
-                        }
-                    })
+                    location=door_obj.location if door_obj else door_name,
+                    door=door_obj,
+                    door_id=door_id,
+                    door_name=door_name,
+                    dedup_window_seconds=0 if resolved_code in ("FORCED_ENTRY", "EMERGENCY_EVACUATE", "EMERGENCY_LOCKDOWN") else 60,
+                    commit=True,
                 )
             finally:
                 db.close()

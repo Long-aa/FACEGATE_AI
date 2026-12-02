@@ -259,6 +259,33 @@ class AccessLogListResponse(BaseModel):
 # Alert Schemas
 # ─────────────────────────────────────────────────────────────────────────────
 
+class AlertResolveRequest(BaseModel):
+    notes: Optional[str] = None
+    resolution_code: Optional[str] = None
+
+
+class AlertAssignRequest(BaseModel):
+    assigned_to_id: str
+
+
+class AlertNoteRequest(BaseModel):
+    note: str = Field(..., min_length=1, max_length=2000)
+
+
+class AlertTimelineOut(BaseModel):
+    id: str
+    alert_id: str
+    event_type: str
+    actor_id: Optional[str] = None
+    actor_name: Optional[str] = None
+    message: str
+    details: Optional[Any] = None
+    created_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
 class AlertOut(BaseModel):
     id: str
     alert_type: str
@@ -268,15 +295,37 @@ class AlertOut(BaseModel):
     camera_name: Optional[str]
     door_id: Optional[str]
     door_name: Optional[str]
+    access_log_id: Optional[str] = None
     severity: str  # CRITICAL, WARNING, INFO
-    status: str  # UNRESOLVED, INVESTIGATING, PENDING, RESOLVED
+    priority: str = "P3"  # P1, P2, P3, P4
+    category: str = "ACCESS_VIOLATION"
+    status: str  # UNRESOLVED, INVESTIGATING, ESCALATED, PENDING, RESOLVED, FALSE_POSITIVE
     timestamp: datetime
     time_str: str
+    last_seen_at: Optional[datetime] = None
+    occurrence_count: int = 1
+    snapshot_url: Optional[str] = None
+    assigned_to_id: Optional[str] = None
+    assigned_to: Optional[str] = None
+    ack_due_at: Optional[datetime] = None
+    resolve_due_at: Optional[datetime] = None
+    escalation_level: int = 0
+    escalated_at: Optional[datetime] = None
     acknowledged_by: Optional[str] = None
+    acknowledged_at: Optional[datetime] = None
     resolved_at: Optional[datetime] = None
+    resolution_code: Optional[str] = None
+    resolution_note: Optional[str] = None
+    mtta_seconds: Optional[int] = None
+    mttr_seconds: Optional[int] = None
+    playbook_steps: List[str] = []
 
     class Config:
         from_attributes = True
+
+
+class AlertDetailOut(AlertOut):
+    timelines: List[AlertTimelineOut] = []
 
 
 class AlertListResponse(BaseModel):
@@ -286,6 +335,50 @@ class AlertListResponse(BaseModel):
     critical_count: int
     warning_count: int
     info_count: int
+    p1_count: int = 0
+    p2_count: int = 0
+    p3_count: int = 0
+    p4_count: int = 0
+    escalated_count: int = 0
+    sla_breached_count: int = 0
+
+
+class EscalationPolicyOut(BaseModel):
+    id: str
+    priority: str
+    name: str
+    ack_sla_seconds: int
+    resolve_sla_seconds: int
+    escalate_l1_role: str
+    escalate_l2_role: str
+    channels: List[str]
+    playbook_steps: List[str]
+    is_active: bool
+
+    class Config:
+        from_attributes = True
+
+
+class EscalationPolicyUpdate(BaseModel):
+    name: Optional[str] = None
+    ack_sla_seconds: Optional[int] = Field(None, ge=5, le=86400)
+    resolve_sla_seconds: Optional[int] = Field(None, ge=15, le=604800)
+    escalate_l1_role: Optional[str] = None
+    escalate_l2_role: Optional[str] = None
+    channels: Optional[List[str]] = None
+    playbook_steps: Optional[List[str]] = None
+    is_active: Optional[bool] = None
+
+
+class AlertSlaMetricsOut(BaseModel):
+    total_alerts: int
+    open_alerts: int
+    escalated_alerts: int
+    resolved_alerts: int
+    avg_mtta_seconds: Optional[float] = None
+    avg_mttr_seconds: Optional[float] = None
+    sla_compliance_rate: float
+    by_priority: Dict[str, int]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -341,6 +434,9 @@ class DashboardAnalyticsOut(BaseModel):
 class TrafficDataPoint(BaseModel):
     label: str
     value: int
+    granted: int = 0
+    denied: int = 0
+    unknown: int = 0
 
 
 class DistributionData(BaseModel):
@@ -350,6 +446,8 @@ class DistributionData(BaseModel):
     granted_pct: float
     denied_pct: float
     unknown_pct: float
+    unauthorized_count: int = 0
+    spoof_count: int = 0
 
 
 class TopUserItem(BaseModel):
@@ -358,6 +456,8 @@ class TopUserItem(BaseModel):
     department: str
     access_count: int
     last_access: Optional[datetime]
+    granted_count: int = 0
+    denied_count: int = 0
 
 
 class ReportSummaryOut(BaseModel):
@@ -368,22 +468,46 @@ class ReportSummaryOut(BaseModel):
     top_users: List[TopUserItem]
     by_door: List[Dict[str, Any]]
     by_camera: List[Dict[str, Any]]
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    previous_total_access: int = 0
+    growth_pct: float = 0.0
+    unique_employees: int = 0
+    peak_label: str = "--"
+    peak_count: int = 0
+    by_department: List[Dict[str, Any]] = Field(default_factory=list)
+    by_site: List[Dict[str, Any]] = Field(default_factory=list)
+    by_zone: List[Dict[str, Any]] = Field(default_factory=list)
+    ai_performance: Dict[str, Any] = Field(default_factory=dict)
+    security_snapshot: Dict[str, Any] = Field(default_factory=dict)
+    device_health: Dict[str, Any] = Field(default_factory=dict)
 
 
 class AttendanceRecord(BaseModel):
     employee_id: str
     name: str
     department: str
+    position: Optional[str] = None
     date: str
     check_in: Optional[str] = None
     check_out: Optional[str] = None
     first_door: Optional[str] = None
     last_door: Optional[str] = None
     working_hours: float
+    net_working_hours: float = 0.0
+    work_credit: float = 0.0
+    punch_count: int = 0
+    avg_confidence: Optional[float] = None
+    shift_name: Optional[str] = "Ca Hành chính chuẩn"
     status: str
     status_label: str
     late_minutes: int
     early_minutes: int
+    adjustment_id: Optional[str] = None
+    adjustment_type: Optional[str] = None
+    adjustment_label: Optional[str] = None
+    adjustment_reason: Optional[str] = None
+    approved_by: Optional[str] = None
 
 
 class AttendanceSummary(BaseModel):
@@ -391,12 +515,24 @@ class AttendanceSummary(BaseModel):
     present_count: int
     on_time_count: int
     late_count: int
+    absent_count: int = 0
+    leave_or_excused_count: int = 0
+    single_punch_count: int = 0
+    total_work_credits: float = 0.0
     avg_working_hours: float
+    punctuality_rate: float = 0.0
+    shift_name: str = "Ca Hành chính chuẩn"
+    work_start: str = "08:30"
+    work_end: str = "17:30"
+    grace_minutes: int = 0
 
 
 class AttendanceReportOut(BaseModel):
     date: str
+    is_weekend: bool = False
+    policy: Optional[Dict[str, Any]] = None
     summary: AttendanceSummary
+    department_breakdown: List[Dict[str, Any]] = []
     records: List[AttendanceRecord]
 
 

@@ -6,6 +6,7 @@ import Image from "next/image";
 import { api } from "@/lib/api";
 import { toast } from "@/components/ui/ToastNotification";
 import { useRealtimeEvents, RealtimeEventPayload } from "@/lib/useRealtimeEvents";
+import { soundEngine } from "@/lib/soundEngine";
 import {
   RecognitionPipelineController,
   FaceBoundingBox,
@@ -507,6 +508,11 @@ export default function DashboardPage() {
           });
 
           // Update door state
+          soundEngine.playForRecognition(
+            d.result,
+            d.message,
+            `ws-rec-${d.log_id || d.employee_id || d.time || ""}`
+          );
           if (d.door_unlocked) {
             setIsLocked(false);
             setDoorTimer(d.auto_lock_seconds || 10);
@@ -613,6 +619,7 @@ export default function DashboardPage() {
       if (activeDoor?.id) {
         await api.doors.unlock(activeDoor.id, 10);
       }
+      soundEngine.play("GRANTED");
       setIsLocked(false);
       setDoorTimer(10);
       const now = new Date();
@@ -638,6 +645,7 @@ export default function DashboardPage() {
       if (activeDoor?.id) {
         await api.doors.lock(activeDoor.id);
       }
+      soundEngine.play("P4");
       setIsLocked(true);
       setDoorTimer(10);
     } catch (err) {
@@ -790,6 +798,7 @@ export default function DashboardPage() {
 
   // 7. Snapshot capture
   const handleCaptureSnapshot = () => {
+    soundEngine.play("P4");
     setFlashActive(true);
     setTimeout(() => setFlashActive(false), 300);
 

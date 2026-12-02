@@ -6,13 +6,37 @@ export interface RealtimeEventPayload {
   type:
     | "RECOGNITION_EVENT"
     | "DOOR_UPDATE"
+    | "VIRTUAL_DOOR_STATE_CHANGE"
     | "ALERT_NEW"
+    | "ALERT_UPDATED"
+    | "ALERT_ESCALATED"
+    | "ALERT_ACKNOWLEDGED_ALL"
     | "KPI_UPDATE"
     | "USER_DELETED"
     | "USER_CREATED"
     | "USER_UPDATED"
     | (string & {});
   data: any;
+}
+
+function resolveWebSocketUrl(): string {
+  const configuredWs = process.env.NEXT_PUBLIC_WS_URL;
+  if (configuredWs && configuredWs.trim()) {
+    return `${configuredWs.replace(/\/+$/, "")}/ws/events`;
+  }
+
+  const configuredApi = process.env.NEXT_PUBLIC_API_URL;
+  if (configuredApi && configuredApi.trim()) {
+    const wsBase = configuredApi
+      .replace(/^https:\/\//i, "wss://")
+      .replace(/^http:\/\//i, "ws://")
+      .replace(/\/+$/, "");
+    return `${wsBase}/ws/events`;
+  }
+
+  const host = typeof window !== "undefined" ? window.location.hostname || "localhost" : "localhost";
+  const proto = typeof window !== "undefined" && window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${host}:8000/ws/events`;
 }
 
 export function useRealtimeEvents(onEvent?: (event: RealtimeEventPayload) => void) {
@@ -25,8 +49,7 @@ export function useRealtimeEvents(onEvent?: (event: RealtimeEventPayload) => voi
   const connect = useCallback(() => {
     if (typeof window === "undefined" || !isMountedRef.current) return;
 
-    const host = window.location.hostname || "localhost";
-    const wsUrl = `ws://${host}:8080/ws/events`;
+    const wsUrl = resolveWebSocketUrl();
 
     try {
       const ws = new WebSocket(wsUrl);

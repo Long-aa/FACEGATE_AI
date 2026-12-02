@@ -79,6 +79,39 @@ CREATE INDEX IF NOT EXISTS idx_face_profiles_employee_id ON face_profiles(employ
 CREATE INDEX IF NOT EXISTS idx_face_profiles_status ON face_profiles(status);
 
 -- ------------------------------------------------------------
+-- 4B. Sites & Security Zones (Phase 4 Multi-Site Governance)
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS sites (
+    id VARCHAR(36) PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    code VARCHAR(50) UNIQUE NOT NULL,
+    name VARCHAR(150) NOT NULL,
+    address VARCHAR(255),
+    timezone VARCHAR(64) NOT NULL DEFAULT 'Asia/Ho_Chi_Minh',
+    status VARCHAR(30) NOT NULL DEFAULT 'ACTIVE',
+    is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_sites_code ON sites(code);
+CREATE INDEX IF NOT EXISTS idx_sites_is_deleted ON sites(is_deleted);
+
+CREATE TABLE IF NOT EXISTS zones (
+    id VARCHAR(36) PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    site_id VARCHAR(36) NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    code VARCHAR(50) UNIQUE NOT NULL,
+    name VARCHAR(150) NOT NULL,
+    security_level VARCHAR(30) NOT NULL DEFAULT 'STANDARD',
+    floor_label VARCHAR(50),
+    description TEXT,
+    is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_zones_site_id ON zones(site_id);
+CREATE INDEX IF NOT EXISTS idx_zones_code ON zones(code);
+CREATE INDEX IF NOT EXISTS idx_zones_security_level ON zones(security_level);
+
+-- ------------------------------------------------------------
 -- 5. Doors
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS doors (
@@ -87,6 +120,7 @@ CREATE TABLE IF NOT EXISTS doors (
     name VARCHAR(255) NOT NULL,
     location VARCHAR(255) NOT NULL,
     door_type VARCHAR(50) NOT NULL DEFAULT 'entrance',
+    zone_id VARCHAR(36) REFERENCES zones(id) ON DELETE SET NULL,
     status VARCHAR(50) NOT NULL DEFAULT 'Online',
     lock_status VARCHAR(50) NOT NULL DEFAULT 'Locked',
     relay_pin INTEGER,
@@ -101,6 +135,7 @@ CREATE TABLE IF NOT EXISTS doors (
 );
 CREATE INDEX IF NOT EXISTS idx_doors_door_code ON doors(door_code);
 CREATE INDEX IF NOT EXISTS idx_doors_name ON doors(name);
+CREATE INDEX IF NOT EXISTS idx_doors_zone_id ON doors(zone_id);
 CREATE INDEX IF NOT EXISTS idx_doors_is_deleted ON doors(is_deleted);
 
 -- ------------------------------------------------------------
@@ -191,7 +226,7 @@ CREATE INDEX IF NOT EXISTS idx_access_logs_employee_id ON access_logs(employee_i
 CREATE INDEX IF NOT EXISTS idx_access_logs_result ON access_logs(result);
 
 -- ------------------------------------------------------------
--- 9. Alerts
+-- 9. Alerts & Incident SLA (Phase 2)
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS alerts (
     id VARCHAR(36) PRIMARY KEY DEFAULT gen_random_uuid()::text,
@@ -202,17 +237,60 @@ CREATE TABLE IF NOT EXISTS alerts (
     camera_name VARCHAR(255),
     door_id VARCHAR(36) REFERENCES doors(id) ON DELETE SET NULL,
     door_name VARCHAR(255),
+    access_log_id VARCHAR(36) REFERENCES access_logs(id) ON DELETE SET NULL,
     severity VARCHAR(50) NOT NULL DEFAULT 'WARNING',
+    priority VARCHAR(10) NOT NULL DEFAULT 'P3',
+    category VARCHAR(50) NOT NULL DEFAULT 'ACCESS_VIOLATION',
     status VARCHAR(50) NOT NULL DEFAULT 'UNRESOLVED',
     timestamp TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    last_seen_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    occurrence_count INTEGER NOT NULL DEFAULT 1,
     snapshot_url TEXT,
+    assigned_to_id VARCHAR(36),
+    assigned_to VARCHAR(100),
+    ack_due_at TIMESTAMPTZ,
+    resolve_due_at TIMESTAMPTZ,
+    escalation_level INTEGER NOT NULL DEFAULT 0,
+    escalated_at TIMESTAMPTZ,
     acknowledged_by VARCHAR(100),
     acknowledged_at TIMESTAMPTZ,
     resolved_at TIMESTAMPTZ,
+    resolution_code VARCHAR(50),
+    resolution_note TEXT,
+    mtta_seconds INTEGER,
+    mttr_seconds INTEGER,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_alert_type ON alerts(alert_type);
 CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts(severity);
+CREATE INDEX IF NOT EXISTS idx_alerts_priority_status ON alerts(priority, status, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_alerts_category ON alerts(category);
+
+CREATE TABLE IF NOT EXISTS alert_timelines (
+    id VARCHAR(36) PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    alert_id VARCHAR(36) NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
+    event_type VARCHAR(50) NOT NULL,
+    actor_id VARCHAR(36),
+    actor_name VARCHAR(100),
+    message TEXT NOT NULL,
+    metadata JSONB,
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_alert_timelines_alert_created ON alert_timelines(alert_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS escalation_policies (
+    id VARCHAR(36) PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    priority VARCHAR(10) UNIQUE NOT NULL,
+    name VARCHAR(100) NOT NULL,
+    ack_sla_seconds INTEGER NOT NULL,
+    resolve_sla_seconds INTEGER NOT NULL,
+    escalate_l1_role VARCHAR(50) NOT NULL DEFAULT 'SECURITY',
+    escalate_l2_role VARCHAR(50) NOT NULL DEFAULT 'ADMIN',
+    channels JSONB NOT NULL DEFAULT '["WEBSOCKET","IN_APP"]'::jsonb,
+    playbook_steps JSONB NOT NULL DEFAULT '[]'::jsonb,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
 CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status);
 CREATE INDEX IF NOT EXISTS idx_alerts_timestamp ON alerts(timestamp);
 

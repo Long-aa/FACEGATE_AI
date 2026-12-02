@@ -1,34 +1,124 @@
 """
 Real-time WebSocket event broadcaster for FaceGate AI.
 Synchronizes recognition events, door statuses, security alerts, and KPI metrics.
+Supports Redis Pub/Sub fan-out across workers with automatic in-memory fallback.
 """
-from typing import List, Dict, Any
+from __future__ import annotations
+
+import asyncio
+import json
 import logging
+from typing import Any, Dict, List, Optional
+
 from fastapi import WebSocket
+import redis.asyncio as aioredis
+
+from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+WS_REDIS_CHANNEL = "facegate:ws:events"
 
 
 class ConnectionManager:
     """Manages active WebSocket client connections and broadcasts live system events."""
 
-    def __init__(self):
+    def __init__(self, redis_url: Optional[str] = None) -> None:
         self.active_connections: List[WebSocket] = []
+        self._redis_url = redis_url or settings.REDIS_URL
+        self._redis_pub: Optional[aioredis.Redis] = None
+        self._subscriber_task: Optional[asyncio.Task] = None
+        self._redis_ready: bool = False
 
-    async def connect(self, websocket: WebSocket):
+    async def start(self) -> None:
+        """Start optional Redis Pub/Sub listener for multi-worker event fan-out."""
+        if self._subscriber_task and not self._subscriber_task.done():
+            return
+        try:
+            client = aioredis.from_url(
+                self._redis_url,
+                decode_responses=True,
+                socket_connect_timeout=1.0,
+                socket_timeout=5.0,
+            )
+            await client.ping()
+            self._redis_pub = client
+            self._subscriber_task = asyncio.create_task(self._listen_redis())
+            self._redis_ready = True
+            logger.info("WebSocket ConnectionManager connected to Redis Pub/Sub.")
+        except Exception as exc:
+            self._redis_ready = False
+            self._redis_pub = None
+            logger.info(f"Redis Pub/Sub unavailable ({exc}); using local WebSocket broadcast.")
+
+    async def stop(self) -> None:
+        """Cleanly stop Redis Pub/Sub background listener."""
+        self._redis_ready = False
+        if self._subscriber_task and not self._subscriber_task.done():
+            self._subscriber_task.cancel()
+            try:
+                await self._subscriber_task
+            except asyncio.CancelledError:
+                pass
+        self._subscriber_task = None
+        if self._redis_pub is not None:
+            try:
+                await self._redis_pub.aclose()
+            except Exception:
+                pass
+            self._redis_pub = None
+
+    async def _listen_redis(self) -> None:
+        """Subscribe to Redis Pub/Sub channel and forward payloads to local WebSocket clients."""
+        sub_client: Optional[aioredis.Redis] = None
+        pubsub = None
+        try:
+            sub_client = aioredis.from_url(self._redis_url, decode_responses=True)
+            pubsub = sub_client.pubsub()
+            await pubsub.subscribe(WS_REDIS_CHANNEL)
+            async for raw_msg in pubsub.listen():
+                if raw_msg.get("type") != "message":
+                    continue
+                data_str = raw_msg.get("data")
+                if not isinstance(data_str, str):
+                    continue
+                try:
+                    payload = json.loads(data_str)
+                    await self._broadcast_local(payload)
+                except Exception as exc:
+                    logger.debug(f"Failed to parse Redis WS payload: {exc}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(f"Redis Pub/Sub listener stopped ({exc}); falling back to local mode.")
+            self._redis_ready = False
+        finally:
+            if pubsub is not None:
+                try:
+                    await pubsub.unsubscribe(WS_REDIS_CHANNEL)
+                    await pubsub.aclose()
+                except Exception:
+                    pass
+            if sub_client is not None:
+                try:
+                    await sub_client.aclose()
+                except Exception:
+                    pass
+
+    async def connect(self, websocket: WebSocket) -> None:
         await websocket.accept()
         self.active_connections.append(websocket)
         logger.info(f"WebSocket client connected. Total active: {len(self.active_connections)}")
 
-    def disconnect(self, websocket: WebSocket):
+    def disconnect(self, websocket: WebSocket) -> None:
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
             logger.info(f"WebSocket client disconnected. Total active: {len(self.active_connections)}")
 
-    async def broadcast(self, message: Dict[str, Any]):
-        """Broadcast a message payload to all active clients."""
+    async def _broadcast_local(self, message: Dict[str, Any]) -> None:
+        """Send JSON payload directly to all WebSocket clients connected to this process."""
         dead_connections = []
-        for connection in self.active_connections:
+        for connection in list(self.active_connections):
             try:
                 await connection.send_json(message)
             except Exception as e:
@@ -38,6 +128,18 @@ class ConnectionManager:
         for dead in dead_connections:
             if dead in self.active_connections:
                 self.active_connections.remove(dead)
+
+    async def broadcast(self, message: Dict[str, Any]) -> None:
+        """Broadcast a message payload to all active clients (via Redis Pub/Sub if active, else locally)."""
+        if self._redis_ready and self._redis_pub is not None:
+            try:
+                await self._redis_pub.publish(WS_REDIS_CHANNEL, json.dumps(message, default=str))
+                return
+            except Exception as exc:
+                logger.warning(f"Redis publish failed ({exc}); falling back to local broadcast.")
+                self._redis_ready = False
+
+        await self._broadcast_local(message)
 
 
 # Global singleton instance

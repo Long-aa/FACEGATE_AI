@@ -1,6 +1,6 @@
 -- ============================================================
 -- FaceGate AI — Automated Database Bootstrap
--- Initializes pgvector, applies migrations 001-003, and seeds initial data.
+-- Initializes pgvector, applies migrations 001-007, and seeds initial data.
 -- ============================================================
 
 -- 1. Extensions
@@ -14,6 +14,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 \i /docker-entrypoint-initdb.d/database/migrations/003_pgvector_upgrade.sql
 \i /docker-entrypoint-initdb.d/database/migrations/004_avatar_url_text.sql
 \i /docker-entrypoint-initdb.d/database/migrations/005_departments_and_indexes.sql
+\i /docker-entrypoint-initdb.d/database/migrations/006_alert_incident_sla_upgrade.sql
+\i /docker-entrypoint-initdb.d/database/migrations/007_enterprise_sites_zones_governance.sql
 
 -- 3. Base Seeds (Admin user, Default roles, Doors, Cameras)
 \i /docker-entrypoint-initdb.d/database/seeds/001_initial_seeds.sql

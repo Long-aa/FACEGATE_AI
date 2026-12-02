@@ -5,7 +5,6 @@ access rule permission checks, virtual door actuation, and WebSocket telemetry b
 """
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 import math
@@ -28,6 +27,13 @@ from app.models.door import Door
 from app.models.face import FaceProfile
 from app.models.setting import SystemSetting
 from app.models.user import User
+from app.services.alert_engine import (
+    create_or_correlate_incident,
+    get_policy_for_priority,
+    serialize_alert,
+)
+from app.services.alert_throttler import alert_throttler
+from app.services.notification_dispatcher import dispatch_external_channels
 from app.websocket.manager import ws_manager
 
 logger = logging.getLogger(__name__)
@@ -43,36 +49,6 @@ UNKNOWN_ALERT_INTERVAL_SECONDS: float = 5.0
 NAMED_ALERT_INTERVAL_SECONDS: float = 3600.0
 MIN_CONSECUTIVE_FRAMES_REQUIRED: int = 3
 DEFAULT_AUTO_LOCK_SECONDS: int = 10
-
-
-class AlertThrottler:
-    """
-    Encapsulates alert rate-limiting state to avoid alert spamming in continuous video streams.
-    """
-
-    def __init__(self) -> None:
-        self._history: Dict[str, float] = {}
-
-    def should_trigger(self, key: str, min_interval_seconds: float) -> bool:
-        """
-        Check if an alert event should be broadcast or throttled.
-
-        Args:
-            key (str): Unique identifier for the alert event context.
-            min_interval_seconds (float): Minimum seconds before the event can trigger again.
-
-        Returns:
-            bool: True if allowed to trigger, False if throttled.
-        """
-        now_ts = time.time()
-        last_ts = self._history.get(key, 0.0)
-        if now_ts - last_ts >= min_interval_seconds:
-            self._history[key] = now_ts
-            return True
-        return False
-
-
-alert_throttler = AlertThrottler()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -93,6 +69,8 @@ class VerifyRequest(BaseModel):
     multi_frame_count: Optional[int] = Field(None, description="Consecutive confirmed frames counter")
     face_count: Optional[int] = Field(1, description="Number of detected faces in the frame")
     is_uploaded_photo: Optional[bool] = Field(False, description="True only for static uploaded photo verification")
+    quality_score: Optional[float] = Field(None, description="Biometric frame quality score [0..1]")
+    quality_issues: Optional[List[str]] = Field(None, description="Detected quality issues (TOO_DARK, TOO_BLURRY, ...)")
 
 
 class VerifyResponse(BaseModel):
@@ -323,6 +301,10 @@ async def _extract_ai_features_if_present(payload: VerifyRequest) -> None:
                 payload.liveness_score = 1.0
             if ai_result.get("face_count", 1) > 1:
                 payload.face_count = ai_result.get("face_count")
+            if "quality_score" in ai_result and payload.quality_score is None:
+                payload.quality_score = float(ai_result.get("quality_score", 1.0))
+            if "quality_issues" in ai_result and payload.quality_issues is None:
+                payload.quality_issues = list(ai_result.get("quality_issues") or [])
     except Exception as exc:
         logger.warning(f"AI Service feature extraction skipped: {exc}")
 
@@ -398,12 +380,17 @@ def _match_face_profile(
     best_similarity = 0.0
 
     if payload.face_vector and len(payload.face_vector) > 0:
+        # Strict enterprise operating thresholds:
+        # - 512D ArcFace: [0.52, 0.64] (different people < 0.35, same person 0.55 - 0.85)
+        # - 128D geometric fallback: [0.74, 0.84]
+        effective_512 = round(min(0.64, max(0.52, threshold_val * 0.85)), 3)
+        effective_128 = round(min(0.84, max(0.74, threshold_val * 0.92)), 3)
+
         # Step 1: pgvector 512D HNSW search (top-2 for ambiguity margin check)
         if len(payload.face_vector) == 512:
             try:
                 from app.models.face import PGVECTOR_AVAILABLE
                 if PGVECTOR_AVAILABLE and hasattr(FaceProfile, "embedding") and hasattr(FaceProfile.embedding, "cosine_distance"):
-                    effective_512 = max(threshold_val, 0.55)
                     candidates = (
                         db.query(
                             FaceProfile,
@@ -422,7 +409,7 @@ def _match_face_profile(
                         if len(candidates) > 1 and candidates[1][0] and candidates[1][1] is not None:
                             if candidates[1][0].employee_id != top1_prof.employee_id:
                                 top2_sim = float(candidates[1][1])
-                        margin_ok = (top2_sim == 0.0) or ((sim_score - top2_sim) >= 0.05)
+                        margin_ok = (top2_sim == 0.0) or ((sim_score - top2_sim) >= 0.07)
                         if sim_score >= effective_512 and margin_ok:
                             face_profile = top1_prof
                             best_similarity = sim_score
@@ -438,10 +425,10 @@ def _match_face_profile(
             except Exception as exc:
                 logger.debug(f"pgvector search fallback: {exc}")
 
-        # Step 2: Fallback in-memory comparison with strict threshold & ambiguity margin
+        # Step 2: Multi-pose in-memory comparison with strict threshold & ambiguity margin
         if not face_profile:
             is_deep = len(payload.face_vector) >= 256
-            effective_threshold = max(threshold_val, 0.58) if is_deep else max(threshold_val, 0.76)
+            effective_threshold = effective_512 if is_deep else effective_128
             active_profiles = db.query(FaceProfile).filter(FaceProfile.status == "ACTIVE").all()
             best_prof: Optional[FaceProfile] = None
             second_best_sim = 0.0
@@ -450,7 +437,13 @@ def _match_face_profile(
                 stored_vec = prof.get_encoding_vector()
                 if not stored_vec:
                     continue
-                sim = compute_cosine_similarity(payload.face_vector, stored_vec)
+                centroid_sim = compute_cosine_similarity(payload.face_vector, stored_vec)
+                pose_vecs = prof.get_pose_vectors() if hasattr(prof, "get_pose_vectors") else [stored_vec]
+                if len(pose_vecs) > 1:
+                    best_pose_sim = max(compute_cosine_similarity(payload.face_vector, pv) for pv in pose_vecs)
+                    sim = round(0.65 * best_pose_sim + 0.35 * centroid_sim, 4)
+                else:
+                    sim = centroid_sim
                 if sim > best_similarity:
                     if best_prof is not None and best_prof.employee_id != prof.employee_id:
                         second_best_sim = best_similarity
@@ -461,7 +454,7 @@ def _match_face_profile(
                         second_best_sim = sim
 
             # Require both threshold pass AND clear separation from 2nd-closest candidate
-            margin_ok = (second_best_sim == 0.0) or ((best_similarity - second_best_sim) >= 0.05)
+            margin_ok = (second_best_sim == 0.0) or ((best_similarity - second_best_sim) >= 0.07)
             if best_prof:
                 logger.info(
                     f"Face match ({len(payload.face_vector)}D): top1={best_prof.employee_id} ({best_similarity:.3f}), "
@@ -526,6 +519,74 @@ def _calculate_confidence_score(
     return round(random.uniform(15.0, 28.0), 1)
 
 
+def _create_throttled_alert(
+    *,
+    throttle_key: str,
+    interval_seconds: float,
+    event_code: str,
+    alert_type: str,
+    description: str,
+    door: Door,
+    camera: Optional[Camera],
+    now: datetime,
+    image_base64: Optional[str],
+    db: Session,
+) -> Tuple[Optional[Alert], bool, bool]:
+    """Create or correlate a Phase 2 SLA-tracked Alert if not rate-limited."""
+    if not alert_throttler.should_trigger(throttle_key, interval_seconds):
+        return None, False, False
+
+    return create_or_correlate_incident(
+        db,
+        event_code=event_code,
+        alert_type=alert_type,
+        description=description,
+        location=door.location,
+        door=door,
+        camera_id=camera.id if camera else None,
+        camera_name=camera.name if camera else None,
+        image_base64=image_base64,
+        now=now,
+        dedup_window_seconds=120,
+        promote_threshold=3,
+        commit=False,
+    )
+
+
+async def _broadcast_alert_event(
+    alert_obj: Optional[Alert],
+    is_new: bool,
+    was_promoted: bool,
+    now: datetime,
+    db: Session,
+) -> None:
+    """Broadcast ALERT_NEW / ALERT_UPDATED and dispatch external P1/P2 notifications."""
+    if not alert_obj:
+        return
+    try:
+        db.refresh(alert_obj)
+        payload = serialize_alert(alert_obj, db=db)
+        for dt_key in ("timestamp", "last_seen_at", "ack_due_at", "resolve_due_at", "escalated_at", "acknowledged_at", "resolved_at"):
+            if isinstance(payload.get(dt_key), datetime):
+                payload[dt_key] = payload[dt_key].isoformat()
+        payload["title"] = alert_obj.alert_type
+
+        await ws_manager.broadcast({
+            "type": "ALERT_NEW" if is_new else "ALERT_UPDATED",
+            "data": payload,
+        })
+
+        if (is_new and alert_obj.priority in ("P1", "P2")) or was_promoted:
+            policy = get_policy_for_priority(db, alert_obj.priority)
+            await dispatch_external_channels(
+                alert_obj,
+                policy.get("channels"),
+                event_label="PROMOTED_P2" if was_promoted else f"NEW_{alert_obj.priority}",
+            )
+    except Exception:
+        pass
+
+
 def _evaluate_access_decision(
     user: Optional[User],
     liveness_ok: bool,
@@ -537,31 +598,27 @@ def _evaluate_access_decision(
     camera: Optional[Camera],
     db: Session,
     now: datetime,
-) -> Tuple[str, str, Optional[str], Optional[str], bool, str, Optional[Alert]]:
+) -> Tuple[str, str, Optional[str], Optional[str], bool, str, Tuple[Optional[Alert], bool, bool]]:
     """
     Evaluate access outcome, authorization rules, and generate security alert if needed.
 
     Returns:
-        Tuple: (result, user_name, emp_id, dept, door_unlocked, message, created_alert).
+        Tuple: (result, user_name, emp_id, dept, door_unlocked, message, (alert, is_new, was_promoted)).
     """
     # Case 1: Unknown Person
     if not user:
-        throttle_key = f"unknown_{door.id}"
-        created_alert = None
-        if alert_throttler.should_trigger(throttle_key, UNKNOWN_ALERT_INTERVAL_SECONDS):
-            created_alert = Alert(
-                alert_type="Người chưa đăng ký",
-                description=f"Phát hiện người chưa đăng ký tại {camera.name if camera else 'Camera'}. Cửa {door.name} khóa an toàn.",
-                location=door.location,
-                camera_id=camera.id if camera else None,
-                camera_name=camera.name if camera else None,
-                door_id=door.id,
-                door_name=door.name,
-                severity="WARNING",
-                status="UNRESOLVED",
-                timestamp=now,
-            )
-            db.add(created_alert)
+        alert_info = _create_throttled_alert(
+            throttle_key=f"unknown_{door.id}",
+            interval_seconds=UNKNOWN_ALERT_INTERVAL_SECONDS,
+            event_code="UNKNOWN",
+            alert_type="Người chưa đăng ký",
+            description=f"Phát hiện người chưa đăng ký tại {camera.name if camera else 'Camera'}. Cửa {door.name} khóa an toàn.",
+            door=door,
+            camera=camera,
+            now=now,
+            image_base64=payload.image_base64,
+            db=db,
+        )
         return (
             "UNKNOWN",
             "Người chưa đăng ký (Unknown)",
@@ -569,27 +626,23 @@ def _evaluate_access_decision(
             "Khách vãng lai",
             False,
             "Khuôn mặt chưa được đăng ký trong hệ thống. Cửa tiếp tục khóa (Fail-Safe).",
-            created_alert,
+            alert_info,
         )
 
     # Case 2: Liveness Verification Failed
     if not liveness_ok:
-        throttle_key = f"liveness_{user.id}_{door.id}"
-        created_alert = None
-        if alert_throttler.should_trigger(throttle_key, NAMED_ALERT_INTERVAL_SECONDS):
-            created_alert = Alert(
-                alert_type="Cảnh báo giả mạo (Anti-spoofing FAIL)",
-                description=f"Nghi vấn sử dụng ảnh/video giả mạo tài khoản {user.employee_id} - {user.full_name}.",
-                location=door.location,
-                camera_id=camera.id if camera else None,
-                camera_name=camera.name if camera else None,
-                door_id=door.id,
-                door_name=door.name,
-                severity="CRITICAL",
-                status="UNRESOLVED",
-                timestamp=now,
-            )
-            db.add(created_alert)
+        alert_info = _create_throttled_alert(
+            throttle_key=f"liveness_{user.id}_{door.id}",
+            interval_seconds=NAMED_ALERT_INTERVAL_SECONDS,
+            event_code="SPOOF_ATTEMPT",
+            alert_type="Cảnh báo giả mạo (Anti-spoofing FAIL)",
+            description=f"Nghi vấn sử dụng ảnh/video giả mạo tài khoản {user.employee_id} - {user.full_name}.",
+            door=door,
+            camera=camera,
+            now=now,
+            image_base64=payload.image_base64,
+            db=db,
+        )
         return (
             "LIVENESS_FAILED",
             user.full_name,
@@ -597,27 +650,23 @@ def _evaluate_access_decision(
             user.department,
             False,
             f"Phát hiện ảnh/video giả mạo (Anti-spoofing score: {liveness_score:.2f}). Từ chối mở cửa!",
-            created_alert,
+            alert_info,
         )
 
     # Case 3: Inactive or Locked User Account
     if user.status != "ACTIVE":
-        throttle_key = f"user_status_{user.id}_{door.id}"
-        created_alert = None
-        if alert_throttler.should_trigger(throttle_key, NAMED_ALERT_INTERVAL_SECONDS):
-            created_alert = Alert(
-                alert_type="Tài khoản bị khóa/Chưa kích hoạt",
-                description=f"Tài khoản {user.employee_id} - {user.full_name} ({user.status}) cố gắng mở cửa.",
-                location=door.location,
-                camera_id=camera.id if camera else None,
-                camera_name=camera.name if camera else None,
-                door_id=door.id,
-                door_name=door.name,
-                severity="WARNING",
-                status="UNRESOLVED",
-                timestamp=now,
-            )
-            db.add(created_alert)
+        alert_info = _create_throttled_alert(
+            throttle_key=f"user_status_{user.id}_{door.id}",
+            interval_seconds=NAMED_ALERT_INTERVAL_SECONDS,
+            event_code="INACTIVE_USER",
+            alert_type="Tài khoản bị khóa/Chưa kích hoạt",
+            description=f"Tài khoản {user.employee_id} - {user.full_name} ({user.status}) cố gắng mở cửa.",
+            door=door,
+            camera=camera,
+            now=now,
+            image_base64=payload.image_base64,
+            db=db,
+        )
         return (
             "DENIED",
             user.full_name,
@@ -625,7 +674,7 @@ def _evaluate_access_decision(
             user.department,
             False,
             f"Tài khoản {user.full_name} đang ở trạng thái {user.status}. Không được phép ra/vào.",
-            created_alert,
+            alert_info,
         )
 
     # Case 4: Unconfirmed Consecutive Frames
@@ -637,56 +686,50 @@ def _evaluate_access_decision(
             user.department,
             False,
             f"Nhận diện {user.full_name}, đang tích lũy xác thực liên tục ({payload.multi_frame_count}/3 frames).",
-            None,
+            (None, False, False),
         )
 
-    # Case 5: Borderline Confidence (Manual Verify)
-    if (45.0 <= confidence < (threshold_val * 100.0)) or (0.50 <= liveness_score < 0.60):
-        throttle_key = f"user_manual_{user.id}_{door.id}"
-        created_alert = None
-        if alert_throttler.should_trigger(throttle_key, NAMED_ALERT_INTERVAL_SECONDS):
-            created_alert = Alert(
-                alert_type="Cần xác minh thủ công (Manual Verify)",
-                description=f"Nhân viên {user.employee_id} - {user.full_name} có độ tin cậy cận ngưỡng ({confidence}%).",
-                location=door.location,
-                camera_id=camera.id if camera else None,
-                camera_name=camera.name if camera else None,
-                door_id=door.id,
-                door_name=door.name,
-                severity="INFO",
-                status="UNRESOLVED",
-                timestamp=now,
-            )
-            db.add(created_alert)
+    # Case 5: Borderline Confidence / Gray-zone Liveness / Low Biometric Quality (Manual Verify)
+    low_quality = (payload.quality_score is not None and payload.quality_score < 0.45)
+    if (45.0 <= confidence < (threshold_val * 100.0)) or (0.50 <= liveness_score < 0.65) or low_quality:
+        issues_txt = f" [{', '.join(payload.quality_issues)}]" if payload.quality_issues else ""
+        alert_info = _create_throttled_alert(
+            throttle_key=f"user_manual_{user.id}_{door.id}",
+            interval_seconds=NAMED_ALERT_INTERVAL_SECONDS,
+            event_code="MANUAL_VERIFY",
+            alert_type="Cần xác minh thủ công (Manual Verify)",
+            description=f"Nhân viên {user.employee_id} - {user.full_name} cận ngưỡng (Conf {confidence}%, Liveness {liveness_score:.2f}){issues_txt}.",
+            door=door,
+            camera=camera,
+            now=now,
+            image_base64=payload.image_base64,
+            db=db,
+        )
         return (
             "MANUAL_VERIFY",
             user.full_name,
             user.employee_id,
             user.department,
             False,
-            f"Cần xác minh thủ công: Độ tin cậy ({confidence}%) cận ngưỡng. Cửa khóa an toàn.",
-            created_alert,
+            f"Cần xác minh thủ công (Conf {confidence}%, Liveness {liveness_score:.2f}){issues_txt}. Vui lòng nhìn thẳng đủ sáng hoặc liên hệ trực ban.",
+            alert_info,
         )
 
     # Case 6: Check Door Access Rule Authorization
     has_perm, perm_reason = check_user_access_permission(db, user, door)
     if not has_perm:
-        throttle_key = f"user_unauth_{user.id}_{door.id}"
-        created_alert = None
-        if alert_throttler.should_trigger(throttle_key, NAMED_ALERT_INTERVAL_SECONDS):
-            created_alert = Alert(
-                alert_type="Không có quyền ra vào",
-                description=f"Nhân viên {user.employee_id} - {user.full_name} không có quyền vào {door.name}: {perm_reason}.",
-                location=door.location,
-                camera_id=camera.id if camera else None,
-                camera_name=camera.name if camera else None,
-                door_id=door.id,
-                door_name=door.name,
-                severity="WARNING",
-                status="UNRESOLVED",
-                timestamp=now,
-            )
-            db.add(created_alert)
+        alert_info = _create_throttled_alert(
+            throttle_key=f"user_unauth_{user.id}_{door.id}",
+            interval_seconds=NAMED_ALERT_INTERVAL_SECONDS,
+            event_code="UNAUTHORIZED",
+            alert_type="Không có quyền ra vào",
+            description=f"Nhân viên {user.employee_id} - {user.full_name} không có quyền vào {door.name}: {perm_reason}.",
+            door=door,
+            camera=camera,
+            now=now,
+            image_base64=payload.image_base64,
+            db=db,
+        )
         return (
             "UNAUTHORIZED",
             user.full_name,
@@ -694,7 +737,7 @@ def _evaluate_access_decision(
             user.department,
             False,
             f"Đã nhận diện: {user.full_name} ({user.employee_id}) nhưng TỪ CHỐI TRUY CẬP: {perm_reason}.",
-            created_alert,
+            alert_info,
         )
 
     # Case 7: All Criteria Passed -> Access Granted
@@ -705,7 +748,7 @@ def _evaluate_access_decision(
         user.department,
         True,
         f"Xác thực thành công! Cấp quyền ra vào qua {door.name}.",
-        None,
+        (None, False, False),
     )
 
 
@@ -754,22 +797,23 @@ async def verify_recognition(
     if payload.face_vector and len(payload.face_vector) == 512:
         await _upgrade_legacy_profiles_to_512d(db)
 
-    # 4. Multi-Face Fail-Safe Check
+    # 4. Multi-Face Fail-Safe Check (throttled + correlated + WS broadcast)
     if payload.face_count and payload.face_count > 1:
-        alert = Alert(
+        multi_alert, is_new, was_promoted = _create_throttled_alert(
+            throttle_key=f"multi_face_{door.id}",
+            interval_seconds=UNKNOWN_ALERT_INTERVAL_SECONDS,
+            event_code="MULTIPLE_FACES",
             alert_type="Nhiều khuôn mặt đồng thời",
             description=f"Phát hiện {payload.face_count} khuôn mặt tại {camera.name if camera else 'Camera'}.",
-            location=door.location,
-            camera_id=camera.id if camera else None,
-            camera_name=camera.name if camera else None,
-            door_id=door.id,
-            door_name=door.name,
-            severity="WARNING",
-            status="UNRESOLVED",
-            timestamp=now,
+            door=door,
+            camera=camera,
+            now=now,
+            image_base64=payload.image_base64,
+            db=db,
         )
-        db.add(alert)
-        db.commit()
+        if multi_alert:
+            db.commit()
+            await _broadcast_alert_event(multi_alert, is_new, was_promoted, now, db)
         return VerifyResponse(
             result="MULTIPLE_FACES",
             confidence=0.0,
@@ -790,10 +834,6 @@ async def verify_recognition(
 
     # 5. Biometric Profile Matching & Confidence Scoring
     matched_user, matched_profile, best_sim = _match_face_profile(payload, threshold_val, db)
-    if not matched_user and client_128d_vector and payload.face_vector and len(payload.face_vector) == 512:
-        # Fallback to client 128D vector only for legacy 128D-only profiles without photos
-        fallback_payload = payload.model_copy(update={"face_vector": client_128d_vector})
-        matched_user, matched_profile, best_sim = _match_face_profile(fallback_payload, threshold_val, db)
     confidence = _calculate_confidence_score(
         payload.simulated_confidence, best_sim, bool(matched_user), threshold_val
     )
@@ -814,7 +854,7 @@ async def verify_recognition(
         dept,
         door_unlocked,
         message,
-        created_alert,
+        alert_info,
     ) = _evaluate_access_decision(
         matched_user,
         liveness_ok,
@@ -827,6 +867,7 @@ async def verify_recognition(
         db,
         now,
     )
+    created_alert, alert_is_new, alert_was_promoted = alert_info
 
     # 8. Actuate Door Hardware if Granted
     auto_lock_sec = door.unlock_duration or DEFAULT_AUTO_LOCK_SECONDS
@@ -859,31 +900,16 @@ async def verify_recognition(
         relay_status="SUCCESS" if door_unlocked else "BLOCKED",
     )
     db.add(log)
+    db.flush()
+    if created_alert is not None:
+        created_alert.access_log_id = log.id
     db.commit()
     db.refresh(log)
 
     time_str = now.strftime("%H:%M:%S")
 
     # 10. Broadcast WebSocket Events to Clients
-    if created_alert:
-        try:
-            db.refresh(created_alert)
-            await ws_manager.broadcast({
-                "type": "ALERT_NEW",
-                "data": {
-                    "id": created_alert.id,
-                    "title": created_alert.alert_type,
-                    "alert_type": created_alert.alert_type,
-                    "description": created_alert.description,
-                    "severity": created_alert.severity,
-                    "location": created_alert.location,
-                    "door_name": created_alert.door_name,
-                    "camera_name": created_alert.camera_name,
-                    "timestamp": created_alert.timestamp.isoformat() if created_alert.timestamp else now.isoformat(),
-                }
-            })
-        except Exception:
-            pass
+    await _broadcast_alert_event(created_alert, alert_is_new, alert_was_promoted, now, db)
 
     try:
         await ws_manager.broadcast({

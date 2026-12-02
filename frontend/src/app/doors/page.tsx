@@ -5,7 +5,9 @@ import { Sidebar } from "@/components/navigation/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
 import { api } from "@/lib/api";
 import { toast } from "@/components/ui/ToastNotification";
+import { confirmAction } from "@/components/ui/ConfirmDialog";
 import { useRealtimeEvents } from "@/lib/useRealtimeEvents";
+import { soundEngine } from "@/lib/soundEngine";
 
 interface Door {
   id: string;
@@ -139,6 +141,13 @@ export default function DoorsPage() {
   const [newDoorDelay, setNewDoorDelay] = useState("5");
   const [doorToDelete, setDoorToDelete] = useState<Door | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [hardwareHealth, setHardwareHealth] = useState<{ connected: boolean; mode: string } | null>(null);
+  const [isSirenPlaying, setIsSirenPlaying] = useState(false);
+  const lastLocalAudioAtRef = React.useRef<number>(0);
+
+  useEffect(() => {
+    return soundEngine.subscribe((st) => setIsSirenPlaying(st.isSirenPlaying));
+  }, []);
 
   // Load real doors from DB & virtual state machine
   const loadDoors = useCallback(async () => {
@@ -174,9 +183,15 @@ export default function DoorsPage() {
 
   const loadVirtualStates = useCallback(async () => {
     try {
-      const vs = await api.doors.getVirtualStates();
+      const [vs, hw] = await Promise.all([
+        api.doors.getVirtualStates(),
+        api.doors.getHardwareHealth().catch(() => null),
+      ]);
       if (vs && typeof vs === "object") {
         setVirtualStates(vs);
+      }
+      if (hw) {
+        setHardwareHealth({ connected: Boolean(hw.connected), mode: hw.mode || "VIRTUAL_FALLBACK" });
       }
     } catch (err) {
       console.debug("Failed to fetch virtual states:", err);
@@ -197,6 +212,15 @@ export default function DoorsPage() {
           ...prev,
           [data.door_id]: data,
         }));
+        // Play siren automatically per door without overwriting alarms on other doors
+        if (Date.now() - lastLocalAudioAtRef.current > 800) {
+          soundEngine.playForDoorState(
+            data.state,
+            `ws-door-${data.door_id}-${data.state || ""}`,
+            data.door_id,
+            data.last_event
+          );
+        }
       }
     } else if (event.type === "DOOR_UPDATE") {
       loadDoors();
@@ -207,6 +231,8 @@ export default function DoorsPage() {
   const handleSimulate = async (doorId: string, simEvent: string) => {
     const actionKey = `${doorId}-${simEvent}`;
     setActionLoadingId(actionKey);
+    lastLocalAudioAtRef.current = Date.now();
+    const doorSource = `door:${doorId}`;
     try {
       const res = await api.doors.simulate(doorId, simEvent);
       setVirtualStates((prev) => ({
@@ -214,11 +240,22 @@ export default function DoorsPage() {
         [doorId]: res,
       }));
       if (simEvent === "FORCE") {
+        soundEngine.play("P1_LOOP", true, doorSource);
         toast.error("ĐÃ KÍCH HOẠT BÁO ĐỘNG CẠY CỬA TRÁI PHÉP!", "BÁO ĐỘNG ĐỎ");
       } else if (simEvent === "HELD") {
+        soundEngine.play("P2_LOOP", true, doorSource);
         toast.warning("Phát hiện giữ cửa mở quá thời gian quy định!", "CẢNH BÁO");
-      } else if (simEvent === "RESET_ALARM") {
-        toast.success("Đã tắt báo động và đưa cửa về trạng thái khóa an toàn.", "TẮT BÁO ĐỘNG");
+      } else if (simEvent === "RESET_ALARM" || simEvent === "CLOSE") {
+        soundEngine.stopSource(doorSource);
+        soundEngine.play("P4");
+        if (simEvent === "RESET_ALARM") {
+          toast.success("Đã tắt báo động và đưa cửa về trạng thái khóa an toàn.", "TẮT BÁO ĐỘNG");
+        } else {
+          toast.info("Cảm biến mô phỏng: Đóng cửa (CLOSE)", "PHẦN CỨNG ẢO");
+        }
+      } else if (simEvent === "OPEN") {
+        soundEngine.play("GRANTED");
+        toast.info(`Cảm biến mô phỏng: ${simEvent}`, "PHẦN CỨNG ẢO");
       } else {
         toast.info(`Cảm biến mô phỏng: ${simEvent}`, "PHẦN CỨNG ẢO");
       }
@@ -232,9 +269,20 @@ export default function DoorsPage() {
 
   // Emergency actions
   const handleEmergencyEvacuate = async () => {
-    if (!confirm("Xác nhận kích hoạt SƠ TÁN KHẨN CẤP? Toàn bộ cửa sẽ được mở khóa tự do!")) return;
+    const confirmed = await confirmAction({
+      title: "MỞ CỬA SƠ TÁN KHẨN CẤP (EVACUATION)",
+      message: "Toàn bộ các cửa kiểm soát sẽ lập tức mở khóa tự do phục vụ thoát hiểm.",
+      detail: "Còi báo động sơ tán liên hồi sẽ kích hoạt đồng thời trên toàn hệ thống cho đến khi khôi phục.",
+      tone: "warning",
+      icon: "🆘",
+      confirmText: "Mở sơ tán ngay",
+      cancelText: "Hủy bỏ",
+    });
+    if (!confirmed) return;
+    lastLocalAudioAtRef.current = Date.now();
     try {
       await api.doors.emergencyEvacuate();
+      soundEngine.play("P1_LOOP", true, "emergency");
       toast.warning("ĐÃ KÍCH HOẠT SƠ TÁN KHẨN CẤP! TOÀN BỘ CỬA ĐÃ MỞ.", "SƠ TÁN KHẨN CẤP");
       await loadDoors();
       await loadVirtualStates();
@@ -244,9 +292,20 @@ export default function DoorsPage() {
   };
 
   const handleEmergencyLockdown = async () => {
-    if (!confirm("Xác nhận kích hoạt PHONG TỎA KHẨN CẤP? Toàn bộ cửa sẽ bị khóa cứng!")) return;
+    const confirmed = await confirmAction({
+      title: "KÍCH HOẠT PHONG TỎA KHẨN CẤP (LOCKDOWN)",
+      message: "Toàn bộ hệ thống cửa kiểm soát sẽ bị khóa cứng ngay lập tức!",
+      detail: "Chỉ Quản trị viên có thẩm quyền mới có thể bấm 'Khôi phục bình thường' để mở lại.",
+      tone: "danger",
+      icon: "⛔",
+      confirmText: "Phong tỏa ngay",
+      cancelText: "Hủy bỏ",
+    });
+    if (!confirmed) return;
+    lastLocalAudioAtRef.current = Date.now();
     try {
       await api.doors.emergencyLockdown();
+      soundEngine.play("P1_LOOP", true, "emergency");
       toast.error("ĐÃ PHONG TỎA TOÀN BỘ CỬA HỆ THỐNG!", "PHONG TỎA KHẨN CẤP");
       await loadDoors();
       await loadVirtualStates();
@@ -256,9 +315,12 @@ export default function DoorsPage() {
   };
 
   const handleEmergencyReset = async () => {
+    lastLocalAudioAtRef.current = Date.now();
     try {
       await api.doors.emergencyReset();
-      toast.success("Đã khôi phục trạng thái cửa bình thường.", "KHÔI PHỤC THÀNH CÔNG");
+      soundEngine.stop();
+      soundEngine.play("GRANTED");
+      toast.success("Đã khôi phục trạng thái cửa bình thường & tắt còi.", "KHÔI PHỤC THÀNH CÔNG");
       await loadDoors();
       await loadVirtualStates();
     } catch (err: any) {
@@ -288,6 +350,8 @@ export default function DoorsPage() {
     setActionLoadingId(id);
     try {
       await api.doors.lock(id);
+      soundEngine.stopSource(`door:${id}`);
+      soundEngine.play("P4");
       toast.success("Đã khóa cửa an toàn!", "KHÓA CỬA THÀNH CÔNG");
       await loadDoors();
       await loadVirtualStates();
@@ -304,6 +368,7 @@ export default function DoorsPage() {
     setActionLoadingId(id);
     try {
       await api.doors.unlock(id, duration);
+      soundEngine.play("GRANTED");
       toast.success(`Đã gửi lệnh mở khóa cửa (Relay ${duration}s)!`, "MỞ KHÓA THÀNH CÔNG");
       await loadDoors();
       await loadVirtualStates();
@@ -356,8 +421,23 @@ export default function DoorsPage() {
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <h1 style={{ fontSize: 22, fontWeight: 700, color: "var(--text-primary)" }}>Mô phỏng & Quản lý Cửa (Virtual Door Machine)</h1>
                 <span style={{ fontSize: 11, padding: "3px 8px", borderRadius: 6, background: "rgba(0, 212, 170, 0.15)", color: "var(--accent-teal)", border: "1px solid rgba(0, 212, 170, 0.3)", fontWeight: 600 }}>
-                  Giai đoạn 3: Pure Software State Machine
+                  Giai đoạn 3: Hybrid Virtual + Hardware Bridge
                 </span>
+                {hardwareHealth && (
+                  <span
+                    style={{
+                      fontSize: 11,
+                      padding: "3px 8px",
+                      borderRadius: 6,
+                      background: hardwareHealth.connected ? "rgba(34,197,94,0.14)" : "rgba(245,158,11,0.14)",
+                      color: hardwareHealth.connected ? "#22C55E" : "#F59E0B",
+                      border: `1px solid ${hardwareHealth.connected ? "rgba(34,197,94,0.35)" : "rgba(245,158,11,0.35)"}`,
+                      fontWeight: 600,
+                    }}
+                  >
+                    {hardwareHealth.connected ? `● Device Service (${hardwareHealth.mode})` : "○ Virtual Fallback (Port 8002 offline)"}
+                  </span>
+                )}
               </div>
               <p style={{ color: "var(--text-muted)", marginTop: 4, fontSize: 13 }}>
                 Mô phỏng máy trạng thái cửa, tiếp điểm cảm biến (Door Sensor) & kiểm soát rơ-le không cần phần cứng vật lý.
@@ -387,7 +467,15 @@ export default function DoorsPage() {
                 <span style={{ fontSize: 12, color: "var(--text-muted)", marginLeft: 6 }}>Kích hoạt mở/khóa đồng bộ lập tức cho tất cả các điểm kiểm soát.</span>
               </div>
             </div>
-            <div style={{ display: "flex", gap: 8 }}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {isSirenPlaying && (
+                <button
+                  onClick={() => soundEngine.stop()}
+                  style={{ display: "flex", alignItems: "center", gap: 6, padding: "7px 14px", background: "#EF4444", border: "1px solid #FCA5A5", borderRadius: 8, color: "#FFFFFF", fontSize: 12, fontWeight: 700, cursor: "pointer", boxShadow: "0 0 12px rgba(239,68,68,0.5)" }}
+                >
+                  ⏹ Tắt còi hú ngay
+                </button>
+              )}
               <button
                 onClick={handleEmergencyEvacuate}
                 style={{ display: "flex", alignItems: "center", gap: 6, padding: "7px 14px", background: "rgba(168, 85, 247, 0.15)", border: "1px solid rgba(168, 85, 247, 0.4)", borderRadius: 8, color: "#C084FC", fontSize: 12, fontWeight: 600, cursor: "pointer", transition: "all 0.15s" }}

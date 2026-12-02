@@ -4,7 +4,7 @@ Camera management endpoints for FaceGate AI.
 Provides camera CRUD operations, connection testing, and status toggling
 directly from the relational database with comprehensive audit logging.
 """
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
@@ -20,6 +20,7 @@ from app.schemas.common import (
     CameraTestResponse,
     CameraUpdate,
 )
+from app.services.rtsp_worker import probe_camera_connectivity, rtsp_stream_manager
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -199,6 +200,47 @@ def create_camera(
     return _format_camera_response(camera)
 
 
+@router.get("/streams/status", response_model=Dict[str, Any])
+def get_rtsp_streams_status(
+    current_user: User = Depends(get_current_user),
+) -> Any:
+    """Return status of server-side 24/7 RTSP AI ingestion workers."""
+    return {"streams": rtsp_stream_manager.get_statuses()}
+
+
+@router.post("/{camera_id}/stream/start", response_model=Dict[str, Any])
+async def start_camera_ai_stream(
+    camera_id: str,
+    fps: float = Query(2.0, ge=0.5, le=10.0, description="Target AI analysis FPS"),
+    current_user: User = Depends(get_current_active_admin),
+    db: Session = Depends(get_db),
+) -> Any:
+    """Start headless server-side RTSP AI recognition stream for a camera."""
+    cam = _find_camera_by_id_or_code(camera_id, db)
+    if not cam.rtsp_url:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Camera chưa cấu hình RTSP URL.")
+    info = await rtsp_stream_manager.start_stream(
+        camera_id=cam.id,
+        rtsp_url=cam.rtsp_url,
+        camera_name=cam.name,
+        door_id=cam.door_id,
+        target_fps=fps,
+    )
+    return {"success": True, "stream": info}
+
+
+@router.post("/{camera_id}/stream/stop", response_model=Dict[str, Any])
+async def stop_camera_ai_stream(
+    camera_id: str,
+    current_user: User = Depends(get_current_active_admin),
+    db: Session = Depends(get_db),
+) -> Any:
+    """Stop headless server-side RTSP AI recognition stream for a camera."""
+    cam = _find_camera_by_id_or_code(camera_id, db)
+    await rtsp_stream_manager.stop_stream(cam.id)
+    return {"success": True, "camera_id": cam.id, "running": False}
+
+
 @router.get("/{camera_id}", response_model=CameraOut)
 def get_camera(
     camera_id: str,
@@ -293,19 +335,38 @@ def test_camera_connection(
     camera_id: str,
     db: Session = Depends(get_db),
 ) -> Any:
-    """Test connectivity and streaming performance of a camera.
-
-    Args:
-        camera_id (str): Camera identifier or code.
-        db (Session): Database session.
-
-    Returns:
-        CameraTestResponse: Connectivity test outcome and latency.
-    """
-    # Step 1: Find camera
+    """Test real TCP/RTSP connectivity and latency of a camera (with virtual fallback)."""
     cam = _find_camera_by_id_or_code(camera_id, db)
 
-    # Step 2: Evaluate connection state
+    rtsp = (cam.rtsp_url or "").strip()
+    has_real_target = bool(
+        (rtsp and (rtsp.startswith("rtsp://") or rtsp.startswith("http://") or rtsp.startswith("https://")))
+        or cam.ip_address
+    )
+    if has_real_target:
+        ok, latency_ms, detail = probe_camera_connectivity(rtsp or None, cam.ip_address, cam.port or 554, timeout=1.5)
+        if ok:
+            cam.status = CAMERA_STATUS_ONLINE
+            cam.latency = latency_ms
+            db.commit()
+            return CameraTestResponse(
+                success=True,
+                status=CAMERA_STATUS_ONLINE,
+                latency_ms=latency_ms,
+                message=detail,
+            )
+        # If configured as an explicit IP/RTSP camera and unreachable, report offline
+        if rtsp.startswith("rtsp://") or rtsp.startswith("http://"):
+            cam.status = CAMERA_STATUS_OFFLINE
+            cam.latency = DEFAULT_OFFLINE_VALUE
+            db.commit()
+            return CameraTestResponse(
+                success=False,
+                status=CAMERA_STATUS_OFFLINE,
+                latency_ms=DEFAULT_OFFLINE_VALUE,
+                message=detail,
+            )
+
     if cam.status == CAMERA_STATUS_ONLINE:
         return CameraTestResponse(
             success=True,

@@ -5,6 +5,7 @@ import { Sidebar } from "@/components/navigation/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
 import { api } from "@/lib/api";
 import { toast } from "@/components/ui/ToastNotification";
+import { soundEngine } from "@/lib/soundEngine";
 
 function SliderInput({ value, onChange, min = 0, max = 1, step = 0.01 }: {
   value: number; onChange: (v: number) => void; min?: number; max?: number; step?: number;
@@ -108,7 +109,19 @@ function getEntityBadge(entity: string) {
 }
 
 export default function SettingsPage() {
-  const [activeTab, setActiveTab] = useState<"config" | "audit">("config");
+  const [activeTab, setActiveTab] = useState<"config" | "audit" | "governance">("config");
+
+  // Enterprise Governance State (Phase 4)
+  const [sites, setSites] = useState<any[]>([]);
+  const [diagnostics, setDiagnostics] = useState<any>(null);
+  const [retentionStats, setRetentionStats] = useState<any>(null);
+  const [newSiteCode, setNewSiteCode] = useState("");
+  const [newSiteName, setNewSiteName] = useState("");
+  const [selectedSiteId, setSelectedSiteId] = useState("");
+  const [newZoneCode, setNewZoneCode] = useState("");
+  const [newZoneName, setNewZoneName] = useState("");
+  const [newZoneLevel, setNewZoneLevel] = useState("HIGH_SECURITY");
+  const [governanceLoading, setGovernanceLoading] = useState(false);
 
   // Config State
   const [detectionThreshold, setDetectionThreshold] = useState(0.65);
@@ -152,7 +165,11 @@ export default function SettingsPage() {
         if (data["camera.resolution"]) setResolution(data["camera.resolution"]);
         if (data["camera.fps"]) setTargetFPS(parseInt(data["camera.fps"]));
         if (data["system.auto_lock_on_threat"] !== undefined) setAutoLock(data["system.auto_lock_on_threat"] === "true");
-        if (data["system.alert_sound"] !== undefined) setAlertSound(data["system.alert_sound"] === "true");
+        if (data["system.alert_sound"] !== undefined) {
+          const soundFlag = data["system.alert_sound"] === "true";
+          setAlertSound(soundFlag);
+          soundEngine.setEnabled(soundFlag);
+        }
         if (data["system.tensorrt"] !== undefined) setTensorRT(data["system.tensorrt"] === "true");
       }
     } catch (err) {
@@ -188,11 +205,101 @@ export default function SettingsPage() {
     loadSettings();
   }, [loadSettings]);
 
+  const loadGovernance = useCallback(async () => {
+    setGovernanceLoading(true);
+    try {
+      const [sitesRes, diagRes, retRes] = await Promise.all([
+        api.sites.list().catch(() => []),
+        api.systemLogs.getDiagnostics().catch(() => null),
+        api.systemLogs.getRetentionStats().catch(() => null),
+      ]);
+      const sList = Array.isArray(sitesRes) ? sitesRes : [];
+      setSites(sList);
+      if (sList.length > 0 && !selectedSiteId) {
+        setSelectedSiteId(sList[0].id);
+      }
+      setDiagnostics(diagRes);
+      setRetentionStats(retRes);
+    } finally {
+      setGovernanceLoading(false);
+    }
+  }, [selectedSiteId]);
+
   useEffect(() => {
     if (activeTab === "audit") {
       loadAuditLogs();
+    } else if (activeTab === "governance") {
+      loadGovernance();
     }
-  }, [activeTab, loadAuditLogs]);
+  }, [activeTab, loadAuditLogs, loadGovernance]);
+
+  const handleCreateSite = async () => {
+    if (!newSiteCode.trim() || !newSiteName.trim()) {
+      toast.warning("Vui lòng nhập mã và tên Site.");
+      return;
+    }
+    try {
+      const created = await api.sites.create({ code: newSiteCode.trim(), name: newSiteName.trim() });
+      toast.success(`Đã tạo Site ${created.name}`);
+      setNewSiteCode("");
+      setNewSiteName("");
+      setSelectedSiteId(created.id);
+      await loadGovernance();
+    } catch (err: any) {
+      toast.error(err?.message || "Lỗi tạo Site");
+    }
+  };
+
+  const handleCreateZone = async () => {
+    if (!selectedSiteId || !newZoneCode.trim() || !newZoneName.trim()) {
+      toast.warning("Chọn Site và nhập mã, tên Security Zone.");
+      return;
+    }
+    try {
+      await api.sites.createZone({
+        site_id: selectedSiteId,
+        code: newZoneCode.trim(),
+        name: newZoneName.trim(),
+        security_level: newZoneLevel,
+      });
+      toast.success(`Đã tạo Zone ${newZoneName}`);
+      setNewZoneCode("");
+      setNewZoneName("");
+      await loadGovernance();
+    } catch (err: any) {
+      toast.error(err?.message || "Lỗi tạo Zone");
+    }
+  };
+
+  const handleRunRetention = async () => {
+    try {
+      const res = await api.systemLogs.runRetentionPurge();
+      toast.success(`Đã dọn dẹp ${res.deleted_files ?? 0} ảnh quá hạn (${res.cleared_alert_records ?? 0} bản ghi).`, "PRIVACY RETENTION");
+      await loadGovernance();
+    } catch (err: any) {
+      toast.error(err?.message || "Lỗi chạy retention");
+    }
+  };
+
+  const handleDownloadSignedAudit = async () => {
+    try {
+      const bundle = await api.audit.exportSigned({
+        action: auditActionFilter,
+        entity_type: auditEntityFilter,
+        q: auditSearch.trim() || undefined,
+      });
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `facegate_signed_audit_${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success("Đã tải gói Audit ký số HMAC-SHA256.", "SIGNED AUDIT EXPORT");
+    } catch (err: any) {
+      toast.error(err?.message || "Lỗi xuất Signed Audit");
+    }
+  };
 
   // Save settings to DB
   const handleSave = async () => {
@@ -308,6 +415,25 @@ export default function SettingsPage() {
                   {auditTotal}
                 </span>
               )}
+            </button>
+            <button
+              onClick={() => setActiveTab("governance")}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                padding: "10px 18px",
+                borderRadius: 10,
+                border: activeTab === "governance" ? "1px solid rgba(59,130,246,0.4)" : "1px solid transparent",
+                background: activeTab === "governance" ? "rgba(59,130,246,0.14)" : "rgba(255,255,255,0.03)",
+                color: activeTab === "governance" ? "var(--accent-blue)" : "var(--text-secondary)",
+                fontSize: 13,
+                fontWeight: 600,
+                cursor: "pointer",
+                transition: "all 0.2s ease",
+              }}
+            >
+              🏛️ Multi-Site, Privacy & HA
             </button>
           </div>
 
@@ -446,7 +572,15 @@ export default function SettingsPage() {
                   <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                     {[
                       { label: "Tự động khóa cửa khi phát hiện đe dọa", hint: "Tự động kích hoạt khóa rơ-le khi cảnh báo CRITICAL", value: autoLock, onChange: setAutoLock },
-                      { label: "Âm thanh cảnh báo tại Edge Node", hint: "Phát tiếng còi cảnh báo khi phát hiện người lạ chưa cấp quyền", value: alertSound, onChange: setAlertSound },
+                      {
+                        label: "Âm thanh cảnh báo tại Edge Node",
+                        hint: "Phát tiếng còi cảnh báo khi phát hiện người lạ chưa cấp quyền",
+                        value: alertSound,
+                        onChange: (nextVal: boolean) => {
+                          setAlertSound(nextVal);
+                          soundEngine.setEnabled(nextVal);
+                        },
+                      },
                     ].map(({ label, hint, value, onChange }) => (
                       <div key={label} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
                         <div>
@@ -456,6 +590,36 @@ export default function SettingsPage() {
                         <Toggle value={value} onChange={onChange} />
                       </div>
                     ))}
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, paddingTop: 4, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        onClick={() => soundEngine.play("P1", true)}
+                        style={{ padding: "6px 12px", borderRadius: 8, border: "1px solid rgba(239,68,68,0.35)", background: "rgba(239,68,68,0.12)", color: "#FCA5A5", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
+                      >
+                        🚨 Nghe thử Còi P1
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => soundEngine.play("P2", true)}
+                        style={{ padding: "6px 12px", borderRadius: 8, border: "1px solid rgba(245,158,11,0.35)", background: "rgba(245,158,11,0.12)", color: "#FDBA74", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
+                      >
+                        ⚠️ Thử Còi P2
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => soundEngine.play("P3", true)}
+                        style={{ padding: "6px 12px", borderRadius: 8, border: "1px solid rgba(0,212,170,0.35)", background: "rgba(0,212,170,0.12)", color: "var(--accent-teal)", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
+                      >
+                        🔔 Thử Tiếng Pip
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => soundEngine.stop()}
+                        style={{ padding: "6px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "rgba(255,255,255,0.04)", color: "var(--text-secondary)", fontSize: 12, cursor: "pointer" }}
+                      >
+                        ⏹ Dừng
+                      </button>
+                    </div>
                   </div>
                 </SectionCard>
               </div>
@@ -810,6 +974,274 @@ export default function SettingsPage() {
                   </div>
                 </div>
               </div>
+            </div>
+          )}
+
+          {/* ══════════════════════════════════════════════════════════════ */}
+          {/* TAB 3: QUẢN TRỊ ENTERPRISE, MULTI-SITE & BẢO MẬT (PHASE 4)    */}
+          {/* ══════════════════════════════════════════════════════════════ */}
+          {activeTab === "governance" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+              {/* Row 1: Diagnostics + Privacy Snapshot Retention & Signed Audit */}
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 20 }}>
+                <SectionCard
+                  title="Giám sát Hạ tầng & Observability"
+                  description="Trạng thái PostgreSQL, Redis Pub/Sub, AI Engine, RTSP Worker và Endpoint Prometheus /metrics"
+                  icon="📡"
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                        Cập nhật lúc: {diagnostics?.timestamp ? new Date(diagnostics.timestamp).toLocaleTimeString("vi-VN") : "--"}
+                      </span>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <a
+                          href="/api/proxy-metrics"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            window.open(`${window.location.protocol}//${window.location.hostname}:8000/metrics`, "_blank");
+                          }}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: 8,
+                            border: "1px solid rgba(56,189,248,0.35)",
+                            background: "rgba(56,189,248,0.1)",
+                            color: "#38BDF8",
+                            fontSize: 12,
+                            fontWeight: 600,
+                            textDecoration: "none",
+                          }}
+                        >
+                          Prometheus /metrics
+                        </a>
+                        <button
+                          onClick={loadGovernance}
+                          disabled={governanceLoading}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: 8,
+                            border: "1px solid var(--border)",
+                            background: "rgba(255,255,255,0.04)",
+                            color: "var(--text-primary)",
+                            fontSize: 12,
+                            fontWeight: 600,
+                            cursor: "pointer",
+                          }}
+                        >
+                          {governanceLoading ? "Đang tải..." : "Làm mới"}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                      <div style={{ padding: 12, borderRadius: 10, background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)" }}>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Database / Redis PubSub</div>
+                        <div style={{ fontSize: 13, fontWeight: 700, color: "#10B981", marginTop: 4 }}>
+                          DB: {diagnostics?.services?.database || "CONNECTED"} · Redis: {diagnostics?.services?.redis_pubsub_active ? "PUBSUB" : "MEMORY"}
+                        </div>
+                      </div>
+                      <div style={{ padding: 12, borderRadius: 10, background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)" }}>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Cảnh báo đang mở</div>
+                        <div style={{ fontSize: 13, fontWeight: 700, color: "#F59E0B", marginTop: 4 }}>
+                          {diagnostics?.metrics?.active_unresolved_alerts ?? 0} incidents
+                        </div>
+                      </div>
+                      <div style={{ padding: 12, borderRadius: 10, background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)" }}>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>AI / RTSP Workers</div>
+                        <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-primary)", marginTop: 4 }}>
+                          AI: {diagnostics?.services?.ai_service || "n/a"} · RTSP: {diagnostics?.metrics?.active_rtsp_streams ?? 0} streams
+                        </div>
+                      </div>
+                      <div style={{ padding: 12, borderRadius: 10, background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)" }}>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Camera Online / Audit</div>
+                        <div style={{ fontSize: 13, fontWeight: 700, color: "#00D4AA", marginTop: 4 }}>
+                          {diagnostics?.metrics?.online_cameras ?? 0} cams · {diagnostics?.metrics?.total_audit_events ?? 0} audits
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </SectionCard>
+
+                <SectionCard
+                  title="Privacy Retention & Audit Chống Giả Mạo"
+                  description="Tự động xoá ảnh snapshot quá hạn (Nghị định 13/2023) & xuất Audit Bundle ký HMAC-SHA256"
+                  icon="🔐"
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+                      <div style={{ padding: 12, borderRadius: 10, background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)" }}>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>TTL Lưu trữ</div>
+                        <div style={{ fontSize: 15, fontWeight: 700, color: "var(--accent-teal)", marginTop: 4 }}>
+                          {retentionStats?.retention_days ?? 30} ngày
+                        </div>
+                      </div>
+                      <div style={{ padding: 12, borderRadius: 10, background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)" }}>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Tổng file snapshot</div>
+                        <div style={{ fontSize: 15, fontWeight: 700, color: "var(--text-primary)", marginTop: 4 }}>
+                          {retentionStats?.storage?.file_count ?? 0} files
+                        </div>
+                      </div>
+                      <div style={{ padding: 12, borderRadius: 10, background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)" }}>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Dung lượng ảnh</div>
+                        <div style={{ fontSize: 15, fontWeight: 700, color: "#38BDF8", marginTop: 4 }}>
+                          {retentionStats?.storage?.total_mb ?? 0} MB
+                        </div>
+                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 4 }}>
+                      <button
+                        onClick={handleRunRetention}
+                        style={{
+                          padding: "9px 14px",
+                          borderRadius: 8,
+                          border: "1px solid rgba(239,68,68,0.35)",
+                          background: "rgba(239,68,68,0.12)",
+                          color: "#FCA5A5",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Chạy dọn ảnh quá hạn ngay
+                      </button>
+                      <button
+                        onClick={handleDownloadSignedAudit}
+                        style={{
+                          padding: "9px 14px",
+                          borderRadius: 8,
+                          border: "1px solid rgba(0,212,170,0.35)",
+                          background: "rgba(0,212,170,0.12)",
+                          color: "var(--accent-teal)",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Xuất Signed Audit JSON (HMAC-SHA256)
+                      </button>
+                    </div>
+                  </div>
+                </SectionCard>
+              </div>
+
+              {/* Row 2: Multi-Site & Security Zone Hierarchy */}
+              <SectionCard
+                title="Phân cấp Multi-Site & Security Zones"
+                description="Tổ chức cơ sở (Site) và phân vùng an ninh (STANDARD, RESTRICTED, HIGH_SECURITY, VAULT) để tự động nâng mức cảnh báo P1/P2"
+                icon="🏛️"
+              >
+                <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                  {/* Forms to create Site & Zone */}
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+                    <div style={{ padding: 14, borderRadius: 10, background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 10 }}>
+                      <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-primary)" }}>Thêm Cơ sở / Tòa nhà (Site)</div>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <input
+                          value={newSiteCode}
+                          onChange={(e) => setNewSiteCode(e.target.value)}
+                          placeholder="Mã (vd: HQ-HN)"
+                          style={{ flex: 1, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-primary)", color: "var(--text-primary)", fontSize: 12 }}
+                        />
+                        <input
+                          value={newSiteName}
+                          onChange={(e) => setNewSiteName(e.target.value)}
+                          placeholder="Tên cơ sở"
+                          style={{ flex: 2, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-primary)", color: "var(--text-primary)", fontSize: 12 }}
+                        />
+                        <button
+                          onClick={handleCreateSite}
+                          style={{ padding: "8px 14px", borderRadius: 8, border: "none", background: "var(--accent-teal)", color: "#0B1120", fontSize: 12, fontWeight: 700, cursor: "pointer" }}
+                        >
+                          + Site
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ padding: 14, borderRadius: 10, background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 10 }}>
+                      <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-primary)" }}>Thêm Vùng an ninh (Security Zone)</div>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        <select
+                          value={selectedSiteId}
+                          onChange={(e) => setSelectedSiteId(e.target.value)}
+                          style={{ padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-primary)", color: "var(--text-primary)", fontSize: 12 }}
+                        >
+                          <option value="">-- Chọn Site --</option>
+                          {sites.map((s) => (
+                            <option key={s.id} value={s.id}>{s.code} - {s.name}</option>
+                          ))}
+                        </select>
+                        <input
+                          value={newZoneCode}
+                          onChange={(e) => setNewZoneCode(e.target.value)}
+                          placeholder="Mã Zone"
+                          style={{ width: 90, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-primary)", color: "var(--text-primary)", fontSize: 12 }}
+                        />
+                        <input
+                          value={newZoneName}
+                          onChange={(e) => setNewZoneName(e.target.value)}
+                          placeholder="Tên vùng"
+                          style={{ flex: 1, minWidth: 110, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-primary)", color: "var(--text-primary)", fontSize: 12 }}
+                        />
+                        <select
+                          value={newZoneLevel}
+                          onChange={(e) => setNewZoneLevel(e.target.value)}
+                          style={{ padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-primary)", color: "var(--text-primary)", fontSize: 12 }}
+                        >
+                          <option value="STANDARD">STANDARD</option>
+                          <option value="RESTRICTED">RESTRICTED</option>
+                          <option value="HIGH_SECURITY">HIGH_SECURITY</option>
+                          <option value="VAULT">VAULT</option>
+                        </select>
+                        <button
+                          onClick={handleCreateZone}
+                          style={{ padding: "8px 14px", borderRadius: 8, border: "none", background: "#38BDF8", color: "#0B1120", fontSize: 12, fontWeight: 700, cursor: "pointer" }}
+                        >
+                          + Zone
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Sites & Zones List */}
+                  {sites.length === 0 ? (
+                    <div style={{ padding: 20, textAlign: "center", color: "var(--text-muted)", fontSize: 13 }}>
+                      Chưa có Site nào được cấu hình. Tạo Site đầu tiên để phân cấp Zone &amp; nâng mức SLA tự động.
+                    </div>
+                  ) : (
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))", gap: 12 }}>
+                      {sites.map((site) => (
+                        <div key={site.id} style={{ padding: 14, borderRadius: 10, background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)" }}>
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                            <div>
+                              <span style={{ fontSize: 11, fontWeight: 700, color: "var(--accent-teal)", fontFamily: "monospace" }}>{site.code}</span>
+                              <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-primary)" }}>{site.name}</div>
+                            </div>
+                            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{(site.zones || []).length} zones</span>
+                          </div>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            {(site.zones || []).map((z: any) => (
+                              <div key={z.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 10px", borderRadius: 6, background: "rgba(255,255,255,0.03)", fontSize: 12 }}>
+                                <span style={{ color: "var(--text-primary)" }}>{z.code} · {z.name}</span>
+                                <span style={{
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  padding: "2px 7px",
+                                  borderRadius: 999,
+                                  background: z.security_level === "VAULT" || z.security_level === "HIGH_SECURITY" ? "rgba(239,68,68,0.15)" : "rgba(56,189,248,0.12)",
+                                  color: z.security_level === "VAULT" || z.security_level === "HIGH_SECURITY" ? "#FCA5A5" : "#38BDF8",
+                                }}>
+                                  {z.security_level}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </SectionCard>
             </div>
           )}
 

@@ -5,14 +5,19 @@ Provides complete history of system changes, administrative actions,
 access control events, dynamic filtering, pagination, and Excel-ready CSV export.
 """
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
+import hashlib
+import hmac
 import io
+import json
 import math
-from typing import Any, Optional
-from fastapi import APIRouter, Depends, Query, Response
+from typing import Any, Dict, Optional
+from fastapi import APIRouter, Body, Depends, Query, Response
+from pydantic import BaseModel
 from sqlalchemy import or_
 from sqlalchemy.orm import Query as SqlQuery, Session
 
+from app.core.config import settings
 from app.core.security import get_current_active_admin
 from app.database.session import get_db
 from app.models.audit import AuditLog
@@ -252,10 +257,87 @@ def export_audit_logs(
         ])
 
     csv_payload = "\ufeff" + output.getvalue()
+    digest = hashlib.sha256(csv_payload.encode("utf-8")).hexdigest()
+    signature = hmac.new(settings.SECRET_KEY.encode("utf-8"), csv_payload.encode("utf-8"), hashlib.sha256).hexdigest()
     export_filename = f"nhat_ky_he_thong_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
 
     return Response(
         content=csv_payload,
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{export_filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{export_filename}"',
+            "X-Audit-Sha256": digest,
+            "X-Audit-Signature-Hmac": signature,
+        },
     )
+
+
+class SignedAuditVerifyRequest(BaseModel):
+    records: list[Dict[str, Any]]
+    exported_at: str
+    signature_hmac_sha256: str
+
+
+def _sign_audit_bundle(records: list[Dict[str, Any]], exported_at: str) -> tuple[str, str]:
+    canonical = json.dumps({"exported_at": exported_at, "records": records}, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    sha256_hex = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    sig_hex = hmac.new(settings.SECRET_KEY.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    return sha256_hex, sig_hex
+
+
+@router.get("/export-signed", response_model=Dict[str, Any])
+def export_signed_audit_package(
+    action: Optional[str] = Query(None),
+    entity_type: Optional[str] = Query(None),
+    q: Optional[str] = Query(None),
+    current_user: User = Depends(get_current_active_admin),
+    db: Session = Depends(get_db),
+) -> Any:
+    """Export tamper-evident audit logs bundle signed with HMAC-SHA256."""
+    base_query = db.query(AuditLog)
+    filtered_query = _apply_audit_filters(base_query, keyword=q, action=action, entity_type=entity_type)
+    logs = filtered_query.order_by(AuditLog.created_at.desc()).limit(MAX_EXPORT_LIMIT).all()
+
+    records = [
+        {
+            "id": log.id,
+            "action": log.action,
+            "user_id": log.user_id,
+            "user_name": log.user_name or SYSTEM_USER_LABEL,
+            "entity_type": log.entity_type,
+            "entity_id": log.entity_id,
+            "details": log.details,
+            "ip_address": log.ip_address or DEFAULT_IP_ADDRESS,
+            "created_at": log.created_at.isoformat() if log.created_at else None,
+        }
+        for log in logs
+    ]
+    exported_at = datetime.now(timezone.utc).isoformat()
+    sha256_hex, sig_hex = _sign_audit_bundle(records, exported_at)
+
+    return {
+        "schema_version": "1.0",
+        "exported_at": exported_at,
+        "exported_by": current_user.full_name,
+        "record_count": len(records),
+        "algorithm": "HMAC-SHA256",
+        "payload_sha256": sha256_hex,
+        "signature_hmac_sha256": sig_hex,
+        "records": records,
+    }
+
+
+@router.post("/verify-signature", response_model=Dict[str, Any])
+def verify_signed_audit_package(
+    payload: SignedAuditVerifyRequest = Body(...),
+    current_user: User = Depends(get_current_active_admin),
+) -> Any:
+    """Verify integrity of a previously exported signed audit bundle."""
+    sha256_hex, expected_sig = _sign_audit_bundle(payload.records, payload.exported_at)
+    valid = hmac.compare_digest(expected_sig, (payload.signature_hmac_sha256 or "").strip())
+    return {
+        "valid": valid,
+        "record_count": len(payload.records),
+        "payload_sha256": sha256_hex,
+        "message": "Chữ ký hợp lệ: dữ liệu kiểm toán toàn vẹn." if valid else "Cảnh báo: Chữ ký không khớp hoặc dữ liệu đã bị chỉnh sửa!",
+    }

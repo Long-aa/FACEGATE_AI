@@ -33,6 +33,7 @@ services:
       - DATABASE_URL=postgresql://facegate:facegate@postgres:5432/facegate
       - REDIS_URL=redis://redis:6379
       - AI_SERVICE_URL=http://ai-service:8001
+      - DEVICE_SERVICE_URL=http://device-service:8002
       - DEBUG=False
       - ALLOWED_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000"]
       - INTERNAL_SERVICE_KEY=facegate-internal-secret-key
@@ -109,6 +110,28 @@ services:
       - "6379:6379"
     volumes:
       - redis-data:/data
+    networks:
+      - facegate-network
+
+  # ── 6. Device Service (Hardware Relay / MQTT / Door Sensors) ─────────────
+  device-service:
+    build:
+      context: ./device-service
+      dockerfile: Dockerfile
+    container_name: facegate-device-service
+    restart: unless-stopped
+    ports:
+      - "8002:8002"
+    environment:
+      - DEVICE_MODE=SIMULATION
+      - BACKEND_URL=http://backend:8000
+      - INTERNAL_SERVICE_KEY=facegate-internal-secret-key
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     networks:
       - facegate-network
 

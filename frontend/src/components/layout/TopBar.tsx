@@ -5,6 +5,9 @@ import { useRouter } from "next/navigation";
 import { getSession, logout, getAllowedRoutes, normalizeRole } from "@/lib/auth";
 import { api } from "@/lib/api";
 import { toast } from "@/components/ui/ToastNotification";
+import { confirmAction } from "@/components/ui/ConfirmDialog";
+import { useRealtimeEvents, RealtimeEventPayload } from "@/lib/useRealtimeEvents";
+import { soundEngine } from "@/lib/soundEngine";
 
 type ActiveMenu = "search" | "camera" | "door" | "bell" | "profile" | null;
 
@@ -53,13 +56,47 @@ export function TopBar() {
   // Theme mode
   const [isDark, setIsDark] = useState(true);
 
-  // Notifications
-  const [unreadCount, setUnreadCount] = useState(3);
-  const [alerts, setAlerts] = useState([
-    { id: "alt-1", title: "Người lạ cố gắng truy cập", loc: "Sảnh phía Tây", time: "2 phút trước", level: "high", desc: "Khuôn mặt chưa đăng ký trong CSDL bị từ chối mở cửa" },
-    { id: "alt-2", title: "Cảnh báo Cửa mở quá lâu", loc: "Phòng Server B", time: "14 phút trước", level: "medium", desc: "Cảm biến ghi nhận cửa chưa đóng quá 30 giây" },
-    { id: "alt-3", title: "Đăng ký khuôn mặt mới", loc: "Hệ thống CSDL", time: "1 giờ trước", level: "info", desc: "Đã trích xuất thành công 512-D cho nhân viên mới" },
-  ]);
+  // Notifications (real DB data)
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [canViewAlerts, setCanViewAlerts] = useState(false);
+  const [isAdminUser, setIsAdminUser] = useState(false);
+  const [emergencyLoading, setEmergencyLoading] = useState(false);
+  const [alerts, setAlerts] = useState<
+    Array<{ id: string; title: string; priority: string; loc: string; time: string; level: "high" | "medium" | "info"; desc: string }>
+  >([]);
+
+  const mapAlertToBellItem = useCallback((a: any) => {
+    const ts = a.timestamp || a.created_at;
+    const prio = a.priority || (a.severity === "CRITICAL" ? "P1" : a.severity === "WARNING" ? "P3" : "P4");
+    const level: "high" | "medium" | "info" =
+      prio === "P1" || a.severity === "CRITICAL" ? "high" : prio === "P2" || a.severity === "WARNING" ? "medium" : "info";
+    return {
+      id: a.id,
+      priority: prio,
+      title: a.alert_type || a.title || "Cảnh báo an ninh",
+      loc: a.door_name || a.location || a.camera_name || "Hệ thống",
+      time: ts ? new Date(ts).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" }) : "--:--",
+      level,
+      desc: a.description || "Phát hiện sự kiện bất thường",
+    };
+  }, []);
+
+  const refreshBellAlerts = useCallback(async () => {
+    try {
+      const [countRes, listRes] = await Promise.all([
+        api.alerts.getUnresolvedCount(),
+        api.alerts.list({ limit: 5 }),
+      ]);
+      if (typeof countRes?.count === "number") {
+        setUnreadCount(countRes.count);
+      }
+      const rawItems = Array.isArray(listRes?.items) ? listRes.items : Array.isArray(listRes) ? listRes : [];
+      const openItems = rawItems.filter((a: any) => a.status !== "RESOLVED" && a.status !== "FALSE_POSITIVE");
+      setAlerts(openItems.slice(0, 5).map(mapAlertToBellItem));
+    } catch {
+      // Non-fatal if session expired or role lacks alerts:view
+    }
+  }, [mapAlertToBellItem]);
 
   // Initial load
   useEffect(() => {
@@ -86,20 +123,83 @@ export function TopBar() {
       document.documentElement.classList.remove("light");
     }
 
-    // Fetch real unread alert count only for roles with alerts:view permission
+    // Fetch real unread alerts only for roles with alerts:view permission
     const role = normalizeRole(session?.user?.role);
-    if (role === "ADMIN" || role === "SECURITY") {
-      api.alerts.getUnresolvedCount()
-        .then((res) => {
-          if (typeof res?.count === "number") {
-            setUnreadCount(res.count);
-          }
-        })
-        .catch(() => {});
+    const allowAlerts = role === "ADMIN" || role === "SECURITY";
+    setCanViewAlerts(allowAlerts);
+    setIsAdminUser(role === "ADMIN");
+    if (allowAlerts) {
+      refreshBellAlerts();
     }
 
     return () => clearInterval(t);
-  }, []);
+  }, [refreshBellAlerts]);
+
+  useRealtimeEvents(
+    useCallback(
+      (event: RealtimeEventPayload) => {
+        if (!canViewAlerts) return;
+        if (event.type === "ALERT_NEW" && event.data) {
+          const item = mapAlertToBellItem(event.data);
+          setUnreadCount((prev) => prev + 1);
+          setAlerts((prev) => [item, ...prev.filter((x) => x.id !== item.id)].slice(0, 5));
+          const titleUpper = (item.title || "").toUpperCase();
+          const isEmergencyAlert =
+            titleUpper.includes("PHONG TỎA") ||
+            titleUpper.includes("LOCKDOWN") ||
+            titleUpper.includes("SƠ TÁN") ||
+            titleUpper.includes("EVACUATE");
+          const doorSource = isEmergencyAlert
+            ? "emergency"
+            : event.data.door_id
+            ? `door:${event.data.door_id}`
+            : "alert:global";
+          const alertProf =
+            isEmergencyAlert || titleUpper.includes("FORCED") || titleUpper.includes("PHÁ KHÓA") || titleUpper.includes("CẠY CỬA")
+              ? "P1_LOOP"
+              : titleUpper.includes("HELD") || titleUpper.includes("GIỮ CỬA")
+              ? "P2_LOOP"
+              : item.priority === "P1" || event.data.severity === "CRITICAL"
+              ? "P1"
+              : item.priority === "P2"
+              ? "P2"
+              : item.priority === "P4" || event.data.severity === "INFO"
+              ? "P4"
+              : "P3";
+          soundEngine.playOnce(`ws-alert-${event.data.id || item.title}`, alertProf, 1800, false, doorSource);
+          if (item.priority === "P1" || event.data.severity === "CRITICAL") {
+            toast.error(`[${item.priority}] ${item.title} (${item.loc})`, "CẢNH BÁO KHẨN CẤP P1");
+          } else if (item.priority === "P2" || event.data.severity === "WARNING") {
+            toast.warning(`[${item.priority}] ${item.title} (${item.loc})`, "CẢNH BÁO AN NINH");
+          }
+        } else if (event.type === "ALERT_ESCALATED" && event.data) {
+          const item = mapAlertToBellItem(event.data);
+          refreshBellAlerts();
+          soundEngine.playOnce(`ws-esc-${event.data.id || item.title}`, "P1", 1800);
+          toast.error(
+            `[${item.priority} • L${event.data.escalation_level || 1}] Quá hạn SLA: ${item.title} (${item.loc})`,
+            "LEO THANG CẢNH BÁO SLA"
+          );
+        } else if (event.type === "VIRTUAL_DOOR_STATE_CHANGE" && event.data) {
+          soundEngine.playForDoorState(
+            event.data.state,
+            `ws-door-${event.data.door_id || ""}-${event.data.state || ""}`,
+            event.data.door_id,
+            event.data.last_event
+          );
+        } else if (event.type === "RECOGNITION_EVENT" && event.data) {
+          soundEngine.playForRecognition(
+            event.data.result,
+            event.data.message,
+            `ws-rec-${event.data.log_id || event.data.employee_id || event.data.time || ""}`
+          );
+        } else if (event.type === "ALERT_UPDATED" || event.type === "ALERT_ACKNOWLEDGED_ALL") {
+          refreshBellAlerts();
+        }
+      },
+      [canViewAlerts, mapAlertToBellItem, refreshBellAlerts]
+    )
+  );
 
   // Close dropdown on click outside
   useEffect(() => {
@@ -154,24 +254,89 @@ export function TopBar() {
     }
   };
 
-  // Emergency Door actions
-  const handleEmergencyLockdown = () => {
-    toast.error("ĐÃ KÍCH HOẠT CHẾ ĐỘ KHÓA TOÀN BỘ CỬA (FAIL-SAFE LOCKDOWN)!", "AN NINH KHẨN CẤP");
-    setActiveMenu(null);
+  // Emergency Door actions (wired to backend VirtualDoorManager + DB)
+  const handleEmergencyLockdown = async () => {
+    if (!isAdminUser) {
+      toast.error("Chỉ Quản trị viên (ADMIN) mới có quyền kích hoạt phong tỏa khẩn cấp.", "KHÔNG CÓ QUYỀN");
+      setActiveMenu(null);
+      return;
+    }
+    if (emergencyLoading) return;
+    const confirmed = await confirmAction({
+      title: "KÍCH HOẠT PHONG TỎA KHẨN CẤP (LOCKDOWN)",
+      message: "Toàn bộ hệ thống cửa kiểm soát sẽ lập tức bị khóa cứng và kích hoạt còi cảnh báo.",
+      detail: "Chỉ Quản trị viên mới có quyền khôi phục trạng thái bình thường sau khi phong tỏa.",
+      tone: "danger",
+      icon: "⛔",
+      confirmText: "Phong tỏa ngay",
+      cancelText: "Hủy bỏ",
+    });
+    if (!confirmed) return;
+
+    setEmergencyLoading(true);
+    try {
+      const res = await api.doors.emergencyLockdown();
+      const affected = res?.affected_doors ?? "";
+      soundEngine.play("P1_LOOP", true, "emergency");
+      toast.error(
+        `ĐÃ KÍCH HOẠT PHONG TỎA KHẨN CẤP${affected !== "" ? ` (${affected} cửa đã khóa cứng)` : ""}!`,
+        "AN NINH KHẨN CẤP"
+      );
+      setActiveMenu(null);
+      refreshBellAlerts();
+    } catch (err: any) {
+      toast.error(err?.message || "Không thể kích hoạt phong tỏa khẩn cấp.", "LỖI HỆ THỐNG");
+    } finally {
+      setEmergencyLoading(false);
+    }
   };
 
-  const handleEmergencyUnlock = () => {
-    toast.warning("ĐÃ KÍCH HOẠT MỞ CỬA KHẨN CẤP TOÀN BỘ HỆ THỐNG (EVACUATION)!", "CẢNH BÁO MỞ CỬA");
-    setActiveMenu(null);
+  const handleEmergencyUnlock = async () => {
+    if (!isAdminUser) {
+      toast.error("Chỉ Quản trị viên (ADMIN) mới có quyền kích hoạt mở cửa sơ tán.", "KHÔNG CÓ QUYỀN");
+      setActiveMenu(null);
+      return;
+    }
+    if (emergencyLoading) return;
+    const confirmed = await confirmAction({
+      title: "MỞ CỬA SƠ TÁN KHẨN CẤP (EVACUATION)",
+      message: "Toàn bộ các cửa kiểm soát trong tòa nhà sẽ đồng loạt mở khóa tự do phục vụ thoát hiểm.",
+      detail: "Hệ thống sẽ phát còi báo động sơ tán liên hồi cho tới khi được khôi phục bình thường.",
+      tone: "warning",
+      icon: "🆘",
+      confirmText: "Mở sơ tán ngay",
+      cancelText: "Hủy bỏ",
+    });
+    if (!confirmed) return;
+
+    setEmergencyLoading(true);
+    try {
+      const res = await api.doors.emergencyEvacuate();
+      const affected = res?.affected_doors ?? "";
+      soundEngine.play("P1_LOOP", true, "emergency");
+      toast.warning(
+        `ĐÃ KÍCH HOẠT MỞ CỬA SƠ TÁN KHẨN CẤP${affected !== "" ? ` (${affected} cửa đã mở khóa)` : ""}!`,
+        "CẢNH BÁO MỞ CỬA"
+      );
+      setActiveMenu(null);
+      refreshBellAlerts();
+    } catch (err: any) {
+      toast.error(err?.message || "Không thể kích hoạt mở cửa sơ tán.", "LỖI HỆ THỐNG");
+    } finally {
+      setEmergencyLoading(false);
+    }
   };
 
   // Clear notifications
   const handleMarkAllRead = async () => {
+    if (!canViewAlerts) return;
     try {
       await api.alerts.acknowledgeAll();
-    } catch {}
-    setUnreadCount(0);
-    toast.success("Đã đánh dấu đã đọc tất cả cảnh báo hệ thống.", "THÔNG BÁO");
+      await refreshBellAlerts();
+      toast.success("Đã xác nhận tất cả cảnh báo chưa xử lý.", "THÔNG BÁO");
+    } catch (err: any) {
+      toast.error(err?.message || "Không thể xác nhận cảnh báo.", "THAO TÁC THẤT BẠI");
+    }
   };
 
   // Logout
@@ -730,26 +895,37 @@ export function TopBar() {
                 )}
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 12 }}>
-                {alerts.map((al) => (
-                  <div
-                    key={al.id}
-                    style={{
-                      padding: "9px 10px",
-                      borderRadius: 8,
-                      background: isDark ? "rgba(255,255,255,0.03)" : "rgba(0,0,0,0.03)",
-                      border: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
-                    }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 2 }}>
-                      <span style={{ fontSize: 12, fontWeight: 700, color: al.level === "high" ? "#ef4444" : al.level === "medium" ? "var(--accent-orange)" : "var(--accent-blue)" }}>
-                        {al.title}
-                      </span>
-                      <span style={{ fontSize: 10, color: "var(--text-muted)" }}>{al.time}</span>
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{al.desc} • {al.loc}</div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 12, maxHeight: 260, overflowY: "auto" }}>
+                {alerts.length === 0 ? (
+                  <div style={{ padding: "14px 10px", textAlign: "center", fontSize: 12, color: "var(--text-muted)" }}>
+                    {canViewAlerts ? "Không có cảnh báo chưa xử lý." : "Không có thông báo mới."}
                   </div>
-                ))}
+                ) : (
+                  alerts.map((al) => (
+                    <div
+                      key={al.id}
+                      onClick={() => {
+                        router.push("/alerts");
+                        setActiveMenu(null);
+                      }}
+                      style={{
+                        padding: "9px 10px",
+                        borderRadius: 8,
+                        background: isDark ? "rgba(255,255,255,0.03)" : "rgba(0,0,0,0.03)",
+                        border: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 2, gap: 6 }}>
+                        <span style={{ fontSize: 12, fontWeight: 700, color: al.level === "high" ? "#ef4444" : al.level === "medium" ? "var(--accent-orange)" : "var(--accent-blue)" }}>
+                          [{al.priority}] {al.title}
+                        </span>
+                        <span style={{ fontSize: 10, color: "var(--text-muted)", flexShrink: 0 }}>{al.time}</span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{al.desc} • {al.loc}</div>
+                    </div>
+                  ))
+                )}
               </div>
 
               <button

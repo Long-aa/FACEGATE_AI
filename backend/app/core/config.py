@@ -58,6 +58,17 @@ class Settings(BaseSettings):
     FACE_RECOGNITION_THRESHOLD: float = 0.6
     MAX_FACE_ENROLLMENT: int = 10
 
+    # Alerting & Multi-channel Notifications (Phase 2)
+    TELEGRAM_BOT_TOKEN: Optional[str] = None
+    TELEGRAM_CHAT_ID: Optional[str] = None
+    ALERT_WEBHOOK_URL: Optional[str] = None
+    WATCHDOG_INTERVAL_SECONDS: int = 15
+
+    # Enterprise Governance & Retention (Phase 4)
+    SNAPSHOT_RETENTION_DAYS: int = 30
+    S3_ENDPOINT_URL: Optional[str] = None
+    S3_BUCKET_NAME: str = "facegate-evidence"
+
     model_config = SettingsConfigDict(
         env_file=str(ENV_FILE) if ENV_FILE.exists() else ".env",
         env_file_encoding="utf-8",

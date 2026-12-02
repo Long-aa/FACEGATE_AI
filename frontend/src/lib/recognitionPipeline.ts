@@ -14,6 +14,7 @@
 import { FilesetResolver, FaceLandmarker } from "@mediapipe/tasks-vision";
 import { api } from "@/lib/api";
 import { toast } from "@/components/ui/ToastNotification";
+import { soundEngine } from "@/lib/soundEngine";
 
 export type PipelineState =
   | "IDLE"
@@ -564,23 +565,7 @@ export class RecognitionPipelineController {
             this.lastUnknownAlertTime = now;
             this.activeRecognizedUser = null;
             this.hasAlertedRecognizedUser = false;
-            try {
-              const AudioCtx = typeof window !== "undefined" ? (window.AudioContext || (window as any).webkitAudioContext) : null;
-              if (AudioCtx) {
-                const ctx = new AudioCtx();
-                const osc = ctx.createOscillator();
-                const gain = ctx.createGain();
-                osc.type = "sine";
-                osc.frequency.setValueAtTime(520, ctx.currentTime);
-                osc.frequency.exponentialRampToValueAtTime(320, ctx.currentTime + 0.25);
-                gain.gain.setValueAtTime(0.12, ctx.currentTime);
-                gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
-                osc.connect(gain);
-                gain.connect(ctx.destination);
-                osc.start();
-                osc.stop(ctx.currentTime + 0.25);
-              }
-            } catch {}
+            soundEngine.play("P3");
             toast.warning(
               "Phát hiện người chưa đăng ký khuôn mặt trong hệ thống! Cửa khóa an toàn (Fail-Safe).",
               "CẢNH BÁO: NGƯỜI CHƯA ĐĂNG KÝ (UNKNOWN)"
@@ -649,6 +634,7 @@ export class RecognitionPipelineController {
             // AUTHORIZED -> OPEN DOOR
             this.state = "DOOR_OPEN";
             emptyAnalysis.statusText = `✓ XÁC THỰC THÀNH CÔNG • ${verifyResp.user_name} • CỬA ĐÃ MỞ`;
+            soundEngine.play("GRANTED");
             this.startAutoLockCountdown(verifyResp.auto_lock_seconds || 10, verifyResp.door_id);
             toast.success(
               `Xác thực thành công: ${verifyResp.user_name} (${verifyResp.employee_id || "--"}). Cửa mở ${verifyResp.auto_lock_seconds || 10}s.`,
@@ -657,12 +643,15 @@ export class RecognitionPipelineController {
           } else if (verifyResp.result === "UNAUTHORIZED") {
             this.state = "DENIED";
             emptyAnalysis.statusText = `✓ ĐÃ NHẬN DIỆN • ${verifyResp.user_name} • KHÔNG CÓ QUYỀN TRUY CẬP (DOOR LOCKED)`;
+            soundEngine.play("P2");
             toast.error(
               `Đã nhận diện: ${verifyResp.user_name} nhưng TỪ CHỐI TRUY CẬP: Không có quyền qua cửa này!`,
               "TỪ CHỐI TRUY CẬP"
             );
           } else {
             this.state = "DENIED";
+            const msgLower = (verifyResp.message || "").toLowerCase();
+            soundEngine.play(msgLower.includes("spoof") || msgLower.includes("giả mạo") ? "P1" : "DENIED");
             emptyAnalysis.statusText = `✕ TỪ CHỐI TRUY CẬP (${verifyResp.message})`;
           }
         } else {

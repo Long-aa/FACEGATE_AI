@@ -4,7 +4,7 @@ Provides asynchronous connection to the external AI Service (FastAPI / InsightFa
 Supports face detection, 512D ArcFace embedding extraction, and anti-spoofing verification.
 """
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 import httpx
 
 from app.core.config import settings
@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 class AIServiceClient:
     """Async HTTP Client for calling AI Service endpoints."""
 
-    def __init__(self, base_url: Optional[str] = None, timeout: float = 5.0):
+    def __init__(self, base_url: Optional[str] = None, timeout: float = 12.0):
         self.base_url = (base_url or settings.AI_SERVICE_URL).rstrip("/")
         self.timeout = timeout
 

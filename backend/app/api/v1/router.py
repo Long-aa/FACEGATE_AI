@@ -19,6 +19,7 @@ from app.api.v1.recognition import router as recognition_router
 from app.api.v1.reports import router as reports_router
 from app.api.v1.roles import router as roles_router
 from app.api.v1.settings import router as settings_router
+from app.api.v1.sites import router as sites_router
 from app.api.v1.system_logs import router as system_logs_router
 from app.api.v1.users import router as users_router
 
@@ -41,3 +42,4 @@ api_router.include_router(notifications_router, prefix="/notifications", tags=["
 api_router.include_router(audit_router, prefix="/audit", tags=["Audit"])
 api_router.include_router(system_logs_router, prefix="/system-logs", tags=["System Logs"])
 api_router.include_router(settings_router, prefix="/settings", tags=["Settings"])
+api_router.include_router(sites_router, prefix="/sites", tags=["Sites & Zones"])

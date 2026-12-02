@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import "./globals.css";
 import { ToastContainer } from "@/components/ui/ToastNotification";
+import { ConfirmDialogContainer } from "@/components/ui/ConfirmDialog";
 import { TFLiteConsoleFilter } from "@/components/TFLiteConsoleFilter";
 
 export const metadata: Metadata = {
@@ -32,6 +33,7 @@ export default function RootLayout({
         <TFLiteConsoleFilter />
         {children}
         <ToastContainer />
+        <ConfirmDialogContainer />
       </body>
     </html>
   );

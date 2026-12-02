@@ -7,12 +7,12 @@ camera device validation, duplicate identity prevention, and profile lifecycle u
 from datetime import datetime, timezone
 import math
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_active_admin, get_current_user, normalize_role, require_permission
+from app.core.security import get_current_user, normalize_role, require_permission
 from app.database.session import get_db
 from app.integrations.ai_service_client import ai_client
 from app.models.audit import AuditLog
@@ -26,10 +26,10 @@ from app.websocket.manager import ws_manager
 DEFAULT_SIMILARITY_THRESHOLD = 0.60
 
 # Threshold dùng để phát hiện khuôn mặt trùng lặp khi đăng ký mới.
-# - Vector 512D (ResNet/ArcFace): ngưỡng cao 0.85 (cosine similarity).
-# - Vector 128D (dlib geometric): ngưỡng thấp hơn 0.72 (Euclidean mapping).
-DUPLICATE_SIMILARITY_THRESHOLD_512D = 0.85
-DUPLICATE_SIMILARITY_THRESHOLD_128D = 0.72
+# - Vector 512D (ArcFace): ngưỡng 0.72 (cùng 1 người thường >= 0.65-0.95, khác người < 0.35).
+# - Vector 128D (MediaPipe geometric): ngưỡng chặt 0.90 (dist <= 0.225) để tránh chặn nhầm người khác.
+DUPLICATE_SIMILARITY_THRESHOLD_512D = 0.72
+DUPLICATE_SIMILARITY_THRESHOLD_128D = 0.90
 VECTOR_DIMENSION_BOUNDARY = 256   # >= 256 → deep embedding (512D); < 256 → landmark (128D)
 
 MINIMUM_VECTOR_LENGTH = 16
@@ -57,6 +57,8 @@ class FaceProfileOut(BaseModel):
     quality_score: Optional[float] = None
     samples_count: int
     has_vector: bool
+    vector_dim: int = 0
+    poses_count: int = 1
     registered_at: Optional[datetime] = None
 
     class Config:
@@ -77,6 +79,8 @@ class EnrollFaceRequest(BaseModel):
     samples_count: Optional[int] = DEFAULT_SAMPLE_COUNT
     master_photo_url: Optional[str] = None
     image_base64: Optional[str] = None
+    pose_images_base64: Optional[List[str]] = None
+    pose_vectors: Optional[List[List[float]]] = None
     registered_by: Optional[str] = "Admin"
     notes: Optional[str] = None
     overwrite: Optional[bool] = False
@@ -112,10 +116,7 @@ def _is_deep_embedding(vec: List[float]) -> bool:
     """
     if len(vec) >= VECTOR_DIMENSION_BOUNDARY:
         return True
-    # For shorter vectors: check presence of negative components (geometric landmark vectors
-    # are always non-negative, deep embeddings have roughly half negative values).
-    negative_count = sum(1 for v in vec if v < 0.0)
-    return negative_count > len(vec) // 4
+    return len(vec) >= VECTOR_DIMENSION_BOUNDARY
 
 
 def compute_face_similarity(vec_a: List[float], vec_b: List[float]) -> float:
@@ -159,11 +160,17 @@ def compute_face_similarity(vec_a: List[float], vec_b: List[float]) -> float:
         return max(0.0, min(1.0, dot / (norm_a * norm_b)))
 
     # Normalized Euclidean distance for 128D geometric landmark vectors
+    # Calibrated to match recognition.py:
+    #   dist <= 0.45 -> [0.80, 1.00]
+    #   0.45 < dist <= 0.75 -> [0.50, 0.80)
+    #   dist > 0.75 -> [0.00, 0.50)
     dist = math.sqrt(sum((vec_a[i] - vec_b[i]) ** 2 for i in range(min_len)))
-    if dist <= 1.40:
-        sim = 1.0 - (dist / 1.40) * 0.35
+    if dist <= 0.45:
+        sim = 1.0 - (dist / 0.45) * 0.20
+    elif dist <= 0.75:
+        sim = 0.80 - ((dist - 0.45) / 0.30) * 0.30
     else:
-        sim = max(0.0, 0.60 - ((dist - 1.40) / 1.00) * 0.60)
+        sim = max(0.0, 0.50 - ((dist - 0.75) / 0.75) * 0.50)
     return round(sim, 4)
 
 
@@ -309,9 +316,12 @@ def _check_duplicate_face_vector(
         sim = compute_face_similarity(target_vector, other_vec)
         if sim >= dup_threshold:
             other_user = db.query(User).filter(
-                (User.id == prof.user_id) | (User.employee_id == prof.employee_id)
+                (User.id == prof.user_id) | (User.employee_id == prof.employee_id),
+                User.is_deleted == False,
             ).first()
-            dup_name = other_user.full_name if other_user else prof.employee_id
+            if not other_user:
+                continue
+            dup_name = other_user.full_name
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
@@ -333,6 +343,7 @@ def _format_face_profile_response(profile: FaceProfile, user: Optional[User]) ->
         FaceProfileOut: Response schema.
     """
     vec = profile.get_encoding_vector()
+    poses = profile.get_pose_vectors() if hasattr(profile, "get_pose_vectors") else ([vec] if vec else [])
     return FaceProfileOut(
         id=profile.id,
         employee_id=profile.employee_id,
@@ -342,6 +353,8 @@ def _format_face_profile_response(profile: FaceProfile, user: Optional[User]) ->
         quality_score=profile.quality_score,
         samples_count=profile.samples_count or 1,
         has_vector=bool(vec and len(vec) > 0),
+        vector_dim=len(vec) if vec else 0,
+        poses_count=len(poses) if poses else 0,
         registered_at=profile.registered_at,
     )
 
@@ -616,27 +629,61 @@ async def enroll_face_profile(
             detail="Độ phân giải hình ảnh camera không hợp lệ",
         )
 
-    # Step 5.5: Upgrade encoding_vector to 512D ArcFace if image_base64 or master_photo_url is provided and AI service is online
+    # Step 5.5: Enterprise Multi-Pose 512D ArcFace extraction (centroid + pose gallery)
     effective_vector = list(payload.encoding_vector)
-    source_photo = payload.image_base64 or payload.master_photo_url
-    if source_photo:
-        try:
-            b64_img = source_photo
-            if source_photo.startswith("http://") or source_photo.startswith("https://"):
-                import base64
-                import httpx
-                async with httpx.AsyncClient(timeout=5.0) as client:
-                    resp = await client.get(source_photo)
-                    if resp.status_code == 200 and resp.content:
-                        b64_img = "data:image/jpeg;base64," + base64.b64encode(resp.content).decode("utf-8")
-            if b64_img.startswith("data:image") or len(b64_img) > 200:
-                ai_res = await ai_client.run_pipeline(b64_img, check_liveness=False)
+    extracted_pose_vectors: Optional[List[List[float]]] = (
+        payload.pose_vectors if payload.pose_vectors and len(payload.pose_vectors) > 0 else None
+    )
+
+    pose_imgs = [p for p in (payload.pose_images_base64 or []) if p and (p.startswith("data:image") or len(p) > 200)]
+    if pose_imgs:
+        deep_poses: List[List[float]] = []
+        for idx, pose_img in enumerate(pose_imgs[:5]):
+            try:
+                ai_res = await ai_client.run_pipeline(pose_img, check_liveness=False, min_det_score=0.50)
                 if ai_res and ai_res.get("face_detected"):
                     emb = ai_res.get("embedding")
                     if isinstance(emb, list) and len(emb) == 512:
-                        effective_vector = emb
-        except Exception:
-            pass
+                        if deep_poses:
+                            # Same-person consistency check across angles
+                            if compute_face_similarity(deep_poses[0], emb) < 0.35:
+                                raise HTTPException(
+                                    status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail=f"Góc mặt thứ {idx + 1} không khớp với khuôn mặt chính diện. Vui lòng chỉ 1 người quét đủ 5 góc.",
+                                )
+                        deep_poses.append(emb)
+            except HTTPException:
+                raise
+            except Exception:
+                pass
+        if deep_poses:
+            dim = 512
+            centroid = [sum(p[i] for p in deep_poses) / len(deep_poses) for i in range(dim)]
+            c_norm = math.sqrt(sum(x * x for x in centroid)) or 1.0
+            effective_vector = [round(x / c_norm, 6) for x in centroid]
+            extracted_pose_vectors = deep_poses
+
+    if len(effective_vector) < 256:
+        source_photo = payload.image_base64 or payload.master_photo_url
+        if source_photo:
+            try:
+                b64_img = source_photo
+                if source_photo.startswith("http://") or source_photo.startswith("https://"):
+                    import base64
+                    import httpx
+                    async with httpx.AsyncClient(timeout=8.0) as client:
+                        resp = await client.get(source_photo)
+                        if resp.status_code == 200 and resp.content:
+                            b64_img = "data:image/jpeg;base64," + base64.b64encode(resp.content).decode("utf-8")
+                if b64_img.startswith("data:image") or len(b64_img) > 200:
+                    ai_res = await ai_client.run_pipeline(b64_img, check_liveness=False)
+                    if ai_res and ai_res.get("face_detected"):
+                        emb = ai_res.get("embedding")
+                        if isinstance(emb, list) and len(emb) == 512:
+                            effective_vector = emb
+                            extracted_pose_vectors = [emb]
+            except Exception:
+                pass
 
     # Step 6: Duplicate identity prevention
     _check_duplicate_face_vector(effective_vector, clean_id, db)
@@ -657,10 +704,10 @@ async def enroll_face_profile(
             notes=payload.notes,
             registered_at=now_utc,
         )
-        profile.set_encoding_vector(effective_vector)
+        profile.set_encoding_vector(effective_vector, pose_vectors=extracted_pose_vectors)
         db.add(profile)
     else:
-        profile.set_encoding_vector(effective_vector)
+        profile.set_encoding_vector(effective_vector, pose_vectors=extracted_pose_vectors)
         profile.status = "ACTIVE"
         profile.quality_score = payload.quality_score or profile.quality_score
         profile.samples_count = (profile.samples_count or 0) + (payload.samples_count or DEFAULT_SAMPLE_COUNT)

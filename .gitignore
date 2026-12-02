@@ -87,6 +87,8 @@ postgres-data/
 **/postgres-data/
 redis-data/
 **/redis-data/
+backend/uploads/*
+!backend/uploads/.gitkeep
 *.db
 *.sqlite
 *.sqlite3

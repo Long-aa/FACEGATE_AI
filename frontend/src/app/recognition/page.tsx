@@ -16,6 +16,7 @@ import {
   PipelineState,
 } from "@/lib/recognitionPipeline";
 import { useRealtimeEvents, RealtimeEventPayload } from "@/lib/useRealtimeEvents";
+import { soundEngine } from "@/lib/soundEngine";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -509,6 +510,7 @@ export default function RecognitionPage() {
 
   // 8. Capture snapshot
   const handleSnapshot = () => {
+    soundEngine.play("P4");
     setFlashActive(true);
     setTimeout(() => setFlashActive(false), 250);
 
@@ -543,6 +545,7 @@ export default function RecognitionPage() {
   // 9. Trigger AI re-scan & verify
   const handleRescanAI = async () => {
     setIsScanning(true);
+    soundEngine.play("P4");
     try {
       await api.recognition.verify({
         camera_id: activeChannel?.id,
@@ -598,6 +601,7 @@ export default function RecognitionPage() {
         message: res.message || "",
       });
 
+      soundEngine.playForRecognition(res.result, res.message);
       if (res.result === "GRANTED") {
         toast.success(`Nhận diện thành công: ${res.user_name} (${Number(res.confidence || 0).toFixed(1)}%)`, "MỞ CỬA");
       } else {
@@ -605,6 +609,7 @@ export default function RecognitionPage() {
       }
       await fetchData();
     } catch (err: any) {
+      soundEngine.play("DENIED");
       toast.error(err?.message || "Lỗi khi nhận diện từ ảnh tải lên", "LỖI NHẬN DIỆN ẢNH");
     } finally {
       setIsScanning(false);
@@ -627,6 +632,7 @@ export default function RecognitionPage() {
       if (activeDoor) {
         await api.doors.lock(activeDoor.id);
       }
+      soundEngine.play("P1", true);
       setDoorOpen(false);
       setHoldOpen(false);
       setDoorSeconds(0);
@@ -641,6 +647,7 @@ export default function RecognitionPage() {
       if (activeDoor) {
         await api.doors.unlock(activeDoor.id, 10);
       }
+      soundEngine.play("GRANTED");
       setDoorOpen(true);
       setDoorSeconds(10);
       toast.success(`Đã mở cửa thủ công: ${activeDoor?.name || "Cửa chính"} (Tự khóa sau 10s)`, "DOOR UNLOCKED");
@@ -650,11 +657,13 @@ export default function RecognitionPage() {
   };
 
   const handleHoldOpenToggle = async () => {
+    const holdSource = activeDoor ? `door:${activeDoor.id}` : "rec-hold";
     try {
       if (!holdOpen) {
         if (activeDoor) {
           await api.doors.unlock(activeDoor.id, 999);
         }
+        soundEngine.play("P2_LOOP", true, holdSource);
         setDoorOpen(true);
         setHoldOpen(true);
         setDoorSeconds(99);
@@ -662,6 +671,8 @@ export default function RecognitionPage() {
         if (activeDoor) {
           await api.doors.lock(activeDoor.id);
         }
+        soundEngine.stopSource(holdSource);
+        soundEngine.play("P4");
         setDoorOpen(false);
         setHoldOpen(false);
         setDoorSeconds(0);

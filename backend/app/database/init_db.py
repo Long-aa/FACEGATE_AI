@@ -11,8 +11,14 @@ if str(backend_path) not in sys.path:
     sys.path.insert(0, str(backend_path))
 
 from sqlalchemy import text
-from app.database.session import Base, engine
+from app.database.session import Base, SessionLocal, engine
 import app.models  # Ensure all models are registered in Base.metadata
+from app.services.alert_engine import (
+    ensure_default_policies,
+    ensure_phase2_alert_schema,
+    ensure_phase4_enterprise_schema,
+)
+from app.services.hr_attendance_service import ensure_attendance_schema
 
 
 def init_db():
@@ -35,6 +41,14 @@ def init_db():
     # Create all tables
     print("Creating all tables in database...")
     Base.metadata.create_all(bind=engine)
+    ensure_phase2_alert_schema(engine)
+    ensure_phase4_enterprise_schema(engine)
+    ensure_attendance_schema(engine)
+    db = SessionLocal()
+    try:
+        ensure_default_policies(db)
+    finally:
+        db.close()
     print("All tables created successfully:")
     for table_name in Base.metadata.tables.keys():
         print(f"  - {table_name}")

@@ -21,15 +21,578 @@ function getAuthHeader(): Record<string, string> {
   return {};
 }
 
+export interface SiteZoneItem {
+  id: string;
+  site_id: string;
+  code: string;
+  name: string;
+  security_level: string;
+  door_count?: number;
+}
+
+export interface SiteHierarchyItem {
+  id: string;
+  code: string;
+  name: string;
+  address?: string | null;
+  status: string;
+  zone_count: number;
+  door_count: number;
+  zones?: SiteZoneItem[];
+}
+
+export interface ReportSummaryQuery {
+  range_type?: string;
+  start_date?: string;
+  end_date?: string;
+  site_id?: string;
+  department?: string;
+  door_id?: string;
+}
+
+export interface ReportTrafficPoint {
+  label: string;
+  value: number;
+  granted?: number;
+  denied?: number;
+  unknown?: number;
+}
+
+export interface ReportDistribution {
+  granted_count: number;
+  denied_count: number;
+  unknown_count: number;
+  granted_pct: number;
+  denied_pct: number;
+  unknown_pct: number;
+  unauthorized_count?: number;
+  spoof_count?: number;
+}
+
+export interface ReportTopUser {
+  employee_id: string;
+  full_name: string;
+  department: string;
+  access_count: number;
+  granted_count?: number;
+  denied_count?: number;
+  last_access?: string | null;
+}
+
+export interface ReportEntityStat {
+  name: string;
+  count: number;
+  granted?: number;
+  denied?: number;
+  unknown?: number;
+  pass_rate?: number;
+}
+
+export interface ReportSiteStat {
+  site_id: string;
+  code: string;
+  name: string;
+  count: number;
+  granted: number;
+  denied: number;
+}
+
+export interface ReportZoneStat {
+  zone_id: string;
+  code: string;
+  name: string;
+  security_level: string;
+  count: number;
+  granted: number;
+  denied: number;
+}
+
+export interface ReportSummaryResponse {
+  range: string;
+  start_date?: string | null;
+  end_date?: string | null;
+  total_access: number;
+  previous_total_access?: number;
+  growth_pct?: number;
+  unique_employees?: number;
+  peak_label?: string;
+  peak_count?: number;
+  traffic: ReportTrafficPoint[];
+  distribution: ReportDistribution;
+  top_users: ReportTopUser[];
+  by_door: ReportEntityStat[];
+  by_camera: ReportEntityStat[];
+  by_department?: ReportEntityStat[];
+  by_site?: ReportSiteStat[];
+  by_zone?: ReportZoneStat[];
+  ai_performance?: {
+    avg_confidence?: number;
+    avg_latency_ms?: number;
+    liveness_pass_rate?: number;
+    liveness_checked?: number;
+    spoof_blocked?: number;
+    low_conf_count?: number;
+  };
+  security_snapshot?: {
+    total_alerts?: number;
+    open_alerts?: number;
+    p1_alerts?: number;
+    p2_alerts?: number;
+    escalated_alerts?: number;
+  };
+  device_health?: {
+    online_doors?: number;
+    total_doors?: number;
+    online_cameras?: number;
+    total_cameras?: number;
+  };
+}
+
+export interface HrShiftPolicy {
+  shift_name: string;
+  work_start: string;
+  work_end: string;
+  grace_minutes: number;
+  lunch_start: string;
+  lunch_end: string;
+  lunch_deduct_minutes: number;
+  full_day_min_hours: number;
+  half_day_min_hours: number;
+  overtime_threshold_hours: number;
+  work_days: number[];
+}
+
+export interface DepartmentAttendanceStat {
+  department: string;
+  employees: number;
+  present_count: number;
+  on_time_count: number;
+  late_count: number;
+  absent_count: number;
+  work_credits: number;
+  late_minutes: number;
+  overtime_hours: number;
+  attendance_rate: number;
+  punctuality_rate: number;
+}
+
+export interface AttendanceDailyRecord {
+  employee_id: string;
+  name: string;
+  department: string;
+  position?: string;
+  date: string;
+  check_in?: string | null;
+  check_out?: string | null;
+  first_door?: string | null;
+  last_door?: string | null;
+  working_hours: number;
+  net_working_hours?: number;
+  work_credit?: number;
+  punch_count?: number;
+  avg_confidence?: number | null;
+  shift_name?: string;
+  status: string;
+  status_label: string;
+  late_minutes: number;
+  early_minutes: number;
+  adjustment_id?: string | null;
+  adjustment_type?: string | null;
+  adjustment_label?: string | null;
+  adjustment_reason?: string | null;
+  approved_by?: string | null;
+}
+
+export interface AttendanceDailyResponse {
+  date: string;
+  is_weekend?: boolean;
+  policy?: HrShiftPolicy;
+  summary: {
+    total_employees: number;
+    present_count: number;
+    on_time_count: number;
+    late_count: number;
+    absent_count?: number;
+    leave_or_excused_count?: number;
+    single_punch_count?: number;
+    total_work_credits?: number;
+    avg_working_hours: number;
+    punctuality_rate?: number;
+    shift_name?: string;
+    work_start?: string;
+    work_end?: string;
+    grace_minutes?: number;
+  };
+  department_breakdown?: DepartmentAttendanceStat[];
+  records: AttendanceDailyRecord[];
+}
+
+export interface AttendancePeriodRecord {
+  employee_id: string;
+  name: string;
+  department: string;
+  position?: string;
+  standard_work_days: number;
+  present_days: number;
+  total_work_credits?: number;
+  on_time_days: number;
+  late_days: number;
+  total_late_minutes: number;
+  early_leave_days: number;
+  total_early_minutes: number;
+  overtime_days: number;
+  single_punch_days: number;
+  leave_days?: number;
+  absent_days: number;
+  total_working_hours: number;
+  net_working_hours?: number;
+  overtime_hours: number;
+  punctuality_rate?: number;
+  attendance_rate: number;
+}
+
+export interface AttendancePeriodResponse {
+  start_date: string;
+  end_date: string;
+  standard_work_days: number;
+  policy?: HrShiftPolicy;
+  summary: {
+    total_employees: number;
+    total_present_days: number;
+    total_work_credits?: number;
+    total_late_days: number;
+    total_leave_days?: number;
+    total_single_punch_days?: number;
+    total_working_hours: number;
+    total_net_working_hours?: number;
+    total_overtime_hours?: number;
+    overall_attendance_rate: number;
+    overall_punctuality_rate?: number;
+  };
+  department_breakdown?: DepartmentAttendanceStat[];
+  attention_watchlist?: Array<{
+    employee_id: string;
+    name: string;
+    department: string;
+    late_days: number;
+    total_late_minutes: number;
+    single_punch_days: number;
+  }>;
+  records: AttendancePeriodRecord[];
+}
+
+export interface AttendanceMatrixResponse {
+  month: string;
+  start_date: string;
+  end_date: string;
+  days_in_month: number;
+  standard_work_days: number;
+  policy: HrShiftPolicy;
+  day_headers: Array<{
+    day: number;
+    iso_date: string;
+    weekday: string;
+    is_weekend: boolean;
+    is_future: boolean;
+  }>;
+  rows: Array<{
+    employee_id: string;
+    name: string;
+    department: string;
+    position?: string;
+    standard_work_days: number;
+    total_work_credits: number;
+    late_days: number;
+    leave_days: number;
+    absent_days: number;
+    overtime_hours: number;
+    cells: Array<{
+      day: number;
+      iso_date: string;
+      code: string;
+      status: string;
+      work_credit: number;
+      check_in?: string | null;
+      check_out?: string | null;
+      note?: string | null;
+      adjustment_type?: string | null;
+    }>;
+  }>;
+}
+
+export interface EmployeeDailyTimelineResponse {
+  employee: {
+    employee_id: string;
+    name: string;
+    department: string;
+    position: string;
+  };
+  date: string;
+  policy: HrShiftPolicy;
+  evaluation: {
+    check_in?: string | null;
+    check_out?: string | null;
+    gross_hours: number;
+    net_hours: number;
+    overtime_hours: number;
+    work_credit: number;
+    status: string;
+    status_label: string;
+    late_minutes: number;
+    early_minutes: number;
+  };
+  adjustment?: {
+    id: string;
+    adjustment_type: string;
+    adjustment_label: string;
+    work_credit_override?: number | null;
+    custom_check_in?: string | null;
+    custom_check_out?: string | null;
+    reason?: string | null;
+    approved_by?: string | null;
+  } | null;
+  punches: Array<{
+    id: string;
+    time: string;
+    door_name: string;
+    camera_name: string;
+    result: string;
+    confidence: number;
+    liveness_passed?: boolean | null;
+    latency_ms?: number | null;
+    relay_status?: string | null;
+  }>;
+}
+
+export interface AttendanceAdjustmentPayload {
+  employee_id: string;
+  work_date: string;
+  adjustment_type: string;
+  work_credit_override?: number | null;
+  custom_check_in?: string | null;
+  custom_check_out?: string | null;
+  reason?: string;
+}
+
+export interface SecurityRiskQuery {
+  range_type?: string;
+  start_date?: string;
+  end_date?: string;
+  site_id?: string;
+}
+
+export interface SecurityRiskResponse {
+  range: string;
+  start_date: string;
+  end_date: string;
+  security_posture?: {
+    score: number;
+    grade: string;
+    risk_level: "LOW" | "MODERATE" | "HIGH" | "CRITICAL";
+    status_label: string;
+    deductions: Array<{ label: string; count: number; points: number }>;
+  };
+  summary: {
+    total_alerts: number;
+    unresolved_alerts?: number;
+    resolution_rate?: number;
+    sla_breached_count?: number;
+    p1_count: number;
+    p2_count: number;
+    forced_entries: number;
+    held_open_events: number;
+    spoof_attempts: number;
+    unauthorized_attempts: number;
+    unknown_detections: number;
+    after_hours_events?: number;
+    brute_force_count?: number;
+    hardware_offline_count?: number;
+  };
+  top_risk_doors: Array<{
+    door_name: string;
+    security_level: string;
+    alerts_count: number;
+    forced_count: number;
+    held_count: number;
+    denied_count: number;
+    unknown_count: number;
+    spoof_count?: number;
+    risk_score: number;
+  }>;
+  alerts_by_category: Array<{ category: string; count: number }>;
+  alerts_by_resolution: Array<{ resolution_code: string; count: number }>;
+  zone_risk_matrix: Array<{
+    zone_id: string;
+    zone_name: string;
+    security_level: string;
+    alerts_count: number;
+    p1_count: number;
+    denied_count: number;
+    spoof_count: number;
+  }>;
+  frequent_denied_users: Array<{
+    employee_id: string;
+    user_name: string;
+    department: string;
+    denied_count: number;
+    last_attempt?: string | null;
+  }>;
+  risk_trend_by_hour?: Array<{
+    label: string;
+    alerts: number;
+    denied: number;
+    spoof: number;
+    forced: number;
+    total: number;
+  }>;
+  risk_trend_timeline?: Array<{
+    date: string;
+    alerts: number;
+    denied: number;
+    spoof: number;
+    critical: number;
+  }>;
+  anomaly_insights?: {
+    after_hours_events: Array<{
+      time: string;
+      timestamp: string;
+      user_name: string;
+      employee_id?: string | null;
+      door_name: string;
+      security_level: string;
+      result: string;
+    }>;
+    brute_force_suspects: Array<{
+      target: string;
+      kind: string;
+      attempts: number;
+      last_time?: string | null;
+    }>;
+    spoofing_events: Array<{
+      time: string;
+      door_name: string;
+      camera_name: string;
+      user_name: string;
+      confidence: number;
+      result: string;
+    }>;
+    hardware_blind_spots: Array<{
+      kind: "DOOR" | "CAMERA";
+      name: string;
+      location?: string;
+      security_level: string;
+      status: string;
+    }>;
+    unresolved_critical_incidents: Array<{
+      id: string;
+      alert_type: string;
+      priority: string;
+      door_name: string;
+      location: string;
+      status: string;
+      age_minutes: number;
+      sla_breached: boolean;
+      assigned_to: string;
+      snapshot_url?: string | null;
+      timestamp?: string | null;
+    }>;
+  };
+  recommendations?: Array<{
+    priority: "HIGH" | "MEDIUM" | "LOW";
+    title: string;
+    detail: string;
+    action_path: string;
+    action_label: string;
+  }>;
+}
+
+export interface SlaComplianceTier {
+  priority: string;
+  total: number;
+  open: number;
+  resolved: number;
+  escalated: number;
+  sla_compliant: number;
+  compliance_rate: number;
+  avg_mtta_seconds: number | null;
+  avg_mttr_seconds: number | null;
+}
+
+export interface SlaComplianceResponse {
+  range: string;
+  generated_at: string;
+  total_incidents: number;
+  total_resolved: number;
+  total_escalated: number;
+  overall_compliance_rate: number;
+  tiers: SlaComplianceTier[];
+}
+
+function buildReportSummaryQuery(arg: string | ReportSummaryQuery = "today"): string {
+  const sp = new URLSearchParams();
+  if (typeof arg === "string") {
+    sp.append("range_type", arg);
+  } else {
+    if (arg.range_type) sp.append("range_type", arg.range_type);
+    if (arg.start_date) sp.append("start_date", arg.start_date);
+    if (arg.end_date) sp.append("end_date", arg.end_date);
+    if (arg.site_id && arg.site_id !== "ALL") sp.append("site_id", arg.site_id);
+    if (arg.department && arg.department.trim()) sp.append("department", arg.department.trim());
+    if (arg.door_id && arg.door_id !== "ALL") sp.append("door_id", arg.door_id);
+  }
+  return sp.toString();
+}
+
+function buildSecurityRiskQuery(params: SecurityRiskQuery = {}): string {
+  const sp = new URLSearchParams();
+  if (params.range_type) sp.append("range_type", params.range_type);
+  if (params.start_date) sp.append("start_date", params.start_date);
+  if (params.end_date) sp.append("end_date", params.end_date);
+  if (params.site_id && params.site_id !== "ALL") sp.append("site_id", params.site_id);
+  return sp.toString();
+}
+
+async function downloadAuthenticatedFile(endpoint: string, fallbackFilename: string): Promise<void> {
+  const url = `${API_BASE_URL}${endpoint}`;
+  const response = await fetch(url, {
+    method: "GET",
+    credentials: "include",
+    headers: {
+      ...getAuthHeader(),
+    },
+  });
+  if (!response.ok) {
+    let detail = `Không thể tải tệp (${response.status})`;
+    try {
+      const json = await response.json();
+      if (typeof json?.detail === "string") detail = json.detail;
+    } catch {}
+    throw new Error(detail);
+  }
+  const blob = await response.blob();
+  const cd = response.headers.get("Content-Disposition") || "";
+  const match = cd.match(/filename="?([^";\n]+)"?/i);
+  const filename = match?.[1] || fallbackFilename;
+  const blobUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = blobUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(blobUrl);
+}
+
 async function request<T>(
   endpoint: string,
   options: RequestInit = {}
 ): Promise<T> {
   const url = `${API_BASE_URL}${endpoint}`;
-  const headers = {
-    "Content-Type": "application/json",
+  const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
+  const headers: Record<string, string> = {
+    ...(isFormData ? {} : { "Content-Type": "application/json" }),
     ...getAuthHeader(),
-    ...(options.headers || {}),
+    ...(options.headers as Record<string, string> | undefined),
   };
 
   let response: Response;
@@ -39,7 +602,7 @@ async function request<T>(
       ...options,
       headers,
     });
-  } catch (netErr: any) {
+  } catch (netErr: unknown) {
     console.warn(`[API Network Error] ${options.method || "GET"} ${url}:`, netErr);
     throw new Error(
       `Không thể kết nối đến máy chủ (${url}). Vui lòng kiểm tra dịch vụ backend hoặc thử lại.`
@@ -50,22 +613,26 @@ async function request<T>(
     if (response.status === 401 && typeof window !== "undefined" && !endpoint.includes("/auth/login")) {
       localStorage.removeItem("facegate_session");
       if (window.location.pathname !== "/login") {
-        window.location.href = "/login";
+        window.location.assign("/login");
       }
     }
     let errorDetail = `Lỗi hệ thống (${response.status})`;
     try {
       const errorJson = await response.json();
       if (errorJson.detail) {
-        errorDetail = typeof errorJson.detail === "string" 
-          ? errorJson.detail 
+        errorDetail = typeof errorJson.detail === "string"
+          ? errorJson.detail
           : JSON.stringify(errorJson.detail);
       }
     } catch {}
     throw new Error(errorDetail);
   }
 
-  return response.json();
+  if (response.status === 204) {
+    return {} as T;
+  }
+  const rawText = await response.text();
+  return rawText ? (JSON.parse(rawText) as T) : ({} as T);
 }
 
 export const api = {
@@ -240,6 +807,16 @@ export const api = {
       request<any>(`/api/v1/cameras/${id}/toggle-status`, {
         method: "POST",
       }),
+    getStreamStatuses: () =>
+      request<{ streams: Record<string, any> }>("/api/v1/cameras/streams/status"),
+    startStream: (id: string, fps = 2.0) =>
+      request<any>(`/api/v1/cameras/${id}/stream/start?fps=${fps}`, {
+        method: "POST",
+      }),
+    stopStream: (id: string) =>
+      request<any>(`/api/v1/cameras/${id}/stream/stop`, {
+        method: "POST",
+      }),
   },
 
   // ── 5. Doors ──────────────────────────────────────────────────
@@ -273,7 +850,9 @@ export const api = {
       request<any>(`/api/v1/doors/${id}/lock`, {
         method: "POST",
       }),
-    // Virtual Door State Machine & Simulator (Phase 3)
+    // Virtual Door State Machine & Hardware Bridge (Phase 3)
+    getHardwareHealth: () =>
+      request<any>("/api/v1/doors/hardware-health"),
     getVirtualStates: () =>
       request<Record<string, any>>("/api/v1/doors/virtual-states"),
     getVirtualState: (id: string) =>
@@ -299,42 +878,160 @@ export const api = {
 
   // ── 6. Reports ────────────────────────────────────────────────
   reports: {
-    getSummary: (rangeType = "today") =>
-      request<any>(`/api/v1/reports/summary?range_type=${rangeType}`),
-    getExportUrl: (rangeType = "today") =>
-      `${API_BASE_URL}/api/v1/reports/export?range_type=${rangeType}`,
-    getAttendance: (date?: string, department?: string, status?: string) => {
+    getSummary: (arg: string | ReportSummaryQuery = "today") =>
+      request<ReportSummaryResponse>(`/api/v1/reports/summary?${buildReportSummaryQuery(arg)}`),
+    getExportUrl: (arg: string | ReportSummaryQuery = "today") =>
+      `${API_BASE_URL}/api/v1/reports/export?${buildReportSummaryQuery(arg)}`,
+    downloadSummaryCsv: (arg: string | ReportSummaryQuery = "today") =>
+      downloadAuthenticatedFile(`/api/v1/reports/export?${buildReportSummaryQuery(arg)}`, "facegate_report.csv"),
+    getAttendance: (date?: string, department?: string, status?: string, search?: string) => {
       const sp = new URLSearchParams();
       if (date) sp.append("date", date);
-      if (department) sp.append("department", department);
+      if (department && department.trim()) sp.append("department", department.trim());
       if (status && status !== "ALL") sp.append("status", status);
-      return request<any>(`/api/v1/reports/attendance?${sp.toString()}`);
+      if (search && search.trim()) sp.append("search", search.trim());
+      return request<AttendanceDailyResponse>(`/api/v1/reports/attendance?${sp.toString()}`);
     },
     getAttendanceExportUrl: (date?: string, department?: string, status?: string) => {
       const sp = new URLSearchParams();
       if (date) sp.append("date", date);
-      if (department) sp.append("department", department);
+      if (department && department.trim()) sp.append("department", department.trim());
       if (status && status !== "ALL") sp.append("status", status);
       return `${API_BASE_URL}/api/v1/reports/attendance/export?${sp.toString()}`;
     },
+    downloadAttendanceCsv: (date?: string, department?: string, status?: string, search?: string) => {
+      const sp = new URLSearchParams();
+      if (date) sp.append("date", date);
+      if (department && department.trim()) sp.append("department", department.trim());
+      if (status && status !== "ALL") sp.append("status", status);
+      if (search && search.trim()) sp.append("search", search.trim());
+      return downloadAuthenticatedFile(`/api/v1/reports/attendance/export?${sp.toString()}`, `cham_cong_${date || "today"}.csv`);
+    },
+    getAttendanceSummary: (startDate?: string, endDate?: string, department?: string) => {
+      const sp = new URLSearchParams();
+      if (startDate) sp.append("start_date", startDate);
+      if (endDate) sp.append("end_date", endDate);
+      if (department && department.trim()) sp.append("department", department.trim());
+      return request<AttendancePeriodResponse>(`/api/v1/reports/attendance/summary?${sp.toString()}`);
+    },
+    getAttendanceSummaryExportUrl: (startDate?: string, endDate?: string, department?: string) => {
+      const sp = new URLSearchParams();
+      if (startDate) sp.append("start_date", startDate);
+      if (endDate) sp.append("end_date", endDate);
+      if (department && department.trim()) sp.append("department", department.trim());
+      return `${API_BASE_URL}/api/v1/reports/attendance/summary/export?${sp.toString()}`;
+    },
+    downloadAttendanceSummaryCsv: (startDate?: string, endDate?: string, department?: string) => {
+      const sp = new URLSearchParams();
+      if (startDate) sp.append("start_date", startDate);
+      if (endDate) sp.append("end_date", endDate);
+      if (department && department.trim()) sp.append("department", department.trim());
+      return downloadAuthenticatedFile(`/api/v1/reports/attendance/summary/export?${sp.toString()}`, "bang_cong_ky.csv");
+    },
+    getAttendanceMatrix: (month: string, department?: string) => {
+      const sp = new URLSearchParams();
+      if (month) sp.append("month", month);
+      if (department && department.trim()) sp.append("department", department.trim());
+      return request<AttendanceMatrixResponse>(`/api/v1/reports/attendance/matrix?${sp.toString()}`);
+    },
+    downloadAttendanceMatrixCsv: (month: string, department?: string) => {
+      const sp = new URLSearchParams();
+      if (month) sp.append("month", month);
+      if (department && department.trim()) sp.append("department", department.trim());
+      return downloadAuthenticatedFile(`/api/v1/reports/attendance/matrix/export?${sp.toString()}`, `ma_tran_cong_${month}.csv`);
+    },
+    getAttendancePolicy: () => request<HrShiftPolicy>("/api/v1/reports/attendance/policy"),
+    updateAttendancePolicy: (policy: Partial<HrShiftPolicy>) =>
+      request<HrShiftPolicy>("/api/v1/reports/attendance/policy", {
+        method: "PUT",
+        body: JSON.stringify(policy),
+      }),
+    getEmployeeAttendanceTimeline: (employeeId: string, date: string) =>
+      request<EmployeeDailyTimelineResponse>(`/api/v1/reports/attendance/employee/${encodeURIComponent(employeeId)}?date=${encodeURIComponent(date)}`),
+    saveAttendanceAdjustment: (payload: AttendanceAdjustmentPayload) =>
+      request<any>("/api/v1/reports/attendance/adjustments", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    deleteAttendanceAdjustment: (adjId: string) =>
+      request<any>(`/api/v1/reports/attendance/adjustments/${encodeURIComponent(adjId)}`, {
+        method: "DELETE",
+      }),
+    getSecurityRisk: (params: SecurityRiskQuery = {}) =>
+      request<SecurityRiskResponse>(`/api/v1/reports/security-risk?${buildSecurityRiskQuery(params)}`),
+    getSecurityRiskExportUrl: (params: SecurityRiskQuery = {}) =>
+      `${API_BASE_URL}/api/v1/reports/security-risk/export?${buildSecurityRiskQuery(params)}`,
+    downloadSecurityRiskCsv: (params: SecurityRiskQuery = {}) =>
+      downloadAuthenticatedFile(`/api/v1/reports/security-risk/export?${buildSecurityRiskQuery(params)}`, "bao_cao_rui_ro.csv"),
+    getSlaCompliance: (rangeType = "7days") =>
+      request<SlaComplianceResponse>(`/api/v1/reports/sla-compliance?range_type=${rangeType}`),
+    getSlaComplianceExportUrl: (rangeType = "7days") =>
+      `${API_BASE_URL}/api/v1/reports/sla-compliance/export?range_type=${rangeType}`,
+    downloadSlaComplianceCsv: (rangeType = "7days") =>
+      downloadAuthenticatedFile(`/api/v1/reports/sla-compliance/export?range_type=${rangeType}`, `sla_compliance_${rangeType}.csv`),
   },
 
-  // ── 7. Alerts ─────────────────────────────────────────────────
+  // ── 7. Alerts & SOC Incident Engine ───────────────────────────
   alerts: {
-    list: (params: { severity?: string; status?: string; time_range?: string; limit?: number } = {}) => {
+    list: (params: {
+      severity?: string;
+      priority?: string;
+      category?: string;
+      status?: string;
+      time_range?: string;
+      limit?: number;
+    } = {}) => {
       const sp = new URLSearchParams();
       if (params.severity) sp.append("severity", params.severity);
+      if (params.priority) sp.append("priority", params.priority);
+      if (params.category) sp.append("category", params.category);
       if (params.status) sp.append("status", params.status);
       if (params.time_range) sp.append("time_range", params.time_range);
       if (params.limit) sp.append("limit", String(params.limit));
       return request<any>(`/api/v1/alerts?${sp.toString()}`);
     },
+    get: (id: string) => request<any>(`/api/v1/alerts/${id}`),
     getUnresolvedCount: () =>
       request<{ count: number }>("/api/v1/alerts/unresolved-count"),
-    resolve: (id: string, notes?: string) =>
-      request<any>(`/api/v1/alerts/${id}/resolve`, {
+    getSlaMetrics: (timeRange = "7d") =>
+      request<any>(`/api/v1/alerts/sla-metrics?time_range=${timeRange}`),
+    getPolicies: () => request<any[]>("/api/v1/alerts/policies"),
+    updatePolicy: (priority: string, data: {
+      name?: string;
+      ack_sla_seconds?: number;
+      resolve_sla_seconds?: number;
+      channels?: string[];
+      playbook_steps?: string[];
+      is_active?: boolean;
+    }) =>
+      request<any>(`/api/v1/alerts/policies/${priority}`, {
+        method: "PUT",
+        body: JSON.stringify(data),
+      }),
+    getOperators: () => request<any[]>("/api/v1/alerts/operators"),
+    acknowledge: (id: string) =>
+      request<any>(`/api/v1/alerts/${id}/acknowledge`, {
         method: "PUT",
       }),
+    assign: (id: string, assigned_to_id: string) =>
+      request<any>(`/api/v1/alerts/${id}/assign`, {
+        method: "PUT",
+        body: JSON.stringify({ assigned_to_id }),
+      }),
+    addNote: (id: string, note: string) =>
+      request<any>(`/api/v1/alerts/${id}/notes`, {
+        method: "POST",
+        body: JSON.stringify({ note }),
+      }),
+    resolve: (id: string, notes?: string, resolution_code?: string) => {
+      const bodyObj: Record<string, string> = {};
+      if (notes !== undefined) bodyObj.notes = notes;
+      if (resolution_code !== undefined) bodyObj.resolution_code = resolution_code;
+      return request<any>(`/api/v1/alerts/${id}/resolve`, {
+        method: "PUT",
+        body: Object.keys(bodyObj).length > 0 ? JSON.stringify(bodyObj) : undefined,
+      });
+    },
     acknowledgeAll: () =>
       request<any>("/api/v1/alerts/acknowledge-all", {
         method: "PUT",
@@ -385,6 +1082,14 @@ export const api = {
       if (params?.q) sp.append("q", params.q);
       const qs = sp.toString();
       return `${API_BASE_URL}/api/v1/audit/export${qs ? `?${qs}` : ""}`;
+    },
+    exportSigned: (params?: { action?: string; entity_type?: string; q?: string }) => {
+      const sp = new URLSearchParams();
+      if (params?.action && params.action !== "ALL") sp.append("action", params.action);
+      if (params?.entity_type && params.entity_type !== "ALL") sp.append("entity_type", params.entity_type);
+      if (params?.q) sp.append("q", params.q);
+      const qs = sp.toString();
+      return request<any>(`/api/v1/audit/export-signed${qs ? `?${qs}` : ""}`);
     },
   },
 
@@ -443,6 +1148,8 @@ export const api = {
       samples_count?: number;
       master_photo_url?: string;
       image_base64?: string;
+      pose_images_base64?: string[];
+      pose_vectors?: number[][];
       overwrite?: boolean;
     }) =>
       request<any>("/api/v1/faces/enroll", {
@@ -548,5 +1255,32 @@ export const api = {
       return request<any>(`/api/v1/system-logs${qs ? `?${qs}` : ""}`);
     },
     getDiagnostics: () => request<any>("/api/v1/system-logs/diagnostics"),
+    getRetentionStats: () => request<any>("/api/v1/system-logs/retention/stats"),
+    runRetentionPurge: (retentionDays?: number) =>
+      request<any>(`/api/v1/system-logs/retention/run${retentionDays ? `?retention_days=${retentionDays}` : ""}`, {
+        method: "POST",
+      }),
+  },
+
+  // ── 15. Enterprise Sites & Security Zones (Phase 4) ───────────
+  sites: {
+    list: () => request<any[]>("/api/v1/sites"),
+    create: (data: { code: string; name: string; address?: string; timezone?: string }) =>
+      request<any>("/api/v1/sites", {
+        method: "POST",
+        body: JSON.stringify(data),
+      }),
+    listZones: (siteId?: string) =>
+      request<any[]>(`/api/v1/sites/zones${siteId ? `?site_id=${siteId}` : ""}`),
+    createZone: (data: { site_id: string; code: string; name: string; security_level: string; floor_label?: string }) =>
+      request<any>("/api/v1/sites/zones", {
+        method: "POST",
+        body: JSON.stringify(data),
+      }),
+    assignDoor: (zoneId: string, doorId: string) =>
+      request<any>(`/api/v1/sites/zones/${zoneId}/assign-door/${doorId}`, {
+        method: "POST",
+      }),
+    getSummary: (siteId: string) => request<any>(`/api/v1/sites/${siteId}/summary`),
   },
 };

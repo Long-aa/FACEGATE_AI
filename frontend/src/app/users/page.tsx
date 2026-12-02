@@ -718,7 +718,7 @@ function FaceEnrollModal({
 }: {
   user: User;
   onClose: () => void;
-  onDone: (enrollData?: { vector?: number[]; photoUrl?: string }) => Promise<void>;
+  onDone: (enrollData?: { vector?: number[]; photoUrl?: string; poseImages?: string[] }) => Promise<void>;
 }) {
   const [step, setStep] = useState<"idle" | "scanning" | "done">("idle");
   const [enrollFrames, setEnrollFrames] = useState(0);
@@ -923,6 +923,19 @@ function FaceEnrollModal({
             !frame.isLowLight
           ) {
             if (frame.poseStatus === "PASSED") {
+              if (videoRef.current) {
+                const v = videoRef.current;
+                const c = document.createElement("canvas");
+                c.width = v.videoWidth || 640;
+                c.height = v.videoHeight || 480;
+                const cctx = c.getContext("2d");
+                if (cctx) {
+                  cctx.drawImage(v, 0, 0, c.width, c.height);
+                  const snap = c.toDataURL("image/jpeg", 0.90);
+                  (frontalLandmarksRef as any)._poseSnaps = (frontalLandmarksRef as any)._poseSnaps || [];
+                  (frontalLandmarksRef as any)._poseSnaps[activePoseIdx] = snap;
+                }
+              }
               setPoseScores((prev) => {
                 const next = [...prev];
                 next[activePoseIdx] = 100;
@@ -1031,9 +1044,11 @@ function FaceEnrollModal({
         faceVector = generateBiometricVector(user.employeeId);
       }
 
+      const poseSnaps: string[] = ((frontalLandmarksRef as any)._poseSnaps || []).filter(Boolean);
       await onDone({
         vector: faceVector,
-        photoUrl: capturedPhoto || undefined,
+        photoUrl: capturedPhoto || poseSnaps[0] || undefined,
+        poseImages: poseSnaps.length > 0 ? poseSnaps : undefined,
       });
 
       stopCamera();
@@ -2201,7 +2216,7 @@ export default function UsersPage() {
     }
   };
 
-  const handleEnrollFace = async (enrollData?: { vector?: number[]; photoUrl?: string }) => {
+  const handleEnrollFace = async (enrollData?: { vector?: number[]; photoUrl?: string; poseImages?: string[] }) => {
     if (!modal?.user) return;
     try {
       const vec =
@@ -2242,6 +2257,7 @@ export default function UsersPage() {
         samples_count: 30,
         master_photo_url: photoUrl,
         image_base64: enrollData?.photoUrl || undefined,
+        pose_images_base64: enrollData?.poseImages?.length ? enrollData.poseImages : undefined,
         overwrite: true,
       });
 

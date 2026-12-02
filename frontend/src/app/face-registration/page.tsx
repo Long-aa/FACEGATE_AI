@@ -15,6 +15,7 @@ import {
 } from "@/lib/headPoseService";
 import { extractGeometricFaceVector } from "@/lib/recognitionPipeline";
 import { toast } from "@/components/ui/ToastNotification";
+import { soundEngine } from "@/lib/soundEngine";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Real Database-backed Employee Interface (No Mock Data)
@@ -59,6 +60,7 @@ export default function FaceRegistrationPage() {
   const [headPoseAnalysis, setHeadPoseAnalysis] = useState<HeadPoseAnalysisFrame | null>(null);
   const frontalVectorRef = useRef<number[] | null>(null);
   const frontalPhotoRef = useRef<string | null>(null);
+  const posePhotosRef = useRef<string[]>([]);
 
   // Camera devices & state
   const [cameraIndex, setCameraIndex] = useState<number>(0);
@@ -458,23 +460,28 @@ export default function FaceRegistrationPage() {
         faceVector = faceVector.map((v) => Number((v / norm).toFixed(6)));
       }
 
+      const poseImgs = posePhotosRef.current.filter(Boolean);
       await api.faces.enroll({
         employee_id: verifiedEmployee.employee_id,
         encoding_vector: faceVector,
         master_photo_url: photoDataUrl || undefined,
-        samples_count: 5,
+        image_base64: photoDataUrl || undefined,
+        pose_images_base64: poseImgs.length > 0 ? poseImgs : undefined,
+        samples_count: Math.max(5, poseImgs.length),
         quality_score: 0.98,
       });
 
       setStep3Status("completed");
       setVerifiedEmployee((prev) => (prev ? { ...prev, face_enrolled: true, status: "ACTIVE" } : prev));
       setSuccessMessage(`Đã đăng ký thành công khuôn mặt 5 góc cho "${verifiedEmployee.user_name}" (${verifiedEmployee.employee_id})!`);
+      soundEngine.play("GRANTED");
       toast.success(`Đăng ký khuôn mặt 5 góc thành công cho ${verifiedEmployee.user_name}!`, "HOÀN TẤT FACE ID");
       stopCameraTracks();
     } catch (enrollErr: any) {
       const errMsg = enrollErr?.message || "Đăng ký khuôn mặt thất bại. Không thể xử lý dữ liệu.";
       setErrorMessage(errMsg);
       setPoseScanState("idle");
+      soundEngine.play("DENIED");
       toast.error(errMsg, "LỖI ĐĂNG KÝ FACE ID");
     } finally {
       setIsEnrolling(false);
@@ -504,17 +511,21 @@ export default function FaceRegistrationPage() {
           }
 
           if (frame.poseStatus === "PASSED") {
-            // Chụp ảnh đại diện chuẩn ở góc nhìn thẳng (step 0)
-            if (activePoseIdx === 0 && !frontalPhotoRef.current) {
-              const c = canvasRef.current || document.createElement("canvas");
-              c.width = video.videoWidth || 640;
-              c.height = video.videoHeight || 480;
-              const ctx = c.getContext("2d");
-              if (ctx) {
-                ctx.translate(c.width, 0);
-                ctx.scale(-1, 1);
-                ctx.drawImage(video, 0, 0, c.width, c.height);
-                frontalPhotoRef.current = c.toDataURL("image/jpeg", 0.92);
+            // Chụp ảnh đại diện cho từng góc mặt (0..4) để trích xuất đa góc 512D ArcFace
+            const c = canvasRef.current || document.createElement("canvas");
+            c.width = video.videoWidth || 640;
+            c.height = video.videoHeight || 480;
+            const ctx = c.getContext("2d");
+            if (ctx) {
+              ctx.save();
+              ctx.translate(c.width, 0);
+              ctx.scale(-1, 1);
+              ctx.drawImage(video, 0, 0, c.width, c.height);
+              ctx.restore();
+              const poseSnap = c.toDataURL("image/jpeg", 0.92);
+              posePhotosRef.current[activePoseIdx] = poseSnap;
+              if (activePoseIdx === 0 && !frontalPhotoRef.current) {
+                frontalPhotoRef.current = poseSnap;
               }
             }
 

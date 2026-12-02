@@ -7,6 +7,7 @@ import uuid
 from sqlalchemy import (
     Boolean,
     DateTime,
+    ForeignKey,
     Integer,
     String,
     func,
@@ -34,12 +35,19 @@ class Door(Base):
 
     last_activity: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_user_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    zone_id: Mapped[Optional[str]] = mapped_column(
+        String(36),
+        ForeignKey("zones.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
 
     created_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
     # Relationships
+    zone: Mapped[Optional[Any]] = relationship("Zone", back_populates="doors")
     cameras: Mapped[List[Any]] = relationship("Camera", back_populates="door")
     access_logs: Mapped[List[Any]] = relationship("AccessLog", back_populates="door")
     access_rules: Mapped[List[Any]] = relationship("AccessRule", back_populates="door", cascade="all, delete-orphan")

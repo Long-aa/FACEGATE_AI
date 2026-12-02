@@ -5,7 +5,7 @@ Fallback: Laplacian variance texture analysis (detects printed photos/screens).
 """
 import logging
 import numpy as np
-from typing import Tuple, Optional
+from typing import List, Optional, Tuple
 import cv2
 import os
 
@@ -130,14 +130,76 @@ class LivenessService:
             logger.warning(f"MiniFASNet inference failed: {e}, falling back to texture")
             return self._laplacian_liveness(face_roi)
 
+    def check_face_quality(
+        self,
+        image: np.ndarray,
+        bbox: Optional[list] = None,
+        kps: Optional[list] = None,
+    ) -> Tuple[float, List[str]]:
+        """
+        Evaluate biometric image quality before recognition matching:
+        - Minimum face crop size (>= 56px)
+        - Lighting/exposure bounds (mean brightness in [35, 235])
+        - Sharpness (Laplacian variance >= 20.0)
+        - Frontal pose symmetry using 5-point landmarks (eye-to-nose ratio)
+        Returns (quality_score_0_to_1, list_of_issue_codes).
+        """
+        issues: List[str] = []
+        score = 1.0
+
+        if image is None or image.size == 0:
+            return 0.0, ["EMPTY_FRAME"]
+
+        if bbox is not None and len(bbox) >= 4:
+            x1, y1, x2, y2 = int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3])
+            w_box = max(0, x2 - x1)
+            h_box = max(0, y2 - y1)
+            if w_box < 56 or h_box < 56:
+                issues.append("FACE_TOO_SMALL")
+                score -= 0.35
+            h, w = image.shape[:2]
+            roi = image[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
+        else:
+            roi = image
+
+        if roi.size == 0:
+            return 0.0, ["EMPTY_ROI"]
+
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if len(roi.shape) == 3 else roi
+        mean_luma = float(np.mean(gray))
+        if mean_luma < 35.0:
+            issues.append("TOO_DARK")
+            score -= 0.30
+        elif mean_luma > 235.0:
+            issues.append("OVEREXPOSED")
+            score -= 0.25
+
+        lap_var = float(cv2.Laplacian(cv2.resize(gray, (128, 128)), cv2.CV_64F).var())
+        if lap_var < 20.0:
+            issues.append("TOO_BLURRY")
+            score -= 0.30
+
+        # 5-point landmarks yaw symmetry check: [left_eye, right_eye, nose, ...]
+        if kps is not None and len(kps) >= 3:
+            try:
+                lx, rx, nx = float(kps[0][0]), float(kps[1][0]), float(kps[2][0])
+                eye_span = abs(rx - lx)
+                if eye_span > 1e-3:
+                    d_left = abs(nx - lx)
+                    d_right = abs(rx - nx)
+                    asym = abs(d_left - d_right) / eye_span
+                    if asym > 0.65:
+                        issues.append("EXTREME_POSE")
+                        score -= 0.25
+            except Exception:
+                pass
+
+        return round(max(0.0, min(1.0, score)), 4), issues
+
     def check_liveness(self, image: np.ndarray, bbox: Optional[list] = None) -> Tuple[bool, float]:
         """
         Check if face in image is live (real person) or spoof (photo/screen).
-        Args:
-            image: Full frame BGR numpy array
-            bbox: Optional [x1, y1, x2, y2] face bounding box. If None, use full image.
-        Returns:
-            (is_real: bool, liveness_score: float 0-1)
+        Uses hybrid MiniFASNet + FFT/Glare ensemble when ONNX model is available.
         """
         if not self._loaded:
             return True, 1.0
@@ -156,10 +218,15 @@ class LivenessService:
         if face_roi.size == 0:
             return True, 0.5
 
+        tex_real, tex_score = self._laplacian_liveness(face_roi)
         if self._using_fallback or self._model is None:
-            return self._laplacian_liveness(face_roi)
-        else:
-            return self._minifasnet_liveness(face_roi)
+            return tex_real, tex_score
+
+        cnn_real, cnn_score = self._minifasnet_liveness(face_roi)
+        # Hybrid fusion: strong spoof signal from either MiniFASNet or FFT/glare blocks spoofs
+        fused_score = round(min(cnn_score, tex_score) if (not tex_real or not cnn_real) else (0.7 * cnn_score + 0.3 * tex_score), 4)
+        is_real = cnn_real and tex_real and fused_score >= 0.60
+        return is_real, fused_score
 
 
 # Singleton instance

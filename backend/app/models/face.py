@@ -71,24 +71,52 @@ class FaceProfile(Base):
     user: Mapped[Optional[Any]] = relationship("User", back_populates="face_profile")
 
     def get_encoding_vector(self) -> Optional[List[float]]:
-        """Return the vector as a Python list of floats."""
+        """Return the primary vector as a Python list of floats."""
         if self.encoding is not None:
             return [float(x) for x in self.encoding]
-        if self.face_encoding_json is not None and isinstance(self.face_encoding_json, list):
-            return [float(x) for x in self.face_encoding_json]
+        if self.face_encoding_json is not None:
+            if isinstance(self.face_encoding_json, list):
+                return [float(x) for x in self.face_encoding_json]
+            if isinstance(self.face_encoding_json, dict):
+                primary = self.face_encoding_json.get("primary")
+                if isinstance(primary, list):
+                    return [float(x) for x in primary]
         return None
+
+    def get_pose_vectors(self) -> List[List[float]]:
+        """Return all enrolled pose vectors (multi-angle gallery) or fallback to [primary]."""
+        if isinstance(self.face_encoding_json, dict):
+            poses = self.face_encoding_json.get("poses")
+            if isinstance(poses, list) and len(poses) > 0:
+                valid = [[float(x) for x in p] for p in poses if isinstance(p, list) and len(p) > 0]
+                if valid:
+                    return valid
+        primary = self.get_encoding_vector()
+        return [primary] if primary else []
 
     def has_vector(self) -> bool:
         """Return True if profile has valid encoding vector."""
         vec = self.get_encoding_vector()
         return bool(vec and len(vec) > 0)
 
-    def set_encoding_vector(self, vec: List[float]):
-        """Set the vector in both ARRAY and JSONB representation."""
-        self.encoding = [float(x) for x in vec]
-        self.face_encoding_json = [float(x) for x in vec]
-        if len(vec) == 512:
-            self.embedding = [float(x) for x in vec]
+    def set_encoding_vector(self, vec: List[float], pose_vectors: Optional[List[List[float]]] = None):
+        """Set the primary vector (and optional multi-angle pose gallery) in ARRAY/JSONB/pgvector."""
+        clean_vec = [float(x) for x in vec]
+        self.encoding = clean_vec
+        if pose_vectors and len(pose_vectors) > 0:
+            clean_poses = [[float(x) for x in p] for p in pose_vectors if p]
+            self.face_encoding_json = {
+                "primary": clean_vec,
+                "poses": clean_poses,
+                "dim": len(clean_vec),
+                "poses_count": len(clean_poses),
+            }
+        else:
+            self.face_encoding_json = clean_vec
+        if len(clean_vec) == 512:
+            self.embedding = clean_vec
+        else:
+            self.embedding = None
 
     def get_embedding_512(self) -> Optional[List[float]]:
         """Return 512D ArcFace embedding vector if available."""

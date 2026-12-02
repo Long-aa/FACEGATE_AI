@@ -12,8 +12,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_active_admin, get_current_user, require_permission
+from app.core.security import (
+    get_current_active_admin,
+    get_current_user,
+    get_current_user_or_service,
+    require_permission,
+)
 from app.database.session import get_db
+from app.integrations.device_service_client import device_client
 from app.models.audit import AuditLog
 from app.models.camera import Camera
 from app.models.door import Door
@@ -173,6 +179,45 @@ def create_door(
 # ─────────────────────────────────────────────────────────────────────────────
 # VIRTUAL DOOR SIMULATION & EMERGENCY ENDPOINTS
 # ─────────────────────────────────────────────────────────────────────────────
+
+@router.get("/hardware-health", response_model=Dict[str, Any])
+async def get_hardware_bridge_health(
+    current_user: User = Depends(get_current_user),
+) -> Any:
+    """Return live connectivity and mode of the Hardware Device Service (:8002)."""
+    health = await device_client.check_health()
+    return {
+        "device_service_url": device_client.base_url,
+        "connected": health.get("status") == "healthy",
+        "mode": health.get("mode", "VIRTUAL_FALLBACK"),
+        "fail_safe": health.get("fail_safe", True),
+        "managed_doors": health.get("managed_doors", 0),
+        "raw": health,
+    }
+
+
+@router.post("/{door_id}/hardware-event", response_model=Dict[str, Any])
+async def ingest_hardware_door_event(
+    door_id: str,
+    payload: SimulateDoorRequest,
+    current_user: User = Depends(get_current_user_or_service),
+    db: Session = Depends(get_db),
+) -> Any:
+    """Ingest real physical contact-sensor/tamper events forwarded from Device Service."""
+    door = db.query(Door).filter(
+        ((Door.id == door_id) | (Door.door_code == door_id)),
+        Door.is_deleted == False,
+    ).first()
+    if not door:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy cửa")
+
+    return await virtual_door_manager.simulate_event(
+        door_id=door.id,
+        event=payload.event,
+        door_name=door.name,
+        user_name=current_user.full_name or "Hardware Sensor",
+    )
+
 
 @router.get("/virtual-states", response_model=Dict[str, Any])
 def get_all_virtual_door_states(

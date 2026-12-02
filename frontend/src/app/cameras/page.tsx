@@ -6,6 +6,7 @@ import { TopBar } from "@/components/layout/TopBar";
 import { api } from "@/lib/api";
 import { useRouter } from "next/navigation";
 import { toast } from "@/components/ui/ToastNotification";
+import { soundEngine } from "@/lib/soundEngine";
 
 interface Camera {
   id: string;
@@ -66,6 +67,8 @@ export default function CamerasPage() {
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [previewCamera, setPreviewCamera] = useState<Camera | null>(null);
   const [useWebcamPreview, setUseWebcamPreview] = useState(false);
+  const [streamStatuses, setStreamStatuses] = useState<Record<string, any>>({});
+  const [streamLoadingId, setStreamLoadingId] = useState<string | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement>(null);
   const previewStreamRef = useRef<MediaStream | null>(null);
 
@@ -141,12 +144,39 @@ export default function CamerasPage() {
         });
         setCameras(mapped);
       }
+      const stRes = await api.cameras.getStreamStatuses().catch(() => null);
+      if (stRes?.streams) {
+        setStreamStatuses(stRes.streams);
+      }
     } catch (err) {
       console.error("Failed to load cameras from DB:", err);
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const handleToggleAiStream = async (cam: Camera) => {
+    const running = Boolean(streamStatuses[cam.id]?.running);
+    setStreamLoadingId(cam.id);
+    try {
+      if (running) {
+        await api.cameras.stopStream(cam.id);
+        soundEngine.play("P4");
+        toast.info(`Đã dừng luồng AI 24/7 cho ${cam.name}.`, "RTSP AI WORKER");
+      } else {
+        await api.cameras.startStream(cam.id, 2.0);
+        soundEngine.play("GRANTED");
+        toast.success(`Đã bật luồng AI 24/7 (2 FPS) cho ${cam.name}!`, "RTSP AI WORKER");
+      }
+      const stRes = await api.cameras.getStreamStatuses().catch(() => null);
+      if (stRes?.streams) setStreamStatuses(stRes.streams);
+    } catch (err: any) {
+      soundEngine.play("P2");
+      toast.error(err?.message || "Không thể bật/tắt luồng AI RTSP.", "LỖI RTSP WORKER");
+    } finally {
+      setStreamLoadingId(null);
+    }
+  };
 
   useEffect(() => {
     loadCameras();
@@ -157,6 +187,8 @@ export default function CamerasPage() {
     setTestingId(id);
     try {
       const res = await api.cameras.test(id);
+      const isOff = String(res?.status || "").toUpperCase() === "OFFLINE";
+      soundEngine.play(isOff ? "P2" : "GRANTED");
       toast.success(
         `Trạng thái: ${res.status} • Độ trễ: ${res.latency_ms || 18}ms • ${res.message || "Kết nối ổn định"}`,
         "KIỂM TRA CAMERA THÀNH CÔNG"
@@ -164,6 +196,7 @@ export default function CamerasPage() {
       await loadCameras();
     } catch (err) {
       console.error(err);
+      soundEngine.play("P2");
       toast.error("Lỗi khi kiểm tra kết nối camera.", "KIỂM TRA THẤT BẠI");
     } finally {
       setTestingId(null);
@@ -173,11 +206,14 @@ export default function CamerasPage() {
   // Toggle status in DB
   const handleToggleStatus = async (id: string) => {
     try {
-      await api.cameras.toggleStatus(id);
+      const res = await api.cameras.toggleStatus(id);
+      const nextSt = String(res?.status || "").toUpperCase();
+      soundEngine.play(nextSt === "OFFLINE" ? "P2" : "P4");
       toast.info("Đã cập nhật trạng thái camera trong CSDL.");
       await loadCameras();
     } catch (err) {
       console.error(err);
+      soundEngine.play("DENIED");
       toast.error("Lỗi khi thay đổi trạng thái camera.");
     }
   };
@@ -308,9 +344,16 @@ export default function CamerasPage() {
                       <div style={{ width: 5, height: 5, borderRadius: "50%", background: "white", opacity: 0.8 }} />
                       {cam.status === "Online" ? "TRỰC TUYẾN" : "NGOẠI TUYẾN"}
                     </div>
-                    {/* Cam ID tag */}
-                    <div style={{ position: "absolute", bottom: 10, left: 10, fontSize: 10, fontWeight: 600, color: "rgba(255,255,255,0.5)", background: "rgba(0,0,0,0.5)", padding: "2px 6px", borderRadius: 4 }}>
-                      {cam.camId}
+                    {/* Cam ID tag & AI Stream badge */}
+                    <div style={{ position: "absolute", bottom: 10, left: 10, display: "flex", gap: 6, alignItems: "center" }}>
+                      <span style={{ fontSize: 10, fontWeight: 600, color: "rgba(255,255,255,0.7)", background: "rgba(0,0,0,0.55)", padding: "2px 6px", borderRadius: 4 }}>
+                        {cam.camId}
+                      </span>
+                      {streamStatuses[cam.id]?.running && (
+                        <span style={{ fontSize: 10, fontWeight: 700, color: "#00D4AA", background: "rgba(0,212,170,0.18)", border: "1px solid rgba(0,212,170,0.4)", padding: "2px 6px", borderRadius: 4 }}>
+                          AI 24/7 • {streamStatuses[cam.id]?.frames_processed || 0}f
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -362,6 +405,26 @@ export default function CamerasPage() {
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-3.5"/></svg>
                         {testingId === cam.id ? "Test..." : "Test"}
                       </button>
+                      {cam.rtspUrl && (
+                        <button
+                          disabled={streamLoadingId === cam.id}
+                          onClick={() => handleToggleAiStream(cam)}
+                          title="Bật/tắt nhận diện AI 24/7 trên máy chủ từ RTSP"
+                          style={{
+                            padding: "8px 9px",
+                            background: streamStatuses[cam.id]?.running ? "rgba(0,212,170,0.18)" : "rgba(168,85,247,0.12)",
+                            border: `1px solid ${streamStatuses[cam.id]?.running ? "rgba(0,212,170,0.45)" : "rgba(168,85,247,0.3)"}`,
+                            borderRadius: 8,
+                            color: streamStatuses[cam.id]?.running ? "var(--accent-teal)" : "#A855F7",
+                            fontSize: 11,
+                            fontWeight: 700,
+                            cursor: "pointer",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {streamStatuses[cam.id]?.running ? "⏹ AI" : "▶ AI"}
+                        </button>
+                      )}
                       <button
                         onClick={() => setCameraToDelete(cam)}
                         title="Xóa camera khỏi CSDL"

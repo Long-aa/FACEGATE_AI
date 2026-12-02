@@ -25,7 +25,6 @@ from app.models.face import FaceProfile
 from app.models.user import Role, User
 from app.websocket.manager import ws_manager
 from app.schemas.common import (
-    AccessLogOut,
     UserCreate,
     UserListResponse,
     UserOut,

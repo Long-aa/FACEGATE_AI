@@ -4,7 +4,7 @@ import logging
 import numpy as np
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import List
 import cv2
 
 from app.services.face_service import face_service
@@ -27,6 +27,9 @@ class PipelineResponse(BaseModel):
     det_score: float
     liveness_passed: bool
     liveness_score: float
+    quality_score: float = 1.0
+    quality_issues: List[str] = []
+    liveness_mode: str = "texture+fft"
     model: str
 
 
@@ -74,11 +77,14 @@ async def recognition_pipeline(request: PipelineRequest):
     best = max(faces, key=lambda f: f["det_score"])
     emb = best["embedding"]
 
-    # Liveness check
+    # Liveness & quality gate
     liveness_passed = True
     liveness_score = 1.0
     if request.check_liveness and liveness_service.is_loaded:
         liveness_passed, liveness_score = liveness_service.check_liveness(img, best["bbox"])
+
+    quality_score, quality_issues = liveness_service.check_face_quality(img, best["bbox"], best.get("kps"))
+    liveness_mode = "texture+fft" if liveness_service.using_fallback else "minifasnet+fft"
 
     if isinstance(emb, np.ndarray):
         norm = np.linalg.norm(emb)
@@ -95,5 +101,8 @@ async def recognition_pipeline(request: PipelineRequest):
         det_score=float(best["det_score"]),
         liveness_passed=liveness_passed,
         liveness_score=float(liveness_score),
+        quality_score=quality_score,
+        quality_issues=quality_issues,
+        liveness_mode=liveness_mode,
         model="buffalo_l",
     )
