@@ -2,8 +2,7 @@
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
-import Image from "next/image";
-import { api } from "@/lib/api";
+import { api, ApiAiEngineStatus } from "@/lib/api";
 import { toast } from "@/components/ui/ToastNotification";
 import { useRealtimeEvents, RealtimeEventPayload } from "@/lib/useRealtimeEvents";
 import { soundEngine } from "@/lib/soundEngine";
@@ -238,11 +237,43 @@ function StatCardItem({ card, delay }: { card: StatCard; delay: number }) {
 export default function DashboardPage() {
   // Real-time Clock for HUD
   const [hudTime, setHudTime] = useState("");
-  const [latency, setLatency] = useState(32);
-  const [fps, setFps] = useState(30);
 
   // Real Database Data States (loaded from API)
-  const [stats, setStats] = useState<any>({
+  interface DashboardStatsDto {
+    total_users: number;
+    today_entries?: number;
+    today_access_count: number;
+    granted_count: number;
+    denied_count: number;
+    active_cameras: number;
+    total_cameras: number;
+    unresolved_alerts: number;
+    success_rate: number;
+    recognition_rate?: number;
+  }
+  interface DashboardDoorDto {
+    id: string;
+    name: string;
+    door_code?: string;
+    lock_status?: string;
+    unlock_duration?: number;
+  }
+  interface DashboardAlertDto {
+    id: string;
+    title?: string;
+    alert_type?: string;
+    message?: string;
+    description?: string;
+    door_name?: string;
+    camera_name?: string;
+    location?: string;
+    severity?: string;
+    priority?: string;
+    created_at?: string;
+    timestamp?: string;
+  }
+
+  const [stats, setStats] = useState<DashboardStatsDto>({
     total_users: 0,
     today_access_count: 0,
     granted_count: 0,
@@ -253,7 +284,7 @@ export default function DashboardPage() {
     success_rate: 0,
   });
 
-  const [aiEngine, setAiEngine] = useState<any>({
+  const [aiEngine, setAiEngine] = useState<ApiAiEngineStatus>({
     opencv_version: "4.8.0",
     face_model: "dlib_face_recognition_resnet_v1 (512D)",
     cameras_online: 0,
@@ -265,6 +296,8 @@ export default function DashboardPage() {
     frame_buffer_load: 0,
     is_online: true,
   });
+  const latency = aiEngine.processing_time_ms ?? 32;
+  const fps = aiEngine.processing_fps ?? 30;
 
   const [availableCams, setAvailableCams] = useState<CameraOption[]>(DEFAULT_CAMERAS);
   const [selectedCam, setSelectedCam] = useState<CameraOption>(DEFAULT_CAMERAS[0]);
@@ -274,8 +307,8 @@ export default function DashboardPage() {
   const [flashActive, setFlashActive] = useState(false);
 
   // Doors state from DB
-  const [doors, setDoors] = useState<any[]>([]);
-  const [activeDoor, setActiveDoor] = useState<any>(null);
+  const [, setDoors] = useState<DashboardDoorDto[]>([]);
+  const [activeDoor, setActiveDoor] = useState<DashboardDoorDto | null>(null);
   const [isLocked, setIsLocked] = useState(true);
   const [doorTimer, setDoorTimer] = useState(10);
   const [isDoorOperating, setIsDoorOperating] = useState(false);
@@ -290,7 +323,7 @@ export default function DashboardPage() {
   const animFrameRef = useRef<number | null>(null);
 
   // Alerts from DB
-  const [alerts, setAlerts] = useState<any[]>([]);
+  const [alerts, setAlerts] = useState<DashboardAlertDto[]>([]);
 
   // Snapshot modal/preview
   const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
@@ -323,7 +356,9 @@ export default function DashboardPage() {
     start: startDate,
     end: endDate,
   });
-  dateRangeRef.current = { start: startDate, end: endDate };
+  useEffect(() => {
+    dateRangeRef.current = { start: startDate, end: endDate };
+  }, [startDate, endDate]);
 
   const [analyticsData, setAnalyticsData] = useState<AnalyticsData>({
     range: "",
@@ -353,14 +388,20 @@ export default function DashboardPage() {
   }, []);
 
   useEffect(() => {
-    fetchAnalytics(startDate, endDate);
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) void fetchAnalytics(startDate, endDate);
+    });
+    return () => {
+      active = false;
+    };
   }, [startDate, endDate, fetchAnalytics]);
 
   // Recent Logs from DB
   const [recentLogs, setRecentLogs] = useState<AccessLogItem[]>([]);
 
   // Security alert action status
-  const [pingStatus, setPingStatus] = useState<string | null>(null);
+  const [, setPingStatus] = useState<string | null>(null);
 
   // Webcam stream reference
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -396,13 +437,13 @@ export default function DashboardPage() {
 
       if (logsData && logsData.length > 0) {
         const seenLogIds = new Set<string>();
-        const uniqueLogs: any[] = [];
+        const uniqueLogs: AccessLogItem[] = [];
         for (const l of logsData) {
           if (l && l.id && !seenLogIds.has(l.id)) {
             seenLogIds.add(l.id);
             uniqueLogs.push({
               id: l.id,
-              time: l.time || new Date(l.created_at).toLocaleTimeString("vi-VN"),
+              time: l.time || (l.created_at ? new Date(l.created_at).toLocaleTimeString("vi-VN") : "--:--:--"),
               initials: getInitials(l.user_name),
               name: l.user_name || "Người không xác định",
               code: l.employee_id || "--",
@@ -417,8 +458,9 @@ export default function DashboardPage() {
       }
 
       if (doorsData && doorsData.length > 0) {
-        setDoors(doorsData);
-        const mainDoor = doorsData.find((d: any) => d.name?.includes("chính") || d.door_code?.includes("D-001")) || doorsData[0];
+        const typedDoors = doorsData as DashboardDoorDto[];
+        setDoors(typedDoors);
+        const mainDoor = typedDoors.find((d) => d.name?.includes("chính") || d.door_code?.includes("D-001")) || typedDoors[0];
         setActiveDoor(mainDoor);
         setIsLocked(mainDoor.lock_status !== "Unlocked");
       }
@@ -455,16 +497,16 @@ export default function DashboardPage() {
           ? alertsData.items
           : [];
         const seenAlertIds = new Set<string>();
-        const uniqueAlerts: any[] = [];
+        const uniqueAlerts: DashboardAlertDto[] = [];
         for (const a of rawAlerts) {
           if (a && a.id && !seenAlertIds.has(a.id)) {
             seenAlertIds.add(a.id);
-            uniqueAlerts.push(a);
+            uniqueAlerts.push(a as DashboardAlertDto);
           }
         }
         setAlerts(uniqueAlerts);
         if (typeof alertsData.unresolved_count === "number") {
-          setStats((prev: any) => ({
+          setStats((prev) => ({
             ...prev,
             unresolved_alerts: alertsData.unresolved_count,
           }));
@@ -478,9 +520,17 @@ export default function DashboardPage() {
   }, [fetchAnalytics]);
 
   useEffect(() => {
-    fetchAllData();
-    const interval = setInterval(fetchAllData, 12000);
-    return () => clearInterval(interval);
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) void fetchAllData();
+    });
+    const interval = setInterval(() => {
+      if (active) void fetchAllData();
+    }, 12000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
   }, [fetchAllData]);
 
   // Realtime WebSocket synchronization (no page reload needed)
@@ -491,13 +541,13 @@ export default function DashboardPage() {
           const d = event.data;
           const isGranted = d.result === "GRANTED";
           const newEntry: AccessLogItem = {
-            id: d.log_id || String(Date.now()),
-            time: d.time,
-            initials: getInitials(d.user_name),
-            name: d.user_name,
-            code: d.employee_id || "--",
-            checkpoint: d.door_name || "Cửa chính",
-            confidence: d.confidence,
+            id: String(d.log_id || Date.now()),
+            time: String(d.time || "--:--:--"),
+            initials: getInitials(String(d.user_name || "U")),
+            name: String(d.user_name || "Người lạ"),
+            code: String(d.employee_id || "--"),
+            checkpoint: String(d.door_name || "Cửa chính"),
+            confidence: Number(d.confidence || 0),
             status: isGranted ? "GRANTED" : "DENIED",
             color: isGranted ? "#00D4AA" : "#EF4444",
           };
@@ -509,17 +559,17 @@ export default function DashboardPage() {
 
           // Update door state
           soundEngine.playForRecognition(
-            d.result,
-            d.message,
-            `ws-rec-${d.log_id || d.employee_id || d.time || ""}`
+            String(d.result || ""),
+            d.message ? String(d.message) : undefined,
+            `ws-rec-${String(d.log_id || d.employee_id || d.time || "")}`
           );
           if (d.door_unlocked) {
             setIsLocked(false);
-            setDoorTimer(d.auto_lock_seconds || 10);
+            setDoorTimer(Number(d.auto_lock_seconds || 10));
             setToastData({
-              name: d.user_name,
-              location: d.door_name || "Cửa chính",
-              time: d.time,
+              name: String(d.user_name || "Nhân viên"),
+              location: String(d.door_name || "Cửa chính"),
+              time: String(d.time || "--:--:--"),
             });
             setShowToast(true);
             setTimeout(() => setShowToast(false), 5000);
@@ -534,7 +584,7 @@ export default function DashboardPage() {
           }
 
           // Update KPI stats dynamically
-          setStats((prev: any) => ({
+          setStats((prev) => ({
             ...prev,
             today_access_count: (prev.today_access_count || 0) + 1,
             granted_count: isGranted ? (prev.granted_count || 0) + 1 : prev.granted_count,
@@ -549,13 +599,13 @@ export default function DashboardPage() {
             setDoorTimer(event.data.duration || 10);
           }
         } else if (event.type === "ALERT_NEW") {
-          const newAlert = event.data;
+          const newAlert = event.data as DashboardAlertDto;
           if (newAlert && newAlert.id) {
             setAlerts((prev) => {
               const filtered = prev.filter((a) => a.id !== newAlert.id);
               return [newAlert, ...filtered.slice(0, 2)];
             });
-            setStats((prev: any) => ({
+            setStats((prev) => ({
               ...prev,
               unresolved_alerts: (prev.unresolved_alerts || 0) + 1,
             }));
@@ -590,24 +640,22 @@ export default function DashboardPage() {
 
   // 2. Auto-lock 10s countdown timer
   useEffect(() => {
-    let interval: NodeJS.Timeout;
-    if (!isLocked) {
-      interval = setInterval(() => {
-        setDoorTimer((prev) => {
-          if (prev <= 1) {
-            // Call API to lock door in database
-            if (activeDoor?.id) {
-              api.doors.lock(activeDoor.id).catch(() => {});
-            }
-            setIsLocked(true);
-            return 10;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-    } else {
-      setDoorTimer(10);
+    if (isLocked) {
+      const resetTimer = setTimeout(() => setDoorTimer(10), 0);
+      return () => clearTimeout(resetTimer);
     }
+    const interval = setInterval(() => {
+      setDoorTimer((prev) => {
+        if (prev <= 1) {
+          if (activeDoor?.id) {
+            api.doors.lock(activeDoor.id).catch(() => {});
+          }
+          setIsLocked(true);
+          return 10;
+        }
+        return prev - 1;
+      });
+    }, 1000);
     return () => clearInterval(interval);
   }, [isLocked, activeDoor]);
 
@@ -692,13 +740,9 @@ export default function DashboardPage() {
               },
               audio: false,
             });
-          } catch (firstErr: any) {
+          } catch {
             // Fallback sang cấu hình cơ bản nếu ideal bị timeout hoặc từ chối
-            try {
-              stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-            } catch (fallbackErr) {
-              throw fallbackErr;
-            }
+            stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
           }
 
           if (!isRunning) {
@@ -714,15 +758,15 @@ export default function DashboardPage() {
               pipeline.setVideoElement(videoRef.current);
             }
           }
-        } catch (err: any) {
-          // Bắt lỗi AbortError (Timeout starting video source) hoặc NotAllowedError mà không crash dev overlay
-          const isTimeout = err?.name === "AbortError" || err?.message?.includes("Timeout");
-          const isPermission = err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError";
+        } catch (err: unknown) {
+          const errObj = err as { name?: string; message?: string };
+          const isTimeout = errObj?.name === "AbortError" || errObj?.message?.includes("Timeout");
+          const isPermission = errObj?.name === "NotAllowedError" || errObj?.name === "PermissionDeniedError";
           if (isTimeout) {
-            console.warn("Webcam timeout (camera đang bận hoặc bị ứng dụng khác chiếm giữ):", err?.message);
+            console.warn("Webcam timeout (camera đang bận hoặc bị ứng dụng khác chiếm giữ):", errObj?.message);
             setStatusText("Camera đang bận hoặc phản hồi chậm. Vui lòng kiểm tra lại thiết bị.");
           } else if (isPermission) {
-            console.warn("Chưa cấp quyền truy cập camera:", err?.message);
+            console.warn("Chưa cấp quyền truy cập camera:", errObj?.message);
             setStatusText("Chưa cấp quyền camera. Vui lòng cho phép quyền trên trình duyệt.");
           } else {
             console.warn("Webcam không khả dụng:", err);
@@ -782,7 +826,7 @@ export default function DashboardPage() {
         mediaStreamRef.current.getTracks().forEach((track) => track.stop());
         mediaStreamRef.current = null;
       }
-      setDynamicBbox(null);
+      Promise.resolve().then(() => setDynamicBbox(null));
     }
   }, [selectedCam, faceThreshold, activeDoor]);
 
@@ -2358,7 +2402,10 @@ export default function DashboardPage() {
                             {al.title || al.alert_type || al.message || al.description || "Cảnh báo an ninh"}
                           </div>
                           <div style={{ fontSize: 10, color: "#94A3B8" }}>
-                            {al.door_name || al.camera_name || al.location || "Hệ thống"} • {new Date(al.created_at || al.timestamp || Date.now()).toLocaleTimeString("vi-VN")}
+                            {al.door_name || al.camera_name || al.location || "Hệ thống"} •{" "}
+                            {al.created_at || al.timestamp
+                              ? new Date(al.created_at || al.timestamp || "").toLocaleTimeString("vi-VN")
+                              : "--:--:--"}
                           </div>
                         </div>
                       </div>
@@ -2366,7 +2413,7 @@ export default function DashboardPage() {
                         onClick={async () => {
                           try {
                             setAlerts((prev) => prev.filter((a) => a.id !== al.id));
-                            setStats((prev: any) => ({
+                            setStats((prev) => ({
                               ...prev,
                               unresolved_alerts: Math.max(0, (prev.unresolved_alerts || 1) - 1),
                             }));
@@ -2637,7 +2684,7 @@ export default function DashboardPage() {
               </button>
               <a
                 href={snapshotUrl}
-                download={`facegate_snapshot_${Date.now()}.jpg`}
+                download="facegate_snapshot.jpg"
                 style={{
                   padding: "7px 16px",
                   background: "linear-gradient(135deg, #00D4AA 0%, #0284C7 100%)",

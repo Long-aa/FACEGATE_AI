@@ -1,10 +1,16 @@
 """
 Security and authentication utilities for FaceGate AI.
-Handles password hashing with bcrypt, JWT token generation/validation,
-and FastAPI authentication dependencies.
+Handles password hashing with bcrypt, JWT token generation/validation/revocation,
+constant-time internal service key checks, and RBAC permission dependencies.
 """
 from datetime import datetime, timedelta, timezone
+import hmac
+import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
+import uuid
+
+import bcrypt
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
@@ -14,12 +20,71 @@ from app.core.config import settings
 from app.database.session import get_db
 from app.models.user import User
 
-import bcrypt
-
-# HTTP Bearer authentication scheme
 security_bearer = HTTPBearer(auto_error=False)
-
 ALGORITHM = "HS256"
+
+# ---------------------------------------------------------------------------
+# In-memory Token Revocation & User Invalidation Store (bounded, thread-safe)
+# ---------------------------------------------------------------------------
+_REVOKED_LOCK = threading.Lock()
+_REVOKED_JTIS: Dict[str, float] = {}          # jti -> expires_at_ts
+_USER_REVOKED_AFTER: Dict[str, float] = {}   # user_id -> unix_ts
+
+_PERMISSION_ALIASES: Dict[str, str] = {
+    "face:enroll": "faces:enroll",
+    "faces:enroll": "face:enroll",
+}
+
+
+def _prune_revoked_locked(now_ts: float) -> None:
+    if len(_REVOKED_JTIS) > 1000:
+        expired = [k for k, exp in _REVOKED_JTIS.items() if exp <= now_ts]
+        for k in expired:
+            _REVOKED_JTIS.pop(k, None)
+    if len(_USER_REVOKED_AFTER) > 2000:
+        cutoff = now_ts - settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
+        old_users = [uid for uid, ts in _USER_REVOKED_AFTER.items() if ts < cutoff]
+        for uid in old_users:
+            _USER_REVOKED_AFTER.pop(uid, None)
+
+
+def revoke_token(jti: Optional[str], exp: Optional[int] = None) -> None:
+    """Revoke a specific JWT ID until its expiry timestamp."""
+    if not jti:
+        return
+    now_ts = time.time()
+    exp_ts = float(exp) if exp else (now_ts + settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60)
+    with _REVOKED_LOCK:
+        _prune_revoked_locked(now_ts)
+        _REVOKED_JTIS[jti] = exp_ts
+
+
+def revoke_user_sessions(user_id: str) -> None:
+    """Invalidate all previously issued JWTs for a user (on delete/lock/role change)."""
+    if not user_id:
+        return
+    now_ts = time.time()
+    with _REVOKED_LOCK:
+        _prune_revoked_locked(now_ts)
+        _USER_REVOKED_AFTER[user_id] = now_ts
+
+
+def is_token_revoked(payload: Dict[str, Any]) -> bool:
+    """Check whether a decoded JWT has been revoked individually or by user-level invalidation."""
+    jti = payload.get("jti")
+    sub = payload.get("sub")
+    iat = payload.get("iat")
+    now_ts = time.time()
+    with _REVOKED_LOCK:
+        if jti and jti in _REVOKED_JTIS:
+            if _REVOKED_JTIS[jti] > now_ts:
+                return True
+            _REVOKED_JTIS.pop(jti, None)
+        if sub and sub in _USER_REVOKED_AFTER:
+            revoked_at = _USER_REVOKED_AFTER[sub]
+            if iat is None or float(iat) <= revoked_at:
+                return True
+    return False
 
 
 def verify_password(plain_password: str, hashed_password: Optional[str]) -> bool:
@@ -35,8 +100,10 @@ def verify_password(plain_password: str, hashed_password: Optional[str]) -> bool
 
 
 def get_password_hash(password: str) -> str:
-    """Hash a password using bcrypt."""
-    password_bytes = password.encode("utf-8")[:72]
+    """Hash a password using bcrypt (rejects > 72 UTF-8 bytes or empty inputs cleanly)."""
+    password_bytes = password.encode("utf-8")
+    if len(password_bytes) > 72:
+        raise ValueError("Mật khẩu không được vượt quá 72 byte")
     salt = bcrypt.gensalt()
     return bcrypt.hashpw(password_bytes, salt).decode("utf-8")
 
@@ -46,37 +113,63 @@ def create_access_token(
     extra_claims: Optional[Dict[str, Any]] = None,
     expires_delta: Optional[timedelta] = None,
 ) -> str:
-    """Generate a signed JWT access token."""
-    if expires_delta:
-        expire = datetime.now(timezone.utc) + expires_delta
-    else:
-        expire = datetime.now(timezone.utc) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-
-    to_encode: Dict[str, Any] = {"sub": subject, "exp": expire}
+    """Generate a signed JWT access token with jti & iat claims."""
+    now = datetime.now(timezone.utc)
+    expire = now + (expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
+    to_encode: Dict[str, Any] = {
+        "sub": subject,
+        "jti": str(uuid.uuid4()),
+        "iat": int(now.timestamp()),
+        "exp": expire,
+    }
     if extra_claims:
         to_encode.update(extra_claims)
-
-    encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=ALGORITHM)
-    return encoded_jwt
+    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=ALGORITHM)
 
 
 def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
-    """Decode and validate a JWT access token."""
+    """Decode and validate a JWT access token, returning None if invalid or revoked."""
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+        if is_token_revoked(payload):
+            return None
         return payload
     except JWTError:
         return None
 
 
-def _extract_token(request: Request, auth: Optional[HTTPAuthorizationCredentials]) -> Optional[str]:
-    """Extract token from Authorization Bearer header or access_token cookie."""
+def extract_token_from_request(request: Request, auth: Optional[HTTPAuthorizationCredentials] = None) -> Optional[str]:
+    """Extract JWT token from Authorization Bearer header or HttpOnly cookie."""
     if auth and auth.credentials:
         return auth.credentials
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header.split(" ", 1)[1].strip()
     cookie_token = request.cookies.get("access_token")
     if cookie_token:
         return cookie_token
     return None
+
+
+def is_internal_service_key_valid(provided_key: Optional[str]) -> bool:
+    """Constant-time validation of X-Internal-Service-Key header."""
+    configured_key = getattr(settings, "INTERNAL_SERVICE_KEY", "")
+    if not provided_key or not configured_key:
+        return False
+    return hmac.compare_digest(provided_key.encode("utf-8"), configured_key.encode("utf-8"))
+
+
+def build_internal_service_principal() -> User:
+    """Construct a dedicated synthetic principal for internal microservices."""
+    return User(
+        id="internal-service-id",
+        employee_id="SYS-0001",
+        full_name="FaceGate Internal Service",
+        role="ADMIN",
+        is_superuser=True,
+        status="ACTIVE",
+        is_deleted=False,
+    )
 
 
 def get_current_user_optional(
@@ -84,15 +177,18 @@ def get_current_user_optional(
     auth: Optional[HTTPAuthorizationCredentials] = Depends(security_bearer),
     db: Session = Depends(get_db),
 ) -> Optional[User]:
-    """Get the current authenticated user if a valid token is provided, else None."""
-    token = _extract_token(request, auth)
+    """Get the current active, non-deleted authenticated user if a valid token is provided, else None."""
+    token = extract_token_from_request(request, auth)
     if not token:
         return None
     payload = decode_access_token(token)
     if not payload or "sub" not in payload:
         return None
     user_id = payload["sub"]
-    return db.query(User).filter(User.id == user_id).first()
+    user = db.query(User).filter(User.id == user_id, User.is_deleted == False).first()
+    if not user or user.status != "ACTIVE":
+        return None
+    return user
 
 
 def get_current_user(
@@ -100,13 +196,13 @@ def get_current_user(
     auth: Optional[HTTPAuthorizationCredentials] = Depends(security_bearer),
     db: Session = Depends(get_db),
 ) -> User:
-    """FastAPI dependency that enforces a valid Bearer token or HttpOnly cookie and returns the User."""
+    """FastAPI dependency enforcing valid JWT/cookie for an ACTIVE, non-deleted User."""
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Thông tin xác thực không hợp lệ hoặc đã hết hạn",
         headers={"WWW-Authenticate": "Bearer"},
     )
-    token = _extract_token(request, auth)
+    token = extract_token_from_request(request, auth)
     if not token:
         raise credentials_exception
 
@@ -115,7 +211,7 @@ def get_current_user(
         raise credentials_exception
 
     user_id = payload["sub"]
-    user = db.query(User).filter(User.id == user_id).first()
+    user = db.query(User).filter(User.id == user_id, User.is_deleted == False).first()
     if not user:
         raise credentials_exception
 
@@ -123,6 +219,11 @@ def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tài khoản đã bị khóa",
+        )
+    if user.status != "ACTIVE":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tài khoản hiện không ở trạng thái hoạt động (ACTIVE)",
         )
     return user
 
@@ -132,33 +233,18 @@ def get_current_user_or_service(
     auth: Optional[HTTPAuthorizationCredentials] = Depends(security_bearer),
     db: Session = Depends(get_db),
 ) -> User:
-    """
-    FastAPI dependency that allows either:
-    1. Valid user Bearer JWT / HttpOnly cookie
-    2. Internal Service API Key (X-Internal-Service-Key or X-API-Key)
-    """
+    """Allow either a valid active user JWT/cookie or a valid Internal Service API Key."""
     internal_key = request.headers.get("X-Internal-Service-Key") or request.headers.get("X-API-Key")
-    configured_key = getattr(settings, "INTERNAL_SERVICE_KEY", "facegate-internal-secret-key")
-    if internal_key and internal_key == configured_key:
-        service_user = db.query(User).filter(User.status == "ACTIVE").first()
-        if not service_user:
-            service_user = User(
-                id="internal-service-id",
-                employee_id="SYS-0001",
-                full_name="AI Internal Service",
-                role="ADMIN",
-                status="ACTIVE",
-            )
-        return service_user
-
+    if is_internal_service_key_valid(internal_key):
+        return build_internal_service_principal()
     return get_current_user(request, auth, db)
 
 
 def get_current_active_admin(
     current_user: User = Depends(get_current_user),
 ) -> User:
-    """FastAPI dependency that requires the user to be an Admin or Superuser."""
-    if not current_user.is_superuser and current_user.role != "ADMIN":
+    """FastAPI dependency requiring Admin or Superuser privileges."""
+    if not current_user.is_superuser and normalize_role(current_user.role) != "ADMIN":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Bạn không có quyền truy cập chức năng này (Yêu cầu quyền Quản trị viên)",
@@ -166,14 +252,6 @@ def get_current_active_admin(
     return current_user
 
 
-# ---------------------------------------------------------------------------
-# Permission Matrix (theo Use Case diagram - 4 Actors)
-# ---------------------------------------------------------------------------
-# 4 Actors:
-#   - ADMIN    : Quản trị viên (UC1, UC2, UC4 báo cáo, UC5 toàn quyền)
-#   - SECURITY : Cán bộ an ninh (UC1 login, UC4 giám sát/cảnh báo/báo cáo, điều khiển cửa)
-#   - USER     : Nhân viên (UC1 login, UC2 tự đăng ký khuôn mặt, UC3 nhận diện khuôn mặt)
-#   - DEVICE   : Thiết bị phần cứng (UC3 thu nhận khung hình camera, kích hoạt mở rờ-le cửa)
 _ROLE_ALIASES: Dict[str, str] = {
     "EMPLOYEE": "USER",
     "STAFF": "USER",
@@ -184,29 +262,30 @@ _ROLE_ALIASES: Dict[str, str] = {
 }
 
 _ROLE_PERMISSION_MAP: Dict[str, List[str]] = {
-    # UC1 - Xác thực & Phân quyền
-    "roles:manage":           ["ADMIN"],
-    # UC2 - Đăng ký sinh trắc học (Admin & Nhân viên tự đăng ký)
-    "faces:enroll":           ["ADMIN", "USER"],
-    "faces:delete":           ["ADMIN"],
-    # UC3 - Nhận diện & kiểm soát cửa
-    "recognition:verify":     ["ADMIN", "USER", "DEVICE"],
-    "doors:control":          ["ADMIN", "SECURITY", "DEVICE"],
-    "doors:manage":           ["ADMIN"],
-    "cameras:manage":         ["ADMIN"],
-    "access_rules:manage":    ["ADMIN"],
-    # UC4 - Giám sát & báo cáo (Admin & Cán bộ an ninh)
-    "dashboard:view":         ["ADMIN", "SECURITY"],
-    "reports:view":           ["ADMIN", "SECURITY"],
-    "reports:export":         ["ADMIN", "SECURITY"],
-    "alerts:view":            ["ADMIN", "SECURITY"],
-    "alerts:resolve":         ["ADMIN", "SECURITY"],
-    "access_logs:view":       ["ADMIN", "SECURITY"],
-    # UC5 - Quản trị hệ thống (chỉ Admin)
-    "users:manage":           ["ADMIN"],
-    "departments:manage":     ["ADMIN"],
-    "settings:edit":          ["ADMIN"],
-    "audit:view":             ["ADMIN"],
+    "roles:manage": ["ADMIN"],
+    "faces:view": ["ADMIN", "SECURITY"],
+    "faces:enroll": ["ADMIN", "USER"],
+    "faces:delete": ["ADMIN"],
+    "recognition:verify": ["ADMIN", "USER", "DEVICE"],
+    "doors:view": ["ADMIN", "SECURITY"],
+    "doors:control": ["ADMIN", "SECURITY", "DEVICE"],
+    "doors:manage": ["ADMIN"],
+    "cameras:view": ["ADMIN", "SECURITY"],
+    "cameras:manage": ["ADMIN"],
+    "access_rules:manage": ["ADMIN"],
+    "dashboard:view": ["ADMIN", "SECURITY"],
+    "reports:view": ["ADMIN", "SECURITY"],
+    "reports:export": ["ADMIN", "SECURITY"],
+    "alerts:view": ["ADMIN", "SECURITY"],
+    "alerts:resolve": ["ADMIN", "SECURITY"],
+    "access_logs:view": ["ADMIN", "SECURITY"],
+    "users:view": ["ADMIN", "SECURITY"],
+    "users:manage": ["ADMIN"],
+    "departments:view": ["ADMIN", "SECURITY"],
+    "departments:manage": ["ADMIN"],
+    "settings:view": ["ADMIN", "SECURITY"],
+    "settings:edit": ["ADMIN"],
+    "audit:view": ["ADMIN"],
 }
 
 
@@ -228,32 +307,33 @@ def get_permissions_for_role(role: Optional[str]) -> List[str]:
     )
 
 
+def user_has_permission(user: User, permission_key: str) -> bool:
+    """Evaluate permission against superuser flag, static role matrix, and DB M2M roles."""
+    if getattr(user, "is_superuser", False):
+        return True
+    user_role = normalize_role(user.role)
+    if user_role == "ADMIN":
+        return True
+
+    allowed_roles = _ROLE_PERMISSION_MAP.get(permission_key, [])
+    if user_role in allowed_roles:
+        return True
+
+    alias_key = _PERMISSION_ALIASES.get(permission_key)
+    for role_obj in getattr(user, "roles", []) or []:
+        perms = getattr(role_obj, "permissions", None)
+        if isinstance(perms, list):
+            if "*" in perms or permission_key in perms or (alias_key and alias_key in perms):
+                return True
+    return False
+
+
 def require_permission(permission_key: str) -> Callable[..., User]:
-    """FastAPI dependency factory: enforce role-based permission on an endpoint.
+    """FastAPI dependency factory enforcing permission on an endpoint."""
+    allowed_roles = _ROLE_PERMISSION_MAP.get(permission_key, ["ADMIN"])
 
-    Usage::
-
-        @router.delete("/{id}")
-        def delete_item(
-            id: str,
-            current_user: User = Depends(require_permission("users:manage")),
-        ):
-            ...
-
-    Args:
-        permission_key (str): Permission key from _ROLE_PERMISSION_MAP.
-
-    Returns:
-        Callable: FastAPI ``Depends``-compatible dependency function.
-
-    Raises:
-        HTTPException: 403 if the user's role is not in the allowed list.
-    """
     def _check(current_user: User = Depends(get_current_user)) -> User:
-        allowed_roles = _ROLE_PERMISSION_MAP.get(permission_key, [])
-        user_role = normalize_role(current_user.role)
-        is_superuser = getattr(current_user, "is_superuser", False)
-        if not is_superuser and user_role not in allowed_roles:
+        if not user_has_permission(current_user, permission_key):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=(
@@ -262,4 +342,5 @@ def require_permission(permission_key: str) -> Callable[..., User]:
                 ),
             )
         return current_user
+
     return _check

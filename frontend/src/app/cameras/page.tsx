@@ -67,7 +67,7 @@ export default function CamerasPage() {
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [previewCamera, setPreviewCamera] = useState<Camera | null>(null);
   const [useWebcamPreview, setUseWebcamPreview] = useState(false);
-  const [streamStatuses, setStreamStatuses] = useState<Record<string, any>>({});
+  const [streamStatuses, setStreamStatuses] = useState<Record<string, { running?: boolean; frames_processed?: number }>>({});
   const [streamLoadingId, setStreamLoadingId] = useState<string | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement>(null);
   const previewStreamRef = useRef<MediaStream | null>(null);
@@ -125,7 +125,16 @@ export default function CamerasPage() {
     try {
       const data = await api.cameras.list();
       if (Array.isArray(data)) {
-        const mapped: Camera[] = data.map((c: any) => {
+        const mapped: Camera[] = (data as Array<{
+          id: string;
+          name: string;
+          status?: string;
+          resolution?: string;
+          fps?: number;
+          latency_ms?: number;
+          rtsp_url?: string;
+          ip_address?: string;
+        }>).map((c) => {
           const isOnline = c.status?.toUpperCase() === "ONLINE";
           const res = c.resolution || "1920×1080";
           return {
@@ -170,16 +179,22 @@ export default function CamerasPage() {
       }
       const stRes = await api.cameras.getStreamStatuses().catch(() => null);
       if (stRes?.streams) setStreamStatuses(stRes.streams);
-    } catch (err: any) {
+    } catch (err: unknown) {
       soundEngine.play("P2");
-      toast.error(err?.message || "Không thể bật/tắt luồng AI RTSP.", "LỖI RTSP WORKER");
+      toast.error(err instanceof Error ? err.message : "Không thể bật/tắt luồng AI RTSP.", "LỖI RTSP WORKER");
     } finally {
       setStreamLoadingId(null);
     }
   };
 
   useEffect(() => {
-    loadCameras();
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) void loadCameras();
+    });
+    return () => {
+      active = false;
+    };
   }, [loadCameras]);
 
   // Test camera connection in DB
@@ -227,9 +242,9 @@ export default function CamerasPage() {
       toast.success(`Đã xóa camera "${cameraToDelete.name}" khỏi CSDL thành công!`, "XÓA THÀNH CÔNG");
       setCameraToDelete(null);
       await loadCameras();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Failed to delete camera:", err);
-      toast.error(err.message || "Lỗi khi xóa camera khỏi cơ sở dữ liệu.", "XÓA THẤT BẠI");
+      toast.error(err instanceof Error ? err.message : "Lỗi khi xóa camera khỏi cơ sở dữ liệu.", "XÓA THẤT BẠI");
     } finally {
       setDeletingId(null);
     }
@@ -477,7 +492,7 @@ export default function CamerasPage() {
                   ].map(type => (
                     <label key={type.id} 
                       style={{ display: "flex", gap: 14, padding: "16px", background: camType === type.id ? "rgba(0,212,170,0.08)" : "rgba(255,255,255,0.03)", border: `1px solid ${camType === type.id ? "rgba(0,212,170,0.3)" : "rgba(255,255,255,0.08)"}`, borderRadius: 12, cursor: "pointer", transition: "all 0.2s" }}
-                      onClick={() => setCamType(type.id as any)}
+                      onClick={() => setCamType(type.id as "ip" | "webcam" | "nvr")}
                     >
                       <input type="radio" name="camType" checked={camType === type.id} readOnly style={{ accentColor: "var(--accent-teal)", marginTop: 2 }} />
                       <div>

@@ -52,11 +52,16 @@ def save_alert_snapshot(image_base64: Optional[str]) -> Optional[str]:
         if "," in raw and raw.startswith("data:"):
             raw = raw.split(",", 1)[1]
 
+        if len(raw) > 8_000_000:
+            return None
+
         img_bytes = base64.b64decode(raw, validate=False)
-        if not img_bytes or len(img_bytes) < 32:
+        if not img_bytes or len(img_bytes) < 32 or len(img_bytes) > 6_000_000:
             return None
 
         with Image.open(io.BytesIO(img_bytes)) as img:
+            if img.width * img.height > 16_000_000:
+                return None
             rgb_img = img.convert("RGB")
             if rgb_img.width > MAX_SNAPSHOT_WIDTH:
                 ratio = MAX_SNAPSHOT_WIDTH / float(rgb_img.width)

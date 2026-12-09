@@ -12,7 +12,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user, normalize_role, require_permission
+from app.core.security import (
+    get_current_user,
+    normalize_role,
+    require_permission,
+    user_has_permission,
+)
+from app.core.utils import compute_face_similarity, validate_safe_remote_url
 from app.database.session import get_db
 from app.integrations.ai_service_client import ai_client
 from app.models.audit import AuditLog
@@ -29,8 +35,10 @@ DEFAULT_SIMILARITY_THRESHOLD = 0.60
 # - Vector 512D (ArcFace): ngưỡng 0.72 (cùng 1 người thường >= 0.65-0.95, khác người < 0.35).
 # - Vector 128D (MediaPipe geometric): ngưỡng chặt 0.90 (dist <= 0.225) để tránh chặn nhầm người khác.
 DUPLICATE_SIMILARITY_THRESHOLD_512D = 0.72
+DUPLICATE_SIMILARITY_THRESHOLD_SFACE = 0.50
+DUPLICATE_SIMILARITY_THRESHOLD_GEOM_V2 = 0.96
 DUPLICATE_SIMILARITY_THRESHOLD_128D = 0.90
-VECTOR_DIMENSION_BOUNDARY = 256   # >= 256 → deep embedding (512D); < 256 → landmark (128D)
+VECTOR_DIMENSION_BOUNDARY = 256   # >= 256 -> deep embedding (512D); < 256 -> 128D (SFace or geometric)
 
 MINIMUM_VECTOR_LENGTH = 16
 MINIMUM_QUALITY_SCORE = 0.50
@@ -81,6 +89,7 @@ class EnrollFaceRequest(BaseModel):
     image_base64: Optional[str] = None
     pose_images_base64: Optional[List[str]] = None
     pose_vectors: Optional[List[List[float]]] = None
+    vector_algo: Optional[str] = None
     registered_by: Optional[str] = "Admin"
     notes: Optional[str] = None
     overwrite: Optional[bool] = False
@@ -101,81 +110,12 @@ class CameraCheckRequest(BaseModel):
 # Biometric Math & Similarity Functions
 # ---------------------------------------------------------------------------
 def _is_deep_embedding(vec: List[float]) -> bool:
-    """Detect whether a face vector is a deep embedding (512D) or geometric landmark (128D).
-
-    Deep ResNet/ArcFace 512D embeddings are zero-centered unit vectors (many negative values),
-    while dlib 128D geometric landmark ratio vectors are strictly non-negative.
-    We use vector dimension as the primary discriminator (>= VECTOR_DIMENSION_BOUNDARY),
-    falling back to sign analysis to avoid false positives from the old mean-even heuristic.
-
-    Args:
-        vec (List[float]): Feature vector to classify.
-
-    Returns:
-        bool: True if deep embedding (cosine similarity should be used), False if geometric.
-    """
-    if len(vec) >= VECTOR_DIMENSION_BOUNDARY:
-        return True
+    """Detect whether a face vector is a deep embedding (512D) or geometric landmark (128D)."""
     return len(vec) >= VECTOR_DIMENSION_BOUNDARY
 
 
-def compute_face_similarity(vec_a: List[float], vec_b: List[float]) -> float:
-    """Compute biometric similarity between two face feature vectors.
-
-    Dispatches to the correct algorithm based on vector type:
-    - 512D ResNet / ArcFace deep embeddings → cosine similarity.
-    - 128D dlib geometric landmark vectors → normalized Euclidean distance mapping.
-
-    Using dimension-based dispatch (instead of mean-value heuristic) prevents false
-    duplicate positives when both 512D vectors happen to have positive mean values.
-
-    Args:
-        vec_a (List[float]): First feature vector.
-        vec_b (List[float]): Second feature vector.
-
-    Returns:
-        float: Similarity score between 0.0 and 1.0.
-    """
-    if not vec_a or not vec_b:
-        return 0.0
-
-    min_len = min(len(vec_a), len(vec_b))
-    if min_len == 0:
-        return 0.0
-
-    deep_a = _is_deep_embedding(vec_a)
-    deep_b = _is_deep_embedding(vec_b)
-
-    # Incompatible vector types → cannot compare meaningfully
-    if deep_a != deep_b:
-        return 0.0
-
-    if deep_a:
-        # Cosine similarity for 512D unit embeddings
-        dot = sum(vec_a[i] * vec_b[i] for i in range(min_len))
-        norm_a = math.sqrt(sum(vec_a[i] * vec_a[i] for i in range(min_len)))
-        norm_b = math.sqrt(sum(vec_b[i] * vec_b[i] for i in range(min_len)))
-        if norm_a == 0.0 or norm_b == 0.0:
-            return 0.0
-        return max(0.0, min(1.0, dot / (norm_a * norm_b)))
-
-    # Normalized Euclidean distance for 128D geometric landmark vectors
-    # Calibrated to match recognition.py:
-    #   dist <= 0.45 -> [0.80, 1.00]
-    #   0.45 < dist <= 0.75 -> [0.50, 0.80)
-    #   dist > 0.75 -> [0.00, 0.50)
-    dist = math.sqrt(sum((vec_a[i] - vec_b[i]) ** 2 for i in range(min_len)))
-    if dist <= 0.45:
-        sim = 1.0 - (dist / 0.45) * 0.20
-    elif dist <= 0.75:
-        sim = 0.80 - ((dist - 0.45) / 0.30) * 0.30
-    else:
-        sim = max(0.0, 0.50 - ((dist - 0.75) / 0.75) * 0.50)
-    return round(sim, 4)
-
-
 def compute_cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
-    """Backward-compatible alias pointing to compute_face_similarity."""
+    """Backward-compatible alias pointing to shared compute_face_similarity."""
     return compute_face_similarity(vec_a, vec_b)
 
 
@@ -210,8 +150,8 @@ def _validate_precheck_employee(employee_id: Optional[str], db: Session) -> Dict
             "message": "Định dạng mã nhân viên không hợp lệ",
         }
 
-    # 3. Existence check in Database
-    user = db.query(User).filter(User.employee_id == clean_id).first()
+    # 3. Existence check in Database (exclude soft-deleted accounts)
+    user = db.query(User).filter(User.employee_id == clean_id, User.is_deleted == False).first()
     if not user:
         return {
             "valid": False,
@@ -285,23 +225,17 @@ def _check_duplicate_face_vector(
     target_vector: List[float],
     current_employee_id: str,
     db: Session,
+    target_algo: str = "auto",
 ) -> None:
-    """Ensure biometric vector is not duplicate of an existing active user.
-
-    Applies a stricter similarity threshold for 512D deep embeddings (0.85) versus
-    128D geometric landmark vectors (0.72), preventing false duplicate flags when
-    two genuinely different high-dimensional ResNet vectors share similar cosine angles.
-
-    Args:
-        target_vector (List[float]): Incoming face vector.
-        current_employee_id (str): ID of the employee undergoing enrollment.
-        db (Session): Database session.
-
-    Raises:
-        HTTPException: 409 status code if similarity exceeds the applicable duplicate threshold.
-    """
-    is_deep = _is_deep_embedding(target_vector)
-    dup_threshold = DUPLICATE_SIMILARITY_THRESHOLD_512D if is_deep else DUPLICATE_SIMILARITY_THRESHOLD_128D
+    """Ensure biometric vector is not duplicate of an existing active user in matching vector space."""
+    if target_algo == "sface_128d":
+        dup_threshold = DUPLICATE_SIMILARITY_THRESHOLD_SFACE
+    elif target_algo == "arcface_512d" or (target_algo == "auto" and _is_deep_embedding(target_vector)):
+        dup_threshold = DUPLICATE_SIMILARITY_THRESHOLD_512D
+    elif target_algo == "geom_v2_128d":
+        dup_threshold = DUPLICATE_SIMILARITY_THRESHOLD_GEOM_V2
+    else:
+        dup_threshold = DUPLICATE_SIMILARITY_THRESHOLD_128D
 
     other_profiles = db.query(FaceProfile).filter(
         FaceProfile.employee_id != current_employee_id,
@@ -309,11 +243,20 @@ def _check_duplicate_face_vector(
     ).all()
 
     for prof in other_profiles:
+        prof_algo = prof.get_algorithm() if hasattr(prof, "get_algorithm") else "auto"
         other_vec = prof.get_encoding_vector()
-        if not other_vec:
+        # If target is geometric v2/legacy and profile is deep CNN, compare against stored secondary geom vector
+        if target_algo in ("geom_v2_128d", "legacy_128d") and prof_algo in ("sface_128d", "arcface_512d"):
+            g_vec, _, g_algo = prof.get_geom_vector() if hasattr(prof, "get_geom_vector") else (None, [], None)
+            if g_vec and (g_algo == target_algo or target_algo == "auto"):
+                other_vec = g_vec
+                prof_algo = g_algo or prof_algo
+            else:
+                continue
+        elif not other_vec:
             continue
 
-        sim = compute_face_similarity(target_vector, other_vec)
+        sim = compute_face_similarity(target_vector, other_vec, algo_a=target_algo, algo_b=prof_algo)
         if sim >= dup_threshold:
             other_user = db.query(User).filter(
                 (User.id == prof.user_id) | (User.employee_id == prof.employee_id),
@@ -362,22 +305,27 @@ def _format_face_profile_response(profile: FaceProfile, user: Optional[User]) ->
 # ---------------------------------------------------------------------------
 # Router Endpoints
 # ---------------------------------------------------------------------------
+def _assert_face_read_access(current_user: User, target_employee_id: Optional[str]) -> None:
+    """Allow ADMIN/SECURITY (`faces:view`) or self-service lookup of own employee_id."""
+    if user_has_permission(current_user, "faces:view"):
+        return
+    clean_target = (target_employee_id or "").strip()
+    if clean_target and current_user.employee_id == clean_target:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Bạn không có quyền xem dữ liệu sinh trắc học của nhân viên khác.",
+    )
+
+
 @router.get("/pre-check")
 def pre_check_enrollment_query(
     employee_id: Optional[str] = Query(None, description="Employee ID to pre-check"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Pre-check employee eligibility via query parameter.
-
-    Args:
-        employee_id (Optional[str]): Employee identifier query.
-        current_user (User): Authenticated user session.
-        db (Session): Database session.
-
-    Returns:
-        Any: Validation result dictionary.
-    """
+    """Pre-check employee eligibility via query parameter."""
+    _assert_face_read_access(current_user, employee_id)
     return _validate_precheck_employee(employee_id, db)
 
 
@@ -387,16 +335,8 @@ def pre_check_enrollment(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Pre-check employee eligibility before initiating face enrollment capture.
-
-    Args:
-        employee_id (str): Employee ID path parameter.
-        current_user (User): Authenticated user session.
-        db (Session): Database session.
-
-    Returns:
-        Any: Validation status dictionary.
-    """
+    """Pre-check employee eligibility before initiating face enrollment capture."""
+    _assert_face_read_access(current_user, employee_id)
     return _validate_precheck_employee(employee_id, db)
 
 
@@ -465,29 +405,38 @@ def verify_camera_feed(
 @router.get("", response_model=List[FaceProfileOut])
 def list_face_profiles(
     status: Optional[str] = Query(None, description="Filter by status (ACTIVE, PENDING, FAILED)"),
-    current_user: User = Depends(get_current_user),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(500, ge=1, le=1000),
+    current_user: User = Depends(require_permission("faces:view")),
     db: Session = Depends(get_db),
 ) -> Any:
-    """List all registered face profiles with user association.
-
-    Args:
-        status (Optional[str]): Profile status filter.
-        current_user (User): Authenticated user session.
-        db (Session): Database session.
-
-    Returns:
-        List[FaceProfileOut]: List of registered face profiles.
-    """
+    """List registered face profiles with bulk user lookup (no N+1)."""
     query = db.query(FaceProfile)
     if status:
         query = query.filter(FaceProfile.status == status)
 
-    profiles = query.order_by(FaceProfile.created_at.desc()).all()
+    profiles = query.order_by(FaceProfile.created_at.desc()).offset(skip).limit(limit).all()
+    if not profiles:
+        return []
+
+    user_ids = {p.user_id for p in profiles if p.user_id}
+    emp_ids = {p.employee_id for p in profiles if p.employee_id}
+    matched_users = (
+        db.query(User)
+        .filter(
+            User.is_deleted == False,
+            (User.id.in_(user_ids)) | (User.employee_id.in_(emp_ids)),
+        )
+        .all()
+    )
+    users_by_id = {u.id: u for u in matched_users}
+    users_by_emp = {u.employee_id: u for u in matched_users if u.employee_id}
+
     results = []
     for profile in profiles:
-        user = db.query(User).filter(
-            (User.id == profile.user_id) | (User.employee_id == profile.employee_id)
-        ).first()
+        user = users_by_id.get(profile.user_id) or users_by_emp.get(profile.employee_id)
+        if not user:
+            continue
         results.append(_format_face_profile_response(profile, user))
 
     return results
@@ -499,19 +448,9 @@ def get_face_profile(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Retrieve detailed face biometric profile including encoding vector and photo URL.
+    """Retrieve detailed face biometric profile; raw encoding vector is restricted to ADMIN."""
+    _assert_face_read_access(current_user, employee_id)
 
-    Args:
-        employee_id (str): Target employee ID.
-        current_user (User): Authenticated user session.
-        db (Session): Database session.
-
-    Returns:
-        FaceProfileDetailOut: Detailed face biometric record.
-
-    Raises:
-        HTTPException: 404 status code if profile not found.
-    """
     profile = db.query(FaceProfile).filter(FaceProfile.employee_id == employee_id).first()
     if not profile:
         raise HTTPException(
@@ -520,22 +459,32 @@ def get_face_profile(
         )
 
     user = db.query(User).filter(
-        (User.id == profile.user_id) | (User.employee_id == profile.employee_id)
+        (User.id == profile.user_id) | (User.employee_id == profile.employee_id),
+        User.is_deleted == False,
     ).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Nhân viên '{employee_id}' không tồn tại hoặc đã bị xóa",
+        )
     vector = profile.get_encoding_vector()
+    pose_vecs = profile.get_pose_vectors() if hasattr(profile, "get_pose_vectors") else [vector]
+    is_admin = bool(getattr(current_user, "is_superuser", False) or normalize_role(current_user.role) == "ADMIN")
 
     return FaceProfileDetailOut(
         id=profile.id,
         employee_id=profile.employee_id,
-        user_name=user.full_name if user else None,
-        department=user.department if user else None,
+        user_name=user.full_name,
+        department=user.department,
         status=profile.status,
         quality_score=profile.quality_score,
         samples_count=profile.samples_count or 1,
         has_vector=bool(vector and len(vector) > 0),
+        vector_dim=len(vector) if vector else 0,
+        poses_count=len(pose_vecs) if pose_vecs else 1,
         registered_at=profile.registered_at,
         master_photo_url=profile.master_photo_url,
-        encoding_vector=vector,
+        encoding_vector=vector if is_admin else None,
     )
 
 
@@ -584,7 +533,7 @@ async def enroll_face_profile(
         )
 
     # Step 2: Employee existence & status
-    user = db.query(User).filter(User.employee_id == clean_id).first()
+    user = db.query(User).filter(User.employee_id == clean_id, User.is_deleted == False).first()
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -629,41 +578,52 @@ async def enroll_face_profile(
             detail="Độ phân giải hình ảnh camera không hợp lệ",
         )
 
-    # Step 5.5: Enterprise Multi-Pose 512D ArcFace extraction (centroid + pose gallery)
-    effective_vector = list(payload.encoding_vector)
-    extracted_pose_vectors: Optional[List[List[float]]] = (
+    # Step 5.5: Enterprise Multi-Pose Deep CNN extraction (ArcFace 512D or OpenCV SFace 128D) + parallel GeoV2
+    client_geom_vector = list(payload.encoding_vector)
+    client_geom_poses = (
         payload.pose_vectors if payload.pose_vectors and len(payload.pose_vectors) > 0 else None
     )
+    client_geom_algo = payload.vector_algo or (
+        "arcface_512d" if len(client_geom_vector) >= VECTOR_DIMENSION_BOUNDARY else "legacy_128d"
+    )
+
+    effective_vector = client_geom_vector
+    extracted_pose_vectors: Optional[List[List[float]]] = client_geom_poses
+    effective_algo = client_geom_algo
 
     pose_imgs = [p for p in (payload.pose_images_base64 or []) if p and (p.startswith("data:image") or len(p) > 200)]
     if pose_imgs:
         deep_poses: List[List[float]] = []
+        detected_model: Optional[str] = None
         for idx, pose_img in enumerate(pose_imgs[:5]):
             try:
                 ai_res = await ai_client.run_pipeline(pose_img, check_liveness=False, min_det_score=0.50)
                 if ai_res and ai_res.get("face_detected"):
                     emb = ai_res.get("embedding")
-                    if isinstance(emb, list) and len(emb) == 512:
+                    if isinstance(emb, list) and len(emb) in (128, 512):
+                        model_tag = str(ai_res.get("model") or ("arcface_512d" if len(emb) >= 256 else "sface_128d"))
+                        consistency_thresh = 0.30 if len(emb) == 128 else 0.35
                         if deep_poses:
-                            # Same-person consistency check across angles
-                            if compute_face_similarity(deep_poses[0], emb) < 0.35:
+                            if compute_face_similarity(deep_poses[0], emb, algo_a=model_tag, algo_b=model_tag) < consistency_thresh:
                                 raise HTTPException(
                                     status_code=status.HTTP_400_BAD_REQUEST,
                                     detail=f"Góc mặt thứ {idx + 1} không khớp với khuôn mặt chính diện. Vui lòng chỉ 1 người quét đủ 5 góc.",
                                 )
                         deep_poses.append(emb)
+                        detected_model = model_tag
             except HTTPException:
                 raise
             except Exception:
                 pass
         if deep_poses:
-            dim = 512
+            dim = len(deep_poses[0])
             centroid = [sum(p[i] for p in deep_poses) / len(deep_poses) for i in range(dim)]
             c_norm = math.sqrt(sum(x * x for x in centroid)) or 1.0
             effective_vector = [round(x / c_norm, 6) for x in centroid]
             extracted_pose_vectors = deep_poses
+            effective_algo = detected_model or ("arcface_512d" if dim >= 256 else "sface_128d")
 
-    if len(effective_vector) < 256:
+    if effective_algo not in ("sface_128d", "arcface_512d"):
         source_photo = payload.image_base64 or payload.master_photo_url
         if source_photo:
             try:
@@ -671,26 +631,30 @@ async def enroll_face_profile(
                 if source_photo.startswith("http://") or source_photo.startswith("https://"):
                     import base64
                     import httpx
-                    async with httpx.AsyncClient(timeout=8.0) as client:
-                        resp = await client.get(source_photo)
-                        if resp.status_code == 200 and resp.content:
+                    safe_url = validate_safe_remote_url(source_photo)
+                    async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+                        resp = await client.get(safe_url)
+                        if resp.status_code == 200 and resp.content and len(resp.content) <= 5 * 1024 * 1024:
                             b64_img = "data:image/jpeg;base64," + base64.b64encode(resp.content).decode("utf-8")
                 if b64_img.startswith("data:image") or len(b64_img) > 200:
                     ai_res = await ai_client.run_pipeline(b64_img, check_liveness=False)
                     if ai_res and ai_res.get("face_detected"):
                         emb = ai_res.get("embedding")
-                        if isinstance(emb, list) and len(emb) == 512:
+                        if isinstance(emb, list) and len(emb) in (128, 512):
                             effective_vector = emb
                             extracted_pose_vectors = [emb]
+                            effective_algo = str(ai_res.get("model") or ("arcface_512d" if len(emb) >= 256 else "sface_128d"))
             except Exception:
                 pass
 
-    # Step 6: Duplicate identity prevention
-    _check_duplicate_face_vector(effective_vector, clean_id, db)
+    # Step 6: Duplicate identity prevention (matched within same biometric vector space)
+    _check_duplicate_face_vector(effective_vector, clean_id, db, target_algo=effective_algo)
 
     # Step 7: Upsert profile record
     profile = db.query(FaceProfile).filter(FaceProfile.employee_id == clean_id).first()
     now_utc = datetime.now(timezone.utc)
+    store_geom_v = client_geom_vector if effective_algo in ("sface_128d", "arcface_512d") else None
+    store_geom_p = client_geom_poses if effective_algo in ("sface_128d", "arcface_512d") else None
 
     if not profile:
         profile = FaceProfile(
@@ -704,10 +668,24 @@ async def enroll_face_profile(
             notes=payload.notes,
             registered_at=now_utc,
         )
-        profile.set_encoding_vector(effective_vector, pose_vectors=extracted_pose_vectors)
+        profile.set_encoding_vector(
+            effective_vector,
+            pose_vectors=extracted_pose_vectors,
+            algo=effective_algo,
+            geom_vector=store_geom_v,
+            geom_poses=store_geom_p,
+            geom_algo=client_geom_algo if store_geom_v else None,
+        )
         db.add(profile)
     else:
-        profile.set_encoding_vector(effective_vector, pose_vectors=extracted_pose_vectors)
+        profile.set_encoding_vector(
+            effective_vector,
+            pose_vectors=extracted_pose_vectors,
+            algo=effective_algo,
+            geom_vector=store_geom_v,
+            geom_poses=store_geom_p,
+            geom_algo=client_geom_algo if store_geom_v else None,
+        )
         profile.status = "ACTIVE"
         profile.quality_score = payload.quality_score or profile.quality_score
         profile.samples_count = (profile.samples_count or 0) + (payload.samples_count or DEFAULT_SAMPLE_COUNT)
@@ -773,6 +751,8 @@ async def enroll_face_profile(
         quality_score=profile.quality_score,
         samples_count=profile.samples_count,
         has_vector=True,
+        vector_dim=len(effective_vector),
+        poses_count=len(extracted_pose_vectors or [effective_vector]),
         registered_at=profile.registered_at,
     )
 
@@ -782,17 +762,17 @@ async def upgrade_legacy_face_embeddings(
     current_user: User = Depends(require_permission("faces:enroll")),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Upgrade all ACTIVE legacy 128D face profiles with stored photos to 512D ArcFace."""
+    """Upgrade ACTIVE legacy/geom profiles with stored photos to Deep CNN (SFace 128D / ArcFace 512D)."""
     profiles = db.query(FaceProfile).filter(FaceProfile.status == "ACTIVE").all()
     upgraded = 0
-    already_512d = 0
+    already_deep = 0
     no_photo = 0
     failed = 0
 
     for prof in profiles:
-        vec = prof.get_encoding_vector()
-        if vec and len(vec) >= 256:
-            already_512d += 1
+        algo = prof.get_algorithm() if hasattr(prof, "get_algorithm") else "legacy_128d"
+        if algo in ("sface_128d", "arcface_512d"):
+            already_deep += 1
             continue
         photo = prof.master_photo_url or ""
         if not (photo.startswith("data:image") or len(photo) > 200):
@@ -801,8 +781,18 @@ async def upgrade_legacy_face_embeddings(
         try:
             ai_res = await ai_client.run_pipeline(photo, check_liveness=False)
             emb = ai_res.get("embedding") if ai_res and ai_res.get("face_detected") else None
-            if isinstance(emb, list) and len(emb) == 512:
-                prof.set_encoding_vector(emb)
+            if isinstance(emb, list) and len(emb) in (128, 512):
+                new_algo = str(ai_res.get("model") or ("arcface_512d" if len(emb) >= 256 else "sface_128d"))
+                old_vec = prof.get_encoding_vector()
+                old_poses = prof.get_pose_vectors() if hasattr(prof, "get_pose_vectors") else []
+                prof.set_encoding_vector(
+                    emb,
+                    pose_vectors=[emb],
+                    algo=new_algo,
+                    geom_vector=old_vec,
+                    geom_poses=old_poses,
+                    geom_algo=algo,
+                )
                 upgraded += 1
             else:
                 failed += 1
@@ -815,7 +805,7 @@ async def upgrade_legacy_face_embeddings(
     return {
         "success": True,
         "upgraded": upgraded,
-        "already_512d": already_512d,
+        "already_deep": already_deep,
         "no_photo": no_photo,
         "failed": failed,
         "total": len(profiles),

@@ -39,8 +39,9 @@ class Settings(BaseSettings):
     EMBEDDING_DIMENSION: int = 512
     BATCH_SIZE: int = 16
 
-    # CORS
-    ALLOWED_ORIGINS: List[str] = ["http://localhost:3000", "http://localhost:8000"]
+    # Security & CORS
+    INTERNAL_SERVICE_KEY: str = "facegate-internal-secret-key"
+    ALLOWED_ORIGINS: List[str] = ["http://localhost:8000", "http://127.0.0.1:8000", "http://backend:8000"]
 
     class Config:
         env_file = ".env"

@@ -1,10 +1,23 @@
-from fastapi import FastAPI
+import hmac
+from typing import Optional
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from app.api import detection, recognition, embedding, health
 from app.core.config import settings
 from app.core.logging import setup_logging
 
 setup_logging()
+
+
+def verify_internal_service_key(x_internal_service_key: Optional[str] = Header(default=None)) -> None:
+    expected = settings.INTERNAL_SERVICE_KEY or ""
+    if (
+        not x_internal_service_key
+        or not expected
+        or not hmac.compare_digest(x_internal_service_key.encode("utf-8"), expected.encode("utf-8"))
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid or missing internal service key")
+
 
 app = FastAPI(
     title="FaceGate AI Service",
@@ -14,15 +27,15 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Internal-Service-Key"],
 )
 
 app.include_router(health.router, tags=["Health"])
-app.include_router(detection.router, prefix="/detection", tags=["Detection"])
-app.include_router(recognition.router, prefix="/recognition", tags=["Recognition"])
-app.include_router(embedding.router, prefix="/embedding", tags=["Embedding"])
+app.include_router(detection.router, prefix="/detection", tags=["Detection"], dependencies=[Depends(verify_internal_service_key)])
+app.include_router(recognition.router, prefix="/recognition", tags=["Recognition"], dependencies=[Depends(verify_internal_service_key)])
+app.include_router(embedding.router, prefix="/embedding", tags=["Embedding"], dependencies=[Depends(verify_internal_service_key)])
 
 
 @app.on_event("startup")

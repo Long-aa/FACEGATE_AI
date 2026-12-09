@@ -112,8 +112,14 @@ export default function RecognitionPage() {
   const [livenessCheck, setLivenessCheck] = useState(true);
 
   // Door relay state & doors from DB
-  const [doors, setDoors] = useState<any[]>([]);
-  const [activeDoor, setActiveDoor] = useState<any>(null);
+  interface RecognitionDoorDto {
+    id: string;
+    name: string;
+    door_code?: string;
+    lock_status?: string;
+  }
+  const [doors, setDoors] = useState<RecognitionDoorDto[]>([]);
+  const [activeDoor, setActiveDoor] = useState<RecognitionDoorDto | null>(null);
   const [doorOpen, setDoorOpen] = useState(false);
   const [doorSeconds, setDoorSeconds] = useState(0);
   const [holdOpen, setHoldOpen] = useState(false);
@@ -174,7 +180,18 @@ export default function RecognitionPage() {
       // Fetch cameras
       const camData = await api.cameras.list();
       if (Array.isArray(camData) && camData.length > 0) {
-        const mappedCams: CameraChannel[] = camData.map((c: any) => ({
+        interface RawCameraDto {
+          id: string;
+          camera_code?: string;
+          name: string;
+          location?: string;
+          rtsp_url?: string;
+          ip_address?: string;
+          status?: string;
+          resolution?: string;
+          fps?: number;
+        }
+        const mappedCams: CameraChannel[] = (camData as RawCameraDto[]).map((c) => ({
           id: c.id,
           code: c.camera_code || c.name.toUpperCase().slice(0, 8),
           name: c.name,
@@ -192,8 +209,9 @@ export default function RecognitionPage() {
       // Fetch doors
       const doorData = await api.doors.list();
       if (Array.isArray(doorData) && doorData.length > 0) {
-        setDoors(doorData);
-        const mainDoor = doorData.find((d: any) => d.name?.includes("chính") || d.door_code?.includes("D-001")) || doorData[0];
+        const typedDoors = doorData as RecognitionDoorDto[];
+        setDoors(typedDoors);
+        const mainDoor = typedDoors.find((d) => d.name?.includes("chính") || d.door_code?.includes("D-001")) || typedDoors[0];
         setActiveDoor(mainDoor);
         setDoorOpen(mainDoor.lock_status === "Unlocked");
       }
@@ -220,7 +238,19 @@ export default function RecognitionPage() {
       // Fetch real recognition logs from PostgreSQL
       const logRes = await api.recognition.getLogs(15);
       if (Array.isArray(logRes) && logRes.length > 0) {
-        const mappedLogs: LogEntry[] = logRes.map((item: any) => ({
+        interface RawRecognitionLogDto {
+          id: string;
+          photo_url?: string;
+          name?: string;
+          code?: string;
+          dept?: string;
+          time?: string;
+          location?: string;
+          confidence?: number;
+          status?: string;
+          isUnknown?: boolean;
+        }
+        const mappedLogs: LogEntry[] = (logRes as RawRecognitionLogDto[]).map((item) => ({
           id: item.id,
           photoUrl: item.photo_url || "",
           name: item.name || "Người không xác định (Unknown)",
@@ -265,7 +295,13 @@ export default function RecognitionPage() {
   }, [liveVerification]);
 
   useEffect(() => {
-    fetchData();
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) void fetchData();
+    });
+    return () => {
+      active = false;
+    };
   }, [fetchData]);
 
   // 4. WebSocket real-time synchronization
@@ -276,14 +312,14 @@ export default function RecognitionPage() {
           const d = event.data;
           const isGranted = d.result === "GRANTED";
           const newEntry: LogEntry = {
-            id: d.log_id || String(Date.now()),
+            id: String(d.log_id || Date.now()),
             photoUrl: "",
-            name: d.user_name,
-            code: d.employee_id || (d.result === "UNKNOWN" ? "UNKNOWN" : "--"),
-            dept: d.department || "Khách",
-            time: d.time,
-            location: `${d.camera_name} • ${d.door_name}`,
-            confidence: d.confidence,
+            name: String(d.user_name || "Người lạ"),
+            code: String(d.employee_id || (d.result === "UNKNOWN" ? "UNKNOWN" : "--")),
+            dept: String(d.department || "Khách"),
+            time: String(d.time || "--:--:--"),
+            location: `${d.camera_name || "Camera"} • ${d.door_name || "Cửa chính"}`,
+            confidence: Number(d.confidence || 0),
             status: isGranted ? "GRANTED" : "DENIED",
             isUnknown: d.result === "UNKNOWN",
           };
@@ -293,9 +329,9 @@ export default function RecognitionPage() {
           setEvents((prev) => [
             {
               id: `ev-${Date.now()}`,
-              name: d.user_name,
-              time: d.time,
-              desc: isGranted ? `Cấp quyền mở cửa tự động • ${d.confidence.toFixed(1)}%` : `Từ chối truy cập: ${d.message}`,
+              name: String(d.user_name || "Người lạ"),
+              time: String(d.time || "--:--:--"),
+              desc: isGranted ? `Cấp quyền mở cửa tự động • ${Number(d.confidence || 0).toFixed(1)}%` : `Từ chối truy cập: ${String(d.message || "")}`,
               status: isGranted ? "granted" : "denied",
             },
             ...prev.slice(0, 4),
@@ -304,7 +340,7 @@ export default function RecognitionPage() {
           // Update door state
           if (d.door_unlocked) {
             setDoorOpen(true);
-            setDoorSeconds(d.auto_lock_seconds || 10);
+            setDoorSeconds(Number(d.auto_lock_seconds || 10));
           } else {
             setDoorOpen(false);
             if (d.result === "UNKNOWN") {
@@ -390,7 +426,7 @@ export default function RecognitionPage() {
         }
       }
       toast.success("Đã kết nối Webcam AI thành công! Bắt đầu nhận diện thời gian thực.", "CAMERA ONLINE");
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Cannot access webcam:", err);
       setCameraError("Không thể truy cập camera. Cửa tiếp tục khóa (Fail-Safe).");
       setPipelineState("CAMERA_ERROR");
@@ -608,9 +644,9 @@ export default function RecognitionPage() {
         toast.warning(res.message || `Không khớp nhân viên (${res.result})`, "CẢNH BÁO NHẬN DIỆN");
       }
       await fetchData();
-    } catch (err: any) {
+    } catch (err: unknown) {
       soundEngine.play("DENIED");
-      toast.error(err?.message || "Lỗi khi nhận diện từ ảnh tải lên", "LỖI NHẬN DIỆN ẢNH");
+      toast.error(err instanceof Error ? err.message : "Lỗi khi nhận diện từ ảnh tải lên", "LỖI NHẬN DIỆN ẢNH");
     } finally {
       setIsScanning(false);
     }
@@ -2285,7 +2321,7 @@ export default function RecognitionPage() {
               </button>
               <a
                 href={snapshotModalUrl}
-                download={`facegate_recognition_${Date.now()}.jpg`}
+                download="facegate_recognition_snapshot.jpg"
                 style={{
                   padding: "7px 16px",
                   background: "linear-gradient(135deg, #00D4AA 0%, #0284C7 100%)",

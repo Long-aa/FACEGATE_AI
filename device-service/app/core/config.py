@@ -10,6 +10,7 @@ class DeviceSettings(BaseSettings):
 
     BACKEND_URL: str = "http://localhost:8000"
     INTERNAL_SERVICE_KEY: str = "facegate-internal-secret-key"
+    ALLOWED_ORIGINS: list[str] = ["http://localhost:8000", "http://127.0.0.1:8000", "http://backend:8000"]
 
     MQTT_BROKER_HOST: Optional[str] = None
     MQTT_BROKER_PORT: int = 1883

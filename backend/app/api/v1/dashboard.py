@@ -6,11 +6,12 @@ and multi-range access analytics directly from the PostgreSQL database.
 """
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, List, Optional, Tuple
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.security import require_permission
+from app.core.utils import VIETNAM_TIMEZONE
 from app.database.session import get_db
 from app.models.access_log import AccessLog
 from app.models.alert import Alert
@@ -104,13 +105,19 @@ def _resolve_analytics_date_range(
     if start_date or end_date:
         try:
             s_date = datetime.strptime(start_date, "%Y-%m-%d").date() if start_date else now_vn.date()
-        except ValueError:
-            s_date = now_vn.date()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Định dạng start_date '{start_date}' không hợp lệ (YYYY-MM-DD).",
+            ) from exc
 
         try:
             e_date = datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else s_date
-        except ValueError:
-            e_date = s_date
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Định dạng end_date '{end_date}' không hợp lệ (YYYY-MM-DD).",
+            ) from exc
     else:
         # Case 2: Preset ranges
         if range_type == "7days":
@@ -287,8 +294,8 @@ def get_dashboard_stats(
     Returns:
         DashboardStatsOut: Comprehensive system dashboard metrics.
     """
-    now = datetime.now(timezone.utc)
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    now_vn = datetime.now(VIETNAM_TIMEZONE)
+    today_start = now_vn.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
 
     # Step 1: Active user metrics
     total_users = db.query(User).filter(User.is_deleted == False).count()

@@ -7,12 +7,14 @@ import { useRouter } from "next/navigation";
 import { api } from "@/lib/api";
 import { toast } from "@/components/ui/ToastNotification";
 import {
+  averageNormalizedVectors,
   getFaceLandmarker,
   computeEyeAspectRatio,
   compute3DDepthRelief,
   extractGeometricFaceVector,
+  GEOMETRIC_VECTOR_ALGO,
 } from "@/lib/recognitionPipeline";
-import type { FaceLandmarker } from "@mediapipe/tasks-vision";
+import type { FaceLandmarker, NormalizedLandmark } from "@mediapipe/tasks-vision";
 
 interface PendingUser {
   id?: string;
@@ -30,8 +32,8 @@ interface PendingUser {
 
 const DOOR_CONTROLLERS = [
   { name: "Cửa chính Lobby – Tầng 1", ip: "192.168.1.101", proto: "TCP/IP Push", latency: "2ms" },
-  { name: "Phòng Server Kỹ thuật",     ip: "192.168.1.103", proto: "TCP/IP Push", latency: "4ms" },
-  { name: "Cửa phân tầng Thang máy",  ip: "192.168.1.105", proto: "TCP/IP Push", latency: "3ms" },
+  { name: "Phòng Server Kỹ thuật", ip: "192.168.1.103", proto: "TCP/IP Push", latency: "4ms" },
+  { name: "Cửa phân tầng Thang máy", ip: "192.168.1.105", proto: "TCP/IP Push", latency: "3ms" },
 ];
 
 // 5 pose models according to biometric standards (5 mẫu chính xác)
@@ -152,10 +154,12 @@ export default function EnrollPage() {
   // Accumulate real 128-D face vectors from landmarks (đồng bộ với FaceEnrollModal /users)
   const capturedVectorRef = useRef<number[] | null>(null);
   // Last valid landmarks for final vector extraction
-  const lastLandmarksRef = useRef<Array<{ x: number; y: number; z: number }> | null>(null);
+  const lastLandmarksRef = useRef<NormalizedLandmark[] | null>(null);
   // Specifically retain the 0° straight frontal vector & landmarks for optimal recognition
   const frontalVectorRef = useRef<number[] | null>(null);
-  const frontalLandmarksRef = useRef<Array<{ x: number; y: number; z: number }> | null>(null);
+  const frontalLandmarksRef = useRef<NormalizedLandmark[] | null>(null);
+  const poseFrameVectorsRef = useRef<number[][][]>([[], [], [], [], []]);
+  const posePhotosRef = useRef<string[]>([]);
 
   // Synchronize total frames
   const totalFrames = poseCounts.reduce((sum, n) => sum + n, 0);
@@ -173,9 +177,9 @@ export default function EnrollPage() {
           setModelReady(true);
           setModelLoadingText("AI Model MediaPipe: Sẵn sàng");
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (isMounted) {
-          setModelLoadingText("Lỗi nạp Model AI: " + (err?.message || ""));
+          setModelLoadingText("Lỗi nạp Model AI: " + (err instanceof Error ? err.message : ""));
         }
       }
     })();
@@ -221,10 +225,10 @@ export default function EnrollPage() {
 
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
-          await videoRef.current.play().catch(() => {});
+          await videoRef.current.play().catch(() => { });
         }
-      } catch (err: any) {
-        setCamError("Không thể kết nối camera: " + (err?.message || ""));
+      } catch (err: unknown) {
+        setCamError("Không thể kết nối camera: " + (err instanceof Error ? err.message : ""));
       }
     },
     [handleCamDisconnect]
@@ -232,18 +236,22 @@ export default function EnrollPage() {
 
   // Load pendingUser on mount
   useEffect(() => {
-    const raw = typeof window !== "undefined" ? sessionStorage.getItem("pendingUser") : null;
-    let loadedUser: PendingUser | null = null;
-    if (raw) {
-      try {
-        loadedUser = JSON.parse(raw);
-        setUser(loadedUser);
-      } catch {}
-    }
-
-    startCam(loadedUser?.selectedCameraId);
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      const raw = typeof window !== "undefined" ? sessionStorage.getItem("pendingUser") : null;
+      let loadedUser: PendingUser | null = null;
+      if (raw) {
+        try {
+          loadedUser = JSON.parse(raw);
+          setUser(loadedUser);
+        } catch { }
+      }
+      void startCam(loadedUser?.selectedCameraId);
+    });
 
     return () => {
+      active = false;
       if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
       if (elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
@@ -286,7 +294,7 @@ export default function EnrollPage() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
       const timestampMs = performance.now();
-      let results: any = null;
+      let results: import("@mediapipe/tasks-vision").FaceLandmarkerResult | null = null;
       try {
         if (video.currentTime !== lastVideoTimeRef.current) {
           lastVideoTimeRef.current = video.currentTime;
@@ -442,9 +450,8 @@ export default function EnrollPage() {
       }
 
       // Draw Header Tag above Bounding Box
-      const tagText = `[OPENCV & RESNET 3D] ${currentTarget ? currentTarget.label : "AI MESH"} · ${
-        matched ? "✓ ĐÚNG GÓC" : "CĂN CHỈNH GÓC"
-      }`;
+      const tagText = `[OPENCV & RESNET 3D] ${currentTarget ? currentTarget.label : "AI MESH"} · ${matched ? "✓ ĐÚNG GÓC" : "CĂN CHỈNH GÓC"
+        }`;
       ctx.font = "bold 11.5px system-ui, sans-serif";
       const tagW = ctx.measureText(tagText).width + 18;
       ctx.fillStyle = matched ? "rgba(0, 212, 170, 0.92)" : "rgba(14, 23, 42, 0.9)";
@@ -483,14 +490,31 @@ export default function EnrollPage() {
 
           // Cập nhật landmarks mới nhất mỗi frame để lấy vector thực chất lượng cao
           lastLandmarksRef.current = landmarks;
-          // Extract biometric vector sample (128-D thực từ MediaPipe landmarks)
+          // Extract canonical 3D biometric vector sample per pose
           const currentVec = extractGeometricFaceVector(landmarks);
           capturedVectorRef.current = currentVec;
+          const bucket = poseFrameVectorsRef.current[activePoseIdx];
+          if (bucket && bucket.length < 15) {
+            bucket.push(currentVec);
+          }
 
           // Lưu giữ vector góc nhìn thẳng chính diện chuẩn 0 độ để làm master profile vector
           if (activePoseIdx === 0) {
-            frontalVectorRef.current = currentVec;
+            frontalVectorRef.current = averageNormalizedVectors(poseFrameVectorsRef.current[0]);
             frontalLandmarksRef.current = landmarks;
+          }
+
+          // Capture representative JPEG per pose (if video active)
+          if (videoRef.current && !posePhotosRef.current[activePoseIdx]) {
+            const v = videoRef.current;
+            const c = document.createElement("canvas");
+            c.width = v.videoWidth || 640;
+            c.height = v.videoHeight || 480;
+            const cctx = c.getContext("2d");
+            if (cctx) {
+              cctx.drawImage(v, 0, 0, c.width, c.height);
+              posePhotosRef.current[activePoseIdx] = c.toDataURL("image/jpeg", 0.9);
+            }
           }
 
           // Throttle collection to ~130ms per valid frame
@@ -579,9 +603,14 @@ export default function EnrollPage() {
     try {
       const empId = user?.employeeId || "EMP-2045";
 
-      // ── Lấy vector 128-D thực từ landmarks MediaPipe (ưu tiên tuyệt đối vector chính diện frontal 0°) ──
+      const poseVectors = poseFrameVectorsRef.current
+        .map((frames) => averageNormalizedVectors(frames))
+        .filter((v) => v.length === 128 && v.some((x) => x !== 0));
+
       let faceVector: number[] = [];
-      if (frontalVectorRef.current && frontalVectorRef.current.length === 128) {
+      if (poseVectors[0] && poseVectors[0].length === 128) {
+        faceVector = poseVectors[0];
+      } else if (frontalVectorRef.current && frontalVectorRef.current.length === 128) {
         faceVector = frontalVectorRef.current;
       } else if (frontalLandmarksRef.current && frontalLandmarksRef.current.length >= 468) {
         faceVector = extractGeometricFaceVector(frontalLandmarksRef.current);
@@ -610,13 +639,18 @@ export default function EnrollPage() {
         faceVector = fallbackVec.map(x => Number((x / norm).toFixed(6)));
       }
 
-      // 1. Lưu vector 128-D thực vào bảng face_profiles CSDL
+      const poseImgs = posePhotosRef.current.filter(Boolean);
+      // 1. Lưu vector đa góc & deep CNN vào bảng face_profiles CSDL
       await api.faces.enroll({
         employee_id: empId,
         encoding_vector: faceVector,
+        pose_vectors: poseVectors.length > 0 ? poseVectors : undefined,
+        pose_images_base64: poseImgs.length > 0 ? poseImgs : undefined,
+        vector_algo: GEOMETRIC_VECTOR_ALGO,
         quality_score: quality.total > 0 ? Number((quality.total / 100).toFixed(2)) : 0.98,
         samples_count: 30,
-        master_photo_url: user?.avatarUrl || undefined,
+        master_photo_url: poseImgs[0] || user?.avatarUrl || undefined,
+        image_base64: poseImgs[0] || undefined,
         overwrite: true,
       });
 
@@ -625,16 +659,16 @@ export default function EnrollPage() {
         await api.users.update(user.id || user.employeeId, {
           status: "ACTIVE",
           avatar_url: user.avatarUrl,
-        }).catch(() => {});
+        }).catch(() => { });
       }
 
       toast.success(
         `✓ Đã lưu vector 128-D thực và kích hoạt khuôn mặt thành công cho ${user?.name || empId}!`,
         "KÍCH HOẠT THÀNH CÔNG"
       );
-    } catch (e: any) {
+    } catch (e: unknown) {
       console.warn("Backend face enroll notice:", e);
-      toast.warning(e?.message || "Đã lưu dữ liệu ngoại tuyến hoặc kết nối backend gặp cảnh báo.", "LƯU Ý");
+      toast.warning(e instanceof Error ? e.message : "Đã lưu dữ liệu ngoại tuyến hoặc kết nối backend gặp cảnh báo.", "LƯU Ý");
     }
 
     setTimeout(() => {
@@ -666,7 +700,7 @@ export default function EnrollPage() {
   };
 
   const displayName = user?.name || "Nguyễn Thu Hà";
-  const displayId   = user?.employeeId || "EMP-2210";
+  const displayId = user?.employeeId || "EMP-2210";
   const displayRole = user?.role || "Chuyên viên tuyển dụng";
   const displayDept = user?.department || "Phòng Quản trị Nhân sự";
 
@@ -834,13 +868,12 @@ export default function EnrollPage() {
               <div
                 style={{
                   background: "rgba(0, 0, 0, 0.85)",
-                  border: `1px solid ${
-                    step === "scanning"
+                  border: `1px solid ${step === "scanning"
                       ? isPoseMatched
                         ? "rgba(0, 212, 170, 0.55)"
                         : "rgba(56, 189, 248, 0.35)"
                       : "rgba(255, 255, 255, 0.08)"
-                  }`,
+                    }`,
                   borderRadius: 18,
                   overflow: "hidden",
                   position: "relative",
@@ -1263,15 +1296,14 @@ export default function EnrollPage() {
                           background: isCompleted
                             ? "rgba(0, 212, 170, 0.08)"
                             : isActive
-                            ? "rgba(0, 198, 255, 0.1)"
-                            : "rgba(255, 255, 255, 0.025)",
-                          border: `1.5px solid ${
-                            isCompleted
+                              ? "rgba(0, 198, 255, 0.1)"
+                              : "rgba(255, 255, 255, 0.025)",
+                          border: `1.5px solid ${isCompleted
                               ? "rgba(0, 212, 170, 0.4)"
                               : isActive
-                              ? "rgba(0, 198, 255, 0.6)"
-                              : "rgba(255, 255, 255, 0.07)"
-                          }`,
+                                ? "rgba(0, 198, 255, 0.6)"
+                                : "rgba(255, 255, 255, 0.07)"
+                            }`,
                           transition: "all 0.2s ease",
                           position: "relative",
                         }}
@@ -1395,8 +1427,8 @@ export default function EnrollPage() {
                   {step === "done"
                     ? "Thuật toán ArcFace ResNet-100 (Hoàn tất)"
                     : step === "scanning"
-                    ? "MediaPipe 478 Landmarks phân tích realtime..."
-                    : "Chờ bắt đầu thu nạp..."}
+                      ? "MediaPipe 478 Landmarks phân tích realtime..."
+                      : "Chờ bắt đầu thu nạp..."}
                 </div>
 
                 {[
@@ -1474,8 +1506,8 @@ export default function EnrollPage() {
                       step === "done"
                         ? 8 + Math.abs(Math.sin(i * 0.7) * 28)
                         : step === "scanning"
-                        ? 6 + Math.abs(Math.sin((i + totalFrames) * 0.8) * 26)
-                        : 4;
+                          ? 6 + Math.abs(Math.sin((i + totalFrames) * 0.8) * 26)
+                          : 4;
                     return (
                       <div
                         key={i}
@@ -1488,8 +1520,8 @@ export default function EnrollPage() {
                                 ? "var(--accent-teal)"
                                 : "var(--accent-blue)"
                               : step === "scanning"
-                              ? "var(--accent-blue)"
-                              : "rgba(255,255,255,0.1)",
+                                ? "var(--accent-blue)"
+                                : "rgba(255,255,255,0.1)",
                           borderRadius: 2,
                           transition: "height 0.15s ease",
                         }}
@@ -1588,10 +1620,10 @@ export default function EnrollPage() {
                             doorStatus === "offline"
                               ? "#ef4444"
                               : step === "done"
-                              ? "var(--accent-teal)"
-                              : step === "scanning"
-                              ? "var(--accent-blue)"
-                              : "var(--text-muted)",
+                                ? "var(--accent-teal)"
+                                : step === "scanning"
+                                  ? "var(--accent-blue)"
+                                  : "var(--text-muted)",
                         }}
                       >
                         {doorStatus === "offline" ? "Mất kết nối" : step === "done" ? "Sẵn sàng" : step === "scanning" ? "Kênh an toàn" : "Chờ..."}
@@ -1603,7 +1635,7 @@ export default function EnrollPage() {
                 {/* Auto-activate info */}
                 <label style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, cursor: "pointer" }}>
                   <div style={{ width: 16, height: 16, borderRadius: 4, background: "var(--accent-blue)", border: "1px solid var(--accent-blue)", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="3.5"><polyline points="20 6 9 17 4 12"/></svg>
+                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="3.5"><polyline points="20 6 9 17 4 12" /></svg>
                   </div>
                   <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>Tự động kích hoạt thẻ cho #{displayId} khi lưu</span>
                 </label>
@@ -1652,7 +1684,8 @@ export default function EnrollPage() {
         </div>
       )}
 
-      <style dangerouslySetInnerHTML={{ __html: `
+      <style dangerouslySetInnerHTML={{
+        __html: `
         @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
         @keyframes pulse {
           0%, 100% { transform: scale(1); opacity: 1; }

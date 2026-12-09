@@ -1,13 +1,15 @@
 "use client";
 
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { getSession, logout, getAllowedRoutes, normalizeRole } from "@/lib/auth";
 import { api } from "@/lib/api";
 import { toast } from "@/components/ui/ToastNotification";
 import { confirmAction } from "@/components/ui/ConfirmDialog";
-import { useRealtimeEvents, RealtimeEventPayload } from "@/lib/useRealtimeEvents";
+import { useRealtimeEvents, RealtimeEventData, RealtimeEventPayload } from "@/lib/useRealtimeEvents";
 import { soundEngine } from "@/lib/soundEngine";
+
+const emptySubscribe = () => () => {};
 
 type ActiveMenu = "search" | "camera" | "door" | "bell" | "profile" | null;
 
@@ -38,40 +40,62 @@ export function TopBar() {
   const router = useRouter();
   const barRef = useRef<HTMLElement>(null);
 
-  // Time & Session state
-  const [time, setTime] = useState(new Date());
-  const [mounted, setMounted] = useState(false);
-  const [userName, setUserName] = useState("Admin Quản Trị");
-  const [userEmail, setUserEmail] = useState("admin@facegate.ai");
-  const [userRole, setUserRole] = useState("Quản trị viên hệ thống");
-  const [userInitials, setUserInitials] = useState("QT");
+  const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
+  const [time, setTime] = useState(() => new Date());
+
+  const session = mounted ? getSession() : null;
+  const userName = session?.user.name || "Admin Quản Trị";
+  const userEmail = session?.user.email || "admin@facegate.ai";
+  const userRole = session?.user.role
+    ? session.user.role === "SUPERADMIN"
+      ? "Quản trị viên tối cao"
+      : session.user.role
+    : "Quản trị viên hệ thống";
+  const userInitials = useMemo(() => {
+    const parts = userName.split(" ");
+    return session?.user.avatar || parts.map((p: string) => p[0]).join("").slice(0, 2).toUpperCase() || "QT";
+  }, [session?.user.avatar, userName]);
+
+  const role = normalizeRole(session?.user?.role);
+  const canViewAlerts = mounted && (role === "ADMIN" || role === "SECURITY");
+  const isAdminUser = mounted && role === "ADMIN";
 
   // Header active menu dropdown
   const [activeMenu, setActiveMenu] = useState<ActiveMenu>(null);
 
   // Search state
   const [searchQuery, setSearchQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<NavigationSearchItem[]>([]);
+  const searchResults = useMemo<NavigationSearchItem[]>(() => {
+    if (!mounted || !searchQuery.trim()) return [];
+    const q = searchQuery.toLowerCase().trim();
+    const allowed = getAllowedRoutes(session?.user?.role);
+    return SYSTEM_NAV_ITEMS.filter(
+      (item) =>
+        allowed.includes(item.path) &&
+        (item.title.toLowerCase().includes(q) || item.category.toLowerCase().includes(q) || (item.desc && item.desc.toLowerCase().includes(q)))
+    );
+  }, [mounted, searchQuery, session?.user?.role]);
 
   // Theme mode
-  const [isDark, setIsDark] = useState(true);
+  const [isDark, setIsDark] = useState<boolean>(() => {
+    if (typeof window === "undefined") return true;
+    return localStorage.getItem("facegate_theme") !== "light";
+  });
 
   // Notifications (real DB data)
   const [unreadCount, setUnreadCount] = useState(0);
-  const [canViewAlerts, setCanViewAlerts] = useState(false);
-  const [isAdminUser, setIsAdminUser] = useState(false);
   const [emergencyLoading, setEmergencyLoading] = useState(false);
   const [alerts, setAlerts] = useState<
     Array<{ id: string; title: string; priority: string; loc: string; time: string; level: "high" | "medium" | "info"; desc: string }>
   >([]);
 
-  const mapAlertToBellItem = useCallback((a: any) => {
+  const mapAlertToBellItem = useCallback((a: RealtimeEventData) => {
     const ts = a.timestamp || a.created_at;
     const prio = a.priority || (a.severity === "CRITICAL" ? "P1" : a.severity === "WARNING" ? "P3" : "P4");
     const level: "high" | "medium" | "info" =
       prio === "P1" || a.severity === "CRITICAL" ? "high" : prio === "P2" || a.severity === "WARNING" ? "medium" : "info";
     return {
-      id: a.id,
+      id: String(a.id || ""),
       priority: prio,
       title: a.alert_type || a.title || "Cảnh báo an ninh",
       loc: a.door_name || a.location || a.camera_name || "Hệ thống",
@@ -90,50 +114,34 @@ export function TopBar() {
       if (typeof countRes?.count === "number") {
         setUnreadCount(countRes.count);
       }
-      const rawItems = Array.isArray(listRes?.items) ? listRes.items : Array.isArray(listRes) ? listRes : [];
-      const openItems = rawItems.filter((a: any) => a.status !== "RESOLVED" && a.status !== "FALSE_POSITIVE");
+      const rawItems = (Array.isArray(listRes?.items)
+        ? listRes.items
+        : Array.isArray(listRes)
+        ? listRes
+        : []) as unknown as RealtimeEventData[];
+      const openItems = rawItems.filter((a) => a.status !== "RESOLVED" && a.status !== "FALSE_POSITIVE");
       setAlerts(openItems.slice(0, 5).map(mapAlertToBellItem));
     } catch {
       // Non-fatal if session expired or role lacks alerts:view
     }
   }, [mapAlertToBellItem]);
 
-  // Initial load
+  // Initial load & interval effects without synchronous setState
   useEffect(() => {
-    setMounted(true);
     const t = setInterval(() => setTime(new Date()), 1000);
-
-    // Read session
-    const session = getSession();
-    if (session) {
-      if (session.user.name) setUserName(session.user.name);
-      if (session.user.email) setUserEmail(session.user.email);
-      if (session.user.role) setUserRole(session.user.role === "SUPERADMIN" ? "Quản trị viên tối cao" : session.user.role);
-      const parts = (session.user.name || "QT").split(" ");
-      setUserInitials(session.user.avatar || parts.map((p: string) => p[0]).join("").slice(0, 2).toUpperCase());
-    }
-
-    // Read stored theme preference
-    const storedTheme = localStorage.getItem("facegate_theme");
-    if (storedTheme === "light") {
-      setIsDark(false);
-      document.documentElement.classList.add("light");
-    } else {
-      setIsDark(true);
-      document.documentElement.classList.remove("light");
-    }
-
-    // Fetch real unread alerts only for roles with alerts:view permission
-    const role = normalizeRole(session?.user?.role);
-    const allowAlerts = role === "ADMIN" || role === "SECURITY";
-    setCanViewAlerts(allowAlerts);
-    setIsAdminUser(role === "ADMIN");
-    if (allowAlerts) {
-      refreshBellAlerts();
-    }
-
     return () => clearInterval(t);
-  }, [refreshBellAlerts]);
+  }, []);
+
+  useEffect(() => {
+    if (!canViewAlerts) return;
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) void refreshBellAlerts();
+    });
+    return () => {
+      active = false;
+    };
+  }, [canViewAlerts, refreshBellAlerts]);
 
   useRealtimeEvents(
     useCallback(
@@ -184,13 +192,13 @@ export function TopBar() {
           soundEngine.playForDoorState(
             event.data.state,
             `ws-door-${event.data.door_id || ""}-${event.data.state || ""}`,
-            event.data.door_id,
-            event.data.last_event
+            event.data.door_id ?? undefined,
+            event.data.last_event ?? undefined
           );
         } else if (event.type === "RECOGNITION_EVENT" && event.data) {
           soundEngine.playForRecognition(
-            event.data.result,
-            event.data.message,
+            event.data.result ?? undefined,
+            event.data.message ?? undefined,
             `ws-rec-${event.data.log_id || event.data.employee_id || event.data.time || ""}`
           );
         } else if (event.type === "ALERT_UPDATED" || event.type === "ALERT_ACKNOWLEDGED_ALL") {
@@ -212,23 +220,6 @@ export function TopBar() {
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, [activeMenu]);
-
-  // Search logic
-  useEffect(() => {
-    if (!searchQuery.trim()) {
-      setSearchResults([]);
-      return;
-    }
-    const q = searchQuery.toLowerCase().trim();
-    const session = getSession();
-    const allowed = getAllowedRoutes(session?.user?.role);
-    const filtered = SYSTEM_NAV_ITEMS.filter(
-      (item) =>
-        allowed.includes(item.path) &&
-        (item.title.toLowerCase().includes(q) || item.category.toLowerCase().includes(q) || (item.desc && item.desc.toLowerCase().includes(q)))
-    );
-    setSearchResults(filtered);
-  }, [searchQuery]);
 
   const handleSearchSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -284,8 +275,9 @@ export function TopBar() {
       );
       setActiveMenu(null);
       refreshBellAlerts();
-    } catch (err: any) {
-      toast.error(err?.message || "Không thể kích hoạt phong tỏa khẩn cấp.", "LỖI HỆ THỐNG");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Không thể kích hoạt phong tỏa khẩn cấp.";
+      toast.error(msg, "LỖI HỆ THỐNG");
     } finally {
       setEmergencyLoading(false);
     }
@@ -320,8 +312,9 @@ export function TopBar() {
       );
       setActiveMenu(null);
       refreshBellAlerts();
-    } catch (err: any) {
-      toast.error(err?.message || "Không thể kích hoạt mở cửa sơ tán.", "LỖI HỆ THỐNG");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Không thể kích hoạt mở cửa sơ tán.";
+      toast.error(msg, "LỖI HỆ THỐNG");
     } finally {
       setEmergencyLoading(false);
     }
@@ -334,8 +327,9 @@ export function TopBar() {
       await api.alerts.acknowledgeAll();
       await refreshBellAlerts();
       toast.success("Đã xác nhận tất cả cảnh báo chưa xử lý.", "THÔNG BÁO");
-    } catch (err: any) {
-      toast.error(err?.message || "Không thể xác nhận cảnh báo.", "THAO TÁC THẤT BẠI");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Không thể xác nhận cảnh báo.";
+      toast.error(msg, "THAO TÁC THẤT BẠI");
     }
   };
 

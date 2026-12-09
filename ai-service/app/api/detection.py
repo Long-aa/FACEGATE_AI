@@ -1,12 +1,11 @@
 """Face detection endpoint."""
-import base64
 import logging
-import numpy as np
+from typing import List, Optional
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
-from typing import Optional, List
-import cv2
 
+from app.core.image_utils import decode_image
 from app.services.face_service import face_service
 
 router = APIRouter()
@@ -28,24 +27,8 @@ class DetectResponse(BaseModel):
     faces: List[FaceBox]
 
 
-def decode_image(image_base64: str) -> np.ndarray:
-    """Decode base64 image to BGR numpy array."""
-    try:
-        # Strip header if data URL format
-        if "," in image_base64:
-            image_base64 = image_base64.split(",", 1)[1]
-        img_bytes = base64.b64decode(image_base64)
-        img_array = np.frombuffer(img_bytes, dtype=np.uint8)
-        img = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
-        if img is None:
-            raise ValueError("Could not decode image")
-        return img
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid image: {e}")
-
-
 @router.post("/detect", response_model=DetectResponse)
-async def detect_faces(request: DetectRequest):
+def detect_faces(request: DetectRequest):
     """Detect faces in an image using SCRFD."""
     if not face_service.is_loaded:
         raise HTTPException(status_code=503, detail="Face detection models not loaded")

@@ -15,7 +15,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_active_admin, get_current_user, get_password_hash
+from app.core.config import settings
+from app.core.security import (
+    get_current_active_admin,
+    get_current_user,
+    get_password_hash,
+    require_permission,
+    revoke_user_sessions,
+    user_has_permission,
+)
 from app.database.session import get_db
 from app.models.access_log import AccessLog
 from app.models.access_rule import AccessRule
@@ -110,7 +118,7 @@ def _sync_user_access_areas(
     if not access_areas:
         return
 
-    all_doors = db.query(Door).all()
+    all_doors = db.query(Door).filter(Door.is_deleted == False).all()
     existing_codes = {(d.door_code or "").strip().upper() for d in all_doors if d.door_code}
     next_door_num = len(all_doors) + 1
 
@@ -171,7 +179,7 @@ def list_users(
     status: Optional[str] = Query(None, description="Filter by status (ACTIVE, WAITING, DRAFT, LOCKED)"),
     page: int = Query(1, ge=1, description="Page number"),
     limit: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="Items per page"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("users:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -359,7 +367,7 @@ async def create_user(
 
 @router.get("/next-employee-id")
 def get_next_employee_id(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("users:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -416,6 +424,16 @@ def get_user_detail(
             detail="Không tìm thấy người dùng",
         )
 
+    if (
+        not user_has_permission(current_user, "users:view")
+        and current_user.id != user.id
+        and current_user.employee_id != user.employee_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không có quyền xem thông tin người dùng khác.",
+        )
+
     return _format_user_response(user)
 
 
@@ -464,7 +482,7 @@ async def update_user(
             email_pattern = r"^[\w\.\+\-]+@[\w\-]+\.[a-zA-Z]{2,}$"
             if not re.match(email_pattern, email):
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Email '{email}' không đúng định dạng.")
-            dup = db.query(User).filter(User.email == email, User.id != user.id).first()
+            dup = db.query(User).filter(User.email == email, User.id != user.id, User.is_deleted == False).first()
             if dup:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Email '{email}' đã được sử dụng.")
         user.email = email
@@ -484,9 +502,17 @@ async def update_user(
         if role_record:
             user.roles = [role_record]
 
+    status_revoked = False
     if "status" in payload.model_fields_set and payload.status is not None:
-        if payload.status in VALID_USER_STATUSES:
-            user.status = payload.status
+        normalized_status = payload.status.strip().upper()
+        if normalized_status not in VALID_USER_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Trạng thái '{payload.status}' không hợp lệ.",
+            )
+        user.status = normalized_status
+        if normalized_status != "ACTIVE":
+            status_revoked = True
 
     if "card_number" in payload.model_fields_set:
         user.card_number = payload.card_number.strip() if payload.card_number and payload.card_number.strip() else None
@@ -518,11 +544,18 @@ async def update_user(
     try:
         db.commit()
         db.refresh(user)
+        if status_revoked:
+            revoke_user_sessions(user.id)
     except Exception as exc:
         db.rollback()
+        err_msg = (
+            f"Lỗi khi lưu thông tin người dùng vào CSDL: {str(exc)}"
+            if settings.DEBUG
+            else "Lỗi khi lưu thông tin người dùng vào CSDL."
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Lỗi khi lưu thông tin người dùng vào CSDL: {str(exc)}",
+            detail=err_msg,
         )
 
     try:
@@ -572,7 +605,13 @@ def update_user_status(
         )
 
     old_status = user.status
-    user.status = payload.status
+    normalized_status = (payload.status or "").strip().upper()
+    if normalized_status not in VALID_USER_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Trạng thái '{payload.status}' không hợp lệ.",
+        )
+    user.status = normalized_status
 
     audit = AuditLog(
         action="USER_STATUS_CHANGE",
@@ -580,11 +619,13 @@ def update_user_status(
         user_name=current_user.full_name,
         entity_type="user",
         entity_id=user.id,
-        details={"old_status": old_status, "new_status": payload.status},
+        details={"old_status": old_status, "new_status": normalized_status},
     )
     db.add(audit)
     db.commit()
     db.refresh(user)
+    if normalized_status != "ACTIVE":
+        revoke_user_sessions(user.id)
 
     return _format_user_response(user)
 
@@ -665,6 +706,7 @@ async def delete_user(
         user.email = f"deleted_{uuid.uuid4().hex[:8]}_{user.email}"
     user.employee_id = f"DEL_{uuid.uuid4().hex[:8]}_{employee_code}"
     db.commit()
+    revoke_user_sessions(user_uuid)
 
     # 6. Broadcast Real-time WebSocket Event
     try:
@@ -681,7 +723,7 @@ async def delete_user(
 
     return {
         "success": True,
-        "message": f"Đã xóa vĩnh viễn người dùng '{user_full_name}' ({employee_code}) cùng dữ liệu khuôn mặt và phân quyền liên quan.",
+        "message": f"Đã xóa người dùng '{user_full_name}' ({employee_code}) cùng dữ liệu khuôn mặt và phân quyền liên quan.",
         "user_id": user_uuid,
         "employee_id": employee_code,
     }
@@ -715,6 +757,16 @@ def get_user_access_history(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Không tìm thấy người dùng",
+        )
+
+    if (
+        not user_has_permission(current_user, "users:view")
+        and current_user.id != user.id
+        and current_user.employee_id != user.employee_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không có quyền xem lịch sử ra vào của người dùng khác.",
         )
 
     logs = (

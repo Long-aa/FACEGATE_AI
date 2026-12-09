@@ -133,22 +133,36 @@ class RTSPStreamManager:
         for cam_id in list(self._tasks.keys()):
             await self.stop_stream(cam_id)
 
-    def _capture_single_frame_b64(self, rtsp_url: str) -> Optional[str]:
-        """Blocking helper run in worker thread to open/read one frame and encode JPEG base64."""
-        cap = cv2.VideoCapture(rtsp_url)
-        if not cap.isOpened():
+    def _read_frame_from_capture(
+        self,
+        cap_holder: Dict[str, Any],
+        rtsp_url: str,
+    ) -> Optional[str]:
+        """Blocking helper maintaining a persistent VideoCapture and reading one JPEG frame."""
+        cap = cap_holder.get("cap")
+        if cap is None or not cap.isOpened():
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+            cap = cv2.VideoCapture(rtsp_url)
+            cap_holder["cap"] = cap
+            if not cap.isOpened():
+                cap.release()
+                cap_holder["cap"] = None
+                return None
+
+        ok, frame = cap.read()
+        if not ok or frame is None or frame.size == 0:
             cap.release()
+            cap_holder["cap"] = None
             return None
-        try:
-            ok, frame = cap.read()
-            if not ok or frame is None or frame.size == 0:
-                return None
-            ok_enc, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-            if not ok_enc:
-                return None
-            return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("utf-8")
-        finally:
-            cap.release()
+
+        ok_enc, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if not ok_enc:
+            return None
+        return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("utf-8")
 
     async def _process_frame(self, camera_id: str, door_id: Optional[str], img_b64: str) -> None:
         """Send captured frame through AI pipeline and trigger backend verification if a face is present."""
@@ -179,35 +193,51 @@ class RTSPStreamManager:
             )
             await verify_recognition(payload=payload, current_user=service_user, db=db)
         except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
             logger.debug(f"RTSP verify error ({camera_id}): {exc}")
         finally:
             db.close()
 
     async def _stream_loop(self, camera_id: str, rtsp_url: str, door_id: Optional[str], target_fps: float) -> None:
         interval = 1.0 / target_fps
-        while True:
-            loop_start = time.monotonic()
-            try:
-                img_b64 = await asyncio.to_thread(self._capture_single_frame_b64, rtsp_url)
-                if img_b64 is None:
-                    self._stats[camera_id]["reconnects"] += 1
-                    self._stats[camera_id]["last_error"] = "Không đọc được frame RTSP"
-                    await asyncio.sleep(3.0)
-                    continue
+        cap_holder: Dict[str, Any] = {"cap": None}
+        fail_streak = 0
+        try:
+            while True:
+                loop_start = time.monotonic()
+                try:
+                    img_b64 = await asyncio.to_thread(self._read_frame_from_capture, cap_holder, rtsp_url)
+                    if img_b64 is None:
+                        fail_streak += 1
+                        self._stats[camera_id]["reconnects"] += 1
+                        self._stats[camera_id]["last_error"] = "Không đọc được frame RTSP"
+                        await asyncio.sleep(min(15.0, float(2 ** min(4, fail_streak))))
+                        continue
 
-                self._stats[camera_id]["frames_processed"] += 1
-                self._stats[camera_id]["last_error"] = None
-                self._stats[camera_id]["last_frame_at"] = datetime.now(timezone.utc).isoformat()
-                await self._process_frame(camera_id, door_id, img_b64)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self._stats[camera_id]["last_error"] = str(exc)
-                await asyncio.sleep(2.0)
+                    fail_streak = 0
+                    self._stats[camera_id]["frames_processed"] += 1
+                    self._stats[camera_id]["last_error"] = None
+                    self._stats[camera_id]["last_frame_at"] = datetime.now(timezone.utc).isoformat()
+                    await self._process_frame(camera_id, door_id, img_b64)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._stats[camera_id]["last_error"] = str(exc)
+                    await asyncio.sleep(2.0)
 
-            elapsed = time.monotonic() - loop_start
-            if elapsed < interval:
-                await asyncio.sleep(interval - elapsed)
+                elapsed = time.monotonic() - loop_start
+                if elapsed < interval:
+                    await asyncio.sleep(interval - elapsed)
+        finally:
+            cap = cap_holder.get("cap")
+            if cap is not None:
+                try:
+                    await asyncio.to_thread(cap.release)
+                except Exception:
+                    pass
 
 
 rtsp_stream_manager = RTSPStreamManager()

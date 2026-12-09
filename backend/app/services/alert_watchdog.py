@@ -11,6 +11,9 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 from typing import Dict, Optional
+import uuid
+
+import redis
 
 from app.core.config import settings
 from app.database.session import SessionLocal
@@ -27,11 +30,36 @@ logger = logging.getLogger(__name__)
 class AlertWatchdog:
     def __init__(self) -> None:
         self._task: Optional[asyncio.Task] = None
+        self._instance_id: str = uuid.uuid4().hex
+        self._redis_client: Optional[redis.Redis] = None
         self._ai_fail_streak: int = 0
         self._cam_fail_streak: Dict[str, int] = {}
         self._device_seen_healthy: bool = False
         self._device_fail_streak: int = 0
         self._last_retention_run: Optional[datetime] = None
+
+    def _try_acquire_leader_lock(self, ttl_seconds: int) -> bool:
+        """Ensure only one worker process executes watchdog polling when Redis is shared."""
+        try:
+            if self._redis_client is None:
+                self._redis_client = redis.Redis.from_url(
+                    settings.REDIS_URL,
+                    decode_responses=True,
+                    socket_connect_timeout=0.4,
+                    socket_timeout=0.4,
+                )
+            lock_key = "facegate:watchdog:leader"
+            acquired = self._redis_client.set(lock_key, self._instance_id, ex=max(5, ttl_seconds - 1), nx=True)
+            if acquired:
+                return True
+            owner = self._redis_client.get(lock_key)
+            if owner == self._instance_id:
+                self._redis_client.expire(lock_key, max(5, ttl_seconds - 1))
+                return True
+            return False
+        except Exception:
+            self._redis_client = None
+            return True
 
     async def start(self) -> None:
         if self._task and not self._task.done():
@@ -87,9 +115,13 @@ class AlertWatchdog:
 
     async def run_once(self) -> None:
         """Execute a single watchdog tick (SLA escalations + AI/Camera/Device health)."""
+        interval = max(5, int(getattr(settings, "WATCHDOG_INTERVAL_SECONDS", 15)))
+        if not await asyncio.to_thread(self._try_acquire_leader_lock, interval):
+            return
+
         db = SessionLocal()
         try:
-            process_sla_escalations(db)
+            await asyncio.to_thread(process_sla_escalations, db)
 
             # 1. AI Service health
             health = await ai_client.check_health()
@@ -98,7 +130,8 @@ class AlertWatchdog:
             else:
                 self._ai_fail_streak += 1
                 if self._ai_fail_streak >= 2:
-                    create_or_correlate_incident(
+                    await asyncio.to_thread(
+                        create_or_correlate_incident,
                         db,
                         event_code="AI_SERVICE_DOWN",
                         alert_type="Mất kết nối AI Service",
@@ -119,7 +152,8 @@ class AlertWatchdog:
             elif self._device_seen_healthy:
                 self._device_fail_streak += 1
                 if self._device_fail_streak >= 2:
-                    create_or_correlate_incident(
+                    await asyncio.to_thread(
+                        create_or_correlate_incident,
                         db,
                         event_code="DEVICE_OFFLINE",
                         alert_type="Mất kết nối Device Service",
@@ -132,9 +166,13 @@ class AlertWatchdog:
             # 4. Hourly GDPR / Privacy Snapshot Retention Cleanup
             now_utc = datetime.now(timezone.utc)
             if self._last_retention_run is None or (now_utc - self._last_retention_run) >= timedelta(hours=1):
-                purge_expired_snapshots(db, now=now_utc)
+                await asyncio.to_thread(purge_expired_snapshots, db, now=now_utc)
                 self._last_retention_run = now_utc
         except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
             logger.debug(f"AlertWatchdog tick error: {exc}")
         finally:
             db.close()
@@ -142,8 +180,13 @@ class AlertWatchdog:
     async def _run_loop(self) -> None:
         interval = max(5, int(getattr(settings, "WATCHDOG_INTERVAL_SECONDS", 15)))
         while True:
-            await asyncio.sleep(interval)
-            await self.run_once()
+            try:
+                await asyncio.sleep(interval)
+                await self.run_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"AlertWatchdog loop error: {exc}")
 
 
 alert_watchdog = AlertWatchdog()

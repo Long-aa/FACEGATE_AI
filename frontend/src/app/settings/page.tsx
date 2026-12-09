@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { Sidebar } from "@/components/navigation/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
-import { api } from "@/lib/api";
+import { api, ApiSystemDiagnostics, ApiRetentionStats, ApiAuditLogItem } from "@/lib/api";
 import { toast } from "@/components/ui/ToastNotification";
 import { soundEngine } from "@/lib/soundEngine";
 
@@ -112,9 +112,21 @@ export default function SettingsPage() {
   const [activeTab, setActiveTab] = useState<"config" | "audit" | "governance">("config");
 
   // Enterprise Governance State (Phase 4)
-  const [sites, setSites] = useState<any[]>([]);
-  const [diagnostics, setDiagnostics] = useState<any>(null);
-  const [retentionStats, setRetentionStats] = useState<any>(null);
+  interface SiteZoneDto {
+    id: string;
+    code: string;
+    name: string;
+    security_level: string;
+  }
+  interface SiteDto {
+    id: string;
+    code: string;
+    name: string;
+    zones?: SiteZoneDto[];
+  }
+  const [sites, setSites] = useState<SiteDto[]>([]);
+  const [diagnostics, setDiagnostics] = useState<ApiSystemDiagnostics | null>(null);
+  const [retentionStats, setRetentionStats] = useState<ApiRetentionStats | null>(null);
   const [newSiteCode, setNewSiteCode] = useState("");
   const [newSiteName, setNewSiteName] = useState("");
   const [selectedSiteId, setSelectedSiteId] = useState("");
@@ -139,15 +151,15 @@ export default function SettingsPage() {
   const [loading, setLoading] = useState(true);
 
   // Audit Logs State
-  const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [auditLogs, setAuditLogs] = useState<ApiAuditLogItem[]>([]);
   const [auditTotal, setAuditTotal] = useState(0);
   const [auditPage, setAuditPage] = useState(1);
-  const [auditLimit, setAuditLimit] = useState(15);
+  const [auditLimit] = useState(15);
   const [auditSearch, setAuditSearch] = useState("");
   const [auditActionFilter, setAuditActionFilter] = useState("ALL");
   const [auditEntityFilter, setAuditEntityFilter] = useState("ALL");
   const [auditLoading, setAuditLoading] = useState(false);
-  const [selectedAuditLog, setSelectedAuditLog] = useState<any | null>(null);
+  const [selectedAuditLog, setSelectedAuditLog] = useState<ApiAuditLogItem | null>(null);
 
   // Load real settings from DB
   const loadSettings = useCallback(async () => {
@@ -202,7 +214,13 @@ export default function SettingsPage() {
   }, [auditSearch, auditActionFilter, auditEntityFilter, auditPage, auditLimit]);
 
   useEffect(() => {
-    loadSettings();
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) void loadSettings();
+    });
+    return () => {
+      active = false;
+    };
   }, [loadSettings]);
 
   const loadGovernance = useCallback(async () => {
@@ -226,11 +244,18 @@ export default function SettingsPage() {
   }, [selectedSiteId]);
 
   useEffect(() => {
-    if (activeTab === "audit") {
-      loadAuditLogs();
-    } else if (activeTab === "governance") {
-      loadGovernance();
-    }
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      if (activeTab === "audit") {
+        void loadAuditLogs();
+      } else if (activeTab === "governance") {
+        void loadGovernance();
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, [activeTab, loadAuditLogs, loadGovernance]);
 
   const handleCreateSite = async () => {
@@ -245,8 +270,8 @@ export default function SettingsPage() {
       setNewSiteName("");
       setSelectedSiteId(created.id);
       await loadGovernance();
-    } catch (err: any) {
-      toast.error(err?.message || "Lỗi tạo Site");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Lỗi tạo Site");
     }
   };
 
@@ -266,8 +291,8 @@ export default function SettingsPage() {
       setNewZoneCode("");
       setNewZoneName("");
       await loadGovernance();
-    } catch (err: any) {
-      toast.error(err?.message || "Lỗi tạo Zone");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Lỗi tạo Zone");
     }
   };
 
@@ -276,8 +301,8 @@ export default function SettingsPage() {
       const res = await api.systemLogs.runRetentionPurge();
       toast.success(`Đã dọn dẹp ${res.deleted_files ?? 0} ảnh quá hạn (${res.cleared_alert_records ?? 0} bản ghi).`, "PRIVACY RETENTION");
       await loadGovernance();
-    } catch (err: any) {
-      toast.error(err?.message || "Lỗi chạy retention");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Lỗi chạy retention");
     }
   };
 
@@ -296,8 +321,8 @@ export default function SettingsPage() {
       a.click();
       URL.revokeObjectURL(url);
       toast.success("Đã tải gói Audit ký số HMAC-SHA256.", "SIGNED AUDIT EXPORT");
-    } catch (err: any) {
-      toast.error(err?.message || "Lỗi xuất Signed Audit");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Lỗi xuất Signed Audit");
     }
   };
 
@@ -817,8 +842,9 @@ export default function SettingsPage() {
                       ) : (
                         auditLogs.map((log) => {
                           const actionBadge = getActionBadge(log.action);
-                          const entityBadge = getEntityBadge(log.entity_type);
-                          const dateObj = log.timestamp ? new Date(log.timestamp) : null;
+                          const entityBadge = getEntityBadge(log.entity_type || "");
+                          const rawTs = log.timestamp || log.created_at;
+                          const dateObj = rawTs ? new Date(rawTs) : null;
                           const timeStr = dateObj ? dateObj.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "--:--:--";
                           const dateStr = dateObj ? dateObj.toLocaleDateString("vi-VN") : "--/--/----";
 
@@ -1220,7 +1246,7 @@ export default function SettingsPage() {
                             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{(site.zones || []).length} zones</span>
                           </div>
                           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                            {(site.zones || []).map((z: any) => (
+                            {(site.zones || []).map((z) => (
                               <div key={z.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 10px", borderRadius: 6, background: "rgba(255,255,255,0.03)", fontSize: 12 }}>
                                 <span style={{ color: "var(--text-primary)" }}>{z.code} · {z.name}</span>
                                 <span style={{
@@ -1322,7 +1348,7 @@ export default function SettingsPage() {
                     <div style={{ background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)", borderRadius: 8, padding: "10px 12px" }}>
                       <div style={{ fontSize: 11, color: "var(--text-muted)", textTransform: "uppercase" }}>IP & Thời gian</div>
                       <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2, fontFamily: "monospace" }}>
-                        {selectedAuditLog.ip_address || "127.0.0.1"} • {selectedAuditLog.timestamp ? new Date(selectedAuditLog.timestamp).toLocaleString("vi-VN") : "--"}
+                        {selectedAuditLog.ip_address || "127.0.0.1"} • {(selectedAuditLog.timestamp || selectedAuditLog.created_at) ? new Date(selectedAuditLog.timestamp || selectedAuditLog.created_at || "").toLocaleString("vi-VN") : "--"}
                       </div>
                     </div>
                   </div>

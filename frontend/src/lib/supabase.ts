@@ -1,21 +1,17 @@
-import { createClient } from "@supabase/supabase-js";
+import { createClient, SupabaseClient } from "@supabase/supabase-js";
 
-/**
- * Supabase Client Configuration
- * URL: https://lsdyyeswavrzotutrfbv.supabase.co
- * Key: sb_publishable_t_NcpW-hVw6TXX0JvehvnA_gb9IhIET
- */
-export const SUPABASE_URL =
-  process.env.NEXT_PUBLIC_SUPABASE_URL || "https://lsdyyeswavrzotutrfbv.supabase.co";
-export const SUPABASE_ANON_KEY =
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "sb_publishable_t_NcpW-hVw6TXX0JvehvnA_gb9IhIET";
+export const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
+export const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
 
-export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-  auth: {
-    persistSession: true,
-    autoRefreshToken: true,
-  },
-});
+export const supabase: SupabaseClient | null =
+  SUPABASE_URL && SUPABASE_ANON_KEY
+    ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+        auth: {
+          persistSession: true,
+          autoRefreshToken: true,
+        },
+      })
+    : null;
 
 /**
  * Compress and optimize a base64 image down to high-performance size (~60KB - 150KB)
@@ -111,6 +107,14 @@ export async function uploadAvatarToSupabase(
       blob = photoData;
     }
 
+    if (!supabase) {
+      return {
+        url: base64String || (typeof photoData === "string" ? photoData : ""),
+        source: "optimized",
+        sizeBytes: blob.size,
+      };
+    }
+
     // Try Supabase Storage upload
     const { data, error } = await supabase.storage
       .from(bucketName)
@@ -165,6 +169,7 @@ export async function syncFaceProfileToSupabase(payload: {
   master_photo_url?: string;
 }): Promise<boolean> {
   try {
+    if (!supabase) return false;
     const { error } = await supabase.from("face_profiles").upsert({
       employee_id: payload.employee_id,
       encoding: payload.encoding_vector,

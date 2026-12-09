@@ -1,14 +1,16 @@
 "use client";
 
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useSyncExternalStore } from "react";
 import { Sidebar } from "@/components/navigation/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
 import { api } from "@/lib/api";
-import { getSession, User } from "@/lib/auth";
+import { getSession } from "@/lib/auth";
+
+const emptySubscribe = () => () => {};
 
 interface AccessLogItem {
   id: string;
-  log_number: number;
+  log_number?: number;
   timestamp: string;
   time: string; // HH:MM:SS
   date: string; // DD/MM/YYYY
@@ -71,18 +73,14 @@ function formatDuration(checkIn: string | null, checkOut: string | null): string
 }
 
 export default function MyAttendancePage() {
-  const [user, setUser] = useState<User | null>(null);
+  const isClient = useSyncExternalStore(emptySubscribe, () => true, () => false);
+  const user = isClient ? (getSession()?.user ?? null) : null;
   const [selectedMonth, setSelectedMonth] = useState<string>(getCurrentMonthStr);
   const [selectedDateIso, setSelectedDateIso] = useState<string>(getTodayIso);
   const [filterMode, setFilterMode] = useState<"worked" | "all" | "late">("worked");
   const [logs, setLogs] = useState<AccessLogItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string>("");
-
-  useEffect(() => {
-    const session = getSession();
-    if (session) setUser(session.user);
-  }, []);
 
   const fetchMonthLogs = useCallback(async (monthStr: string) => {
     setLoading(true);
@@ -101,8 +99,8 @@ export default function MyAttendancePage() {
         limit: 500,
       });
       setLogs(Array.isArray(res?.items) ? res.items : []);
-    } catch (err: any) {
-      setError(err?.message || "Không thể tải dữ liệu chấm công.");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Không thể tải dữ liệu chấm công.");
       setLogs([]);
     } finally {
       setLoading(false);
@@ -110,7 +108,13 @@ export default function MyAttendancePage() {
   }, []);
 
   useEffect(() => {
-    fetchMonthLogs(selectedMonth);
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) void fetchMonthLogs(selectedMonth);
+    });
+    return () => {
+      active = false;
+    };
   }, [selectedMonth, fetchMonthLogs]);
 
   // Chuyển tháng trước / sau
@@ -578,7 +582,7 @@ export default function MyAttendancePage() {
                   <button
                     type="button"
                     key={tab.key}
-                    onClick={() => setFilterMode(tab.key as any)}
+                    onClick={() => setFilterMode(tab.key as "worked" | "all" | "late")}
                     style={{
                       padding: "6px 12px",
                       borderRadius: 8,

@@ -1,14 +1,16 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef, useSyncExternalStore } from "react";
 import { Sidebar } from "@/components/navigation/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
-import { api } from "@/lib/api";
+import { api, ApiAlertItem } from "@/lib/api";
 import { getSession, normalizeRole } from "@/lib/auth";
 import { toast } from "@/components/ui/ToastNotification";
 import { confirmAction } from "@/components/ui/ConfirmDialog";
 import { useRealtimeEvents, RealtimeEventPayload } from "@/lib/useRealtimeEvents";
 import { soundEngine } from "@/lib/soundEngine";
+
+const emptySubscribe = () => () => {};
 
 type Severity = "CRITICAL" | "WARNING" | "INFO";
 type Priority = "P1" | "P2" | "P3" | "P4";
@@ -54,7 +56,7 @@ interface Alert {
 }
 
 interface SlaPolicy {
-  priority: Priority;
+  priority: string;
   name: string;
   ack_sla_seconds: number;
   resolve_sla_seconds: number;
@@ -66,7 +68,7 @@ interface OperatorOption {
   id: string;
   full_name: string;
   role: string;
-  employee_id: string;
+  employee_id?: string;
 }
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -161,8 +163,10 @@ export default function AlertsPage() {
   const [operators, setOperators] = useState<OperatorOption[]>([]);
   const [policies, setPolicies] = useState<SlaPolicy[]>([]);
   const [showPolicyModal, setShowPolicyModal] = useState(false);
-  const [isAdmin, setIsAdmin] = useState(false);
+  const isClient = useSyncExternalStore(emptySubscribe, () => true, () => false);
+  const isAdmin = isClient && normalizeRole(getSession()?.user?.role) === "ADMIN";
   const [isSirenPlaying, setIsSirenPlaying] = useState(false);
+  const selectedAlertIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     return soundEngine.subscribe((st) => setIsSirenPlaying(st.isSirenPlaying));
@@ -194,13 +198,15 @@ export default function AlertsPage() {
   }>({ avg_mtta_seconds: null, avg_mttr_seconds: null, sla_compliance_rate: 100 });
 
   useEffect(() => {
-    const session = getSession();
-    setIsAdmin(normalizeRole(session?.user?.role) === "ADMIN");
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
 
-  const mapAlertDto = useCallback((a: any): Alert => {
+  useEffect(() => {
+    selectedAlertIdRef.current = selectedAlert?.id ?? null;
+  }, [selectedAlert?.id]);
+
+  const mapAlertDto = useCallback((a: ApiAlertItem): Alert => {
     const sev: Severity = a.severity === "CRITICAL" ? "CRITICAL" : a.severity === "WARNING" ? "WARNING" : "INFO";
     const prio: Priority =
       a.priority === "P1" || a.priority === "P2" || a.priority === "P3" || a.priority === "P4"
@@ -211,7 +217,7 @@ export default function AlertsPage() {
         ? "P3"
         : "P4";
     const validStatuses: AlertStatus[] = ["UNRESOLVED", "INVESTIGATING", "ESCALATED", "PENDING", "RESOLVED", "FALSE_POSITIVE"];
-    const stat: AlertStatus = validStatuses.includes(a.status) ? a.status : "UNRESOLVED";
+    const stat: AlertStatus = a.status && validStatuses.includes(a.status as AlertStatus) ? (a.status as AlertStatus) : "UNRESOLVED";
     const ts = a.timestamp || a.created_at;
     return {
       id: a.id,
@@ -304,7 +310,13 @@ export default function AlertsPage() {
   }, []);
 
   useEffect(() => {
-    loadAlerts();
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) void loadAlerts();
+    });
+    return () => {
+      active = false;
+    };
   }, [loadAlerts]);
 
   useEffect(() => {
@@ -313,11 +325,18 @@ export default function AlertsPage() {
   }, []);
 
   useEffect(() => {
-    if (selectedAlert?.id) {
-      loadAlertDetail(selectedAlert.id);
-    } else {
-      setTimelines([]);
-    }
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      if (selectedAlert?.id) {
+        void loadAlertDetail(selectedAlert.id);
+      } else {
+        setTimelines([]);
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, [selectedAlert?.id, selectedAlert?.status, selectedAlert?.occurrenceCount, loadAlertDetail]);
 
   useRealtimeEvents(
@@ -329,13 +348,14 @@ export default function AlertsPage() {
           event.type === "ALERT_ESCALATED" ||
           event.type === "ALERT_ACKNOWLEDGED_ALL"
         ) {
-          loadAlerts();
-          if (selectedAlert?.id && event.data?.id === selectedAlert.id) {
-            loadAlertDetail(selectedAlert.id);
+          void loadAlerts();
+          const currentSelectedId = selectedAlertIdRef.current;
+          if (currentSelectedId && event.data?.id === currentSelectedId) {
+            void loadAlertDetail(currentSelectedId);
           }
         }
       },
-      [loadAlerts, loadAlertDetail, selectedAlert?.id]
+      [loadAlerts, loadAlertDetail]
     )
   );
 
@@ -351,8 +371,8 @@ export default function AlertsPage() {
       soundEngine.play("P4");
       toast.info("Đã tiếp nhận xử lý sự cố (MTTA đã ghi nhận).", "TIẾP NHẬN SOC");
       await loadAlerts();
-    } catch (err: any) {
-      toast.error(err?.message || "Lỗi khi tiếp nhận cảnh báo.", "THAO TÁC THẤT BẠI");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Lỗi khi tiếp nhận cảnh báo.", "THAO TẤT THẤT BẠI");
     }
   };
 
@@ -362,8 +382,8 @@ export default function AlertsPage() {
       await api.alerts.assign(id, assignedToId);
       toast.success("Đã phân công trực ca xử lý sự cố.", "PHÂN CÔNG SOC");
       await loadAlerts();
-    } catch (err: any) {
-      toast.error(err?.message || "Không thể phân công người xử lý.", "LỖI");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Không thể phân công người xử lý.", "LỖI");
     }
   };
 
@@ -373,8 +393,8 @@ export default function AlertsPage() {
       await api.alerts.addNote(id, newTimelineNote.trim());
       setNewTimelineNote("");
       await loadAlertDetail(id);
-    } catch (err: any) {
-      toast.error(err?.message || "Không thể thêm ghi chú.", "LỖI");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Không thể thêm ghi chú.", "LỖI");
     }
   };
 
@@ -392,8 +412,8 @@ export default function AlertsPage() {
         toast.success(`Đã xác nhận ${acked} cảnh báo P3/P4.`, "XÁC NHẬN CẢNH BÁO");
       }
       await loadAlerts();
-    } catch (err: any) {
-      toast.error(err?.message || "Lỗi khi xác nhận cảnh báo trong CSDL.", "THAO TÁC THẤT BẠI");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Lỗi khi xác nhận cảnh báo trong CSDL.", "THAO TÁC THẤT BẠI");
     }
   };
 
@@ -416,8 +436,8 @@ export default function AlertsPage() {
       soundEngine.play("GRANTED");
       toast.success("Đã đóng sự cố và ghi nhận MTTR thành công!", "HOÀN TẤT XỬ LÝ");
       await loadAlerts();
-    } catch (err: any) {
-      toast.error(err?.message || "Lỗi khi cập nhật trạng thái cảnh báo.", "THAO TÁC THẤT BẠI");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Lỗi khi cập nhật trạng thái cảnh báo.", "THAO TÁC THẤT BẠI");
     }
   };
 
@@ -442,8 +462,8 @@ export default function AlertsPage() {
         soundEngine.play("GRANTED");
         toast.warning("Đã gửi lệnh MỞ CỬA THỦ CÔNG (có ghi Audit Log).", "ĐIỀU KHIỂN CỬA");
       }
-    } catch (err: any) {
-      toast.error(err?.message || "Không thể điều khiển cửa.", "LỖI THIẾT BỊ");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Không thể điều khiển cửa.", "LỖI THIẾT BỊ");
     }
   };
 
@@ -456,8 +476,8 @@ export default function AlertsPage() {
       toast.success(`Đã cập nhật SLA cho mức ${pol.priority}.`, "CHÍNH SÁCH SLA");
       const refreshed = await api.alerts.getPolicies();
       setPolicies(Array.isArray(refreshed) ? refreshed : []);
-    } catch (err: any) {
-      toast.error(err?.message || "Không thể cập nhật chính sách SLA.", "LỖI");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Không thể cập nhật chính sách SLA.", "LỖI");
     }
   };
 
@@ -480,7 +500,7 @@ export default function AlertsPage() {
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <select
                 value={timeRange}
-                onChange={(e) => setTimeRange(e.target.value as any)}
+                onChange={(e) => setTimeRange(e.target.value as "24h" | "7d" | "30d" | "all")}
                 style={{ padding: "8px 12px", background: "rgba(255,255,255,0.04)", border: "1px solid var(--border)", borderRadius: 10, color: "var(--text-secondary)", fontSize: 12, cursor: "pointer", outline: "none" }}
               >
                 <option value="all">Toàn bộ thời gian</option>
@@ -490,7 +510,7 @@ export default function AlertsPage() {
               </select>
               <select
                 value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value as any)}
+                onChange={(e) => setStatusFilter(e.target.value as "ALL" | AlertStatus)}
                 style={{ padding: "8px 12px", background: "rgba(255,255,255,0.04)", border: "1px solid var(--border)", borderRadius: 10, color: "var(--text-secondary)", fontSize: 12, cursor: "pointer", outline: "none" }}
               >
                 <option value="ALL">Tất cả trạng thái</option>
@@ -502,7 +522,7 @@ export default function AlertsPage() {
               </select>
               <select
                 value={priorityFilter}
-                onChange={(e) => setPriorityFilter(e.target.value as any)}
+                onChange={(e) => setPriorityFilter(e.target.value as "ALL" | Priority)}
                 style={{ padding: "8px 12px", background: "rgba(255,255,255,0.04)", border: "1px solid var(--border)", borderRadius: 10, color: "var(--text-secondary)", fontSize: 12, cursor: "pointer", outline: "none" }}
               >
                 <option value="ALL">Tất cả cấp độ (P1–P4)</option>
@@ -895,7 +915,7 @@ export default function AlertsPage() {
               {policies.map((pol, idx) => (
                 <div key={pol.priority} style={{ padding: 12, borderRadius: 10, border: "1px solid var(--border)", background: "rgba(255,255,255,0.02)", display: "grid", gridTemplateColumns: "1fr 130px 130px auto", gap: 10, alignItems: "center" }}>
                   <div>
-                    <div style={{ fontSize: 13, fontWeight: 700, color: priorityConfig[pol.priority]?.color || "var(--text-primary)" }}>{pol.priority} — {pol.name}</div>
+                    <div style={{ fontSize: 13, fontWeight: 700, color: priorityConfig[pol.priority as Priority]?.color || "var(--text-primary)" }}>{pol.priority} — {pol.name}</div>
                     <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Kênh: {pol.channels.join(", ")}</div>
                   </div>
                   <div>

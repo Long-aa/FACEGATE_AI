@@ -76,9 +76,24 @@ class AlertThrottler:
 
         now_ts = time.monotonic()
         with self._lock:
-            last_ts = self._history.get(key)
+            last_entry = self._history.get(key)
+            if isinstance(last_entry, tuple):
+                last_ts, _ = last_entry
+            else:
+                last_ts = last_entry
+
+            if len(self._history) > 1000:
+                expired_keys = [
+                    k for k, v in self._history.items()
+                    if (now_ts - (v[0] if isinstance(v, tuple) else v)) > (v[1] if isinstance(v, tuple) else 3600.0)
+                ]
+                for ek in expired_keys:
+                    self._history.pop(ek, None)
+                if len(self._history) > 2000:
+                    self._history.clear()
+
             if last_ts is None or (now_ts - last_ts) >= min_interval_seconds:
-                self._history[key] = now_ts
+                self._history[key] = (now_ts, min_interval_seconds)  # type: ignore[assignment]
                 return True
             return False
 

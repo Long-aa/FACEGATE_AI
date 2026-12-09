@@ -4,11 +4,12 @@ Camera management endpoints for FaceGate AI.
 Provides camera CRUD operations, connection testing, and status toggling
 directly from the relational database with comprehensive audit logging.
 """
+from urllib.parse import urlparse, urlunparse
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_active_admin, get_current_user
+from app.core.security import get_current_active_admin, normalize_role, require_permission
 from app.database.session import get_db
 from app.models.audit import AuditLog
 from app.models.camera import Camera
@@ -37,15 +38,23 @@ router = APIRouter()
 # ---------------------------------------------------------------------------
 # Helper Functions
 # ---------------------------------------------------------------------------
-def _format_camera_response(cam: Camera) -> CameraOut:
-    """Format a Camera SQLAlchemy model instance into a standard CameraOut schema.
+def _mask_rtsp_credentials(url: Optional[str]) -> Optional[str]:
+    if not url:
+        return url
+    try:
+        parsed = urlparse(url)
+        if parsed.username or parsed.password:
+            host_part = parsed.hostname or ""
+            port_part = f":{parsed.port}" if parsed.port else ""
+            masked_netloc = f"***:***@{host_part}{port_part}"
+            return urlunparse((parsed.scheme, masked_netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
+    except Exception:
+        pass
+    return url
 
-    Args:
-        cam (Camera): Database camera model.
 
-    Returns:
-        CameraOut: Serialized camera response object.
-    """
+def _format_camera_response(cam: Camera, include_credentials: bool = False) -> CameraOut:
+    """Format a Camera SQLAlchemy model instance into a standard CameraOut schema."""
     return CameraOut(
         id=cam.id,
         camera_code=cam.camera_code,
@@ -53,14 +62,14 @@ def _format_camera_response(cam: Camera) -> CameraOut:
         location=cam.location,
         camera_type=cam.camera_type,
         status=cam.status,
-        rtsp_url=cam.rtsp_url,
+        rtsp_url=cam.rtsp_url if include_credentials else _mask_rtsp_credentials(cam.rtsp_url),
         ip_address=cam.ip_address,
         fps=cam.fps,
         latency=cam.latency,
         resolution=cam.resolution,
         res_label=cam.res_label,
         door_id=cam.door_id,
-        door_name=cam.door.name if cam.door else None,
+        door_name=cam.door.name if cam.door and not getattr(cam.door, "is_deleted", False) else None,
         created_at=cam.created_at,
     )
 
@@ -102,24 +111,12 @@ def _find_camera_by_id_or_code(camera_id: str, db: Session) -> Camera:
 def list_cameras(
     q: Optional[str] = Query(None, description="Search by name or camera code"),
     status: Optional[str] = Query(None, description="Filter by status (Online, Offline)"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("cameras:view")),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Retrieve a list of active cameras filtered by keyword or status.
-
-    Args:
-        q (Optional[str]): Text search query matching name or code.
-        status (Optional[str]): Operational status filter.
-        current_user (User): Authenticated user session.
-        db (Session): Database session.
-
-    Returns:
-        List[CameraOut]: List of matching camera records.
-    """
-    # Step 1: Initialize base query for non-deleted cameras
+    """Retrieve a list of active cameras filtered by keyword or status."""
     query = db.query(Camera).filter(Camera.is_deleted == False)
 
-    # Step 2: Apply search filtering
     if q:
         search_pattern = f"%{q.strip()}%"
         query = query.filter((Camera.name.ilike(search_pattern)) | (Camera.camera_code.ilike(search_pattern)))
@@ -127,9 +124,9 @@ def list_cameras(
     if status:
         query = query.filter(Camera.status == status)
 
-    # Step 3: Fetch and format results
+    is_admin = bool(getattr(current_user, "is_superuser", False) or normalize_role(current_user.role) == "ADMIN")
     cameras = query.order_by(Camera.camera_code.asc()).all()
-    return [_format_camera_response(c) for c in cameras]
+    return [_format_camera_response(c, include_credentials=is_admin) for c in cameras]
 
 
 @router.post("", response_model=CameraOut, status_code=status.HTTP_201_CREATED)
@@ -138,33 +135,20 @@ def create_camera(
     current_user: User = Depends(get_current_active_admin),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Create a new camera profile and record the audit log.
-
-    Args:
-        payload (CameraCreate): New camera payload.
-        current_user (User): Administrator user performing the creation.
-        db (Session): Database session.
-
-    Returns:
-        CameraOut: Newly created camera details.
-
-    Raises:
-        HTTPException: 400 status code if camera_code is already registered.
-    """
-    # Step 1: Validate camera code uniqueness
-    existing_camera = db.query(Camera).filter(Camera.camera_code == payload.camera_code).first()
+    """Create a new camera profile and record the audit log."""
+    existing_camera = db.query(Camera).filter(Camera.camera_code == payload.camera_code, Camera.is_deleted == False).first()
     if existing_camera:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Mã camera '{payload.camera_code}' đã tồn tại.",
         )
 
-    # Step 2: Resolve door association if provided
     door = None
     if payload.door_id:
-        door = db.query(Door).filter(Door.id == payload.door_id).first()
+        door = db.query(Door).filter(Door.id == payload.door_id, Door.is_deleted == False).first()
+        if not door:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy cửa liên kết")
 
-    # Step 3: Initialize camera instance
     is_online = bool(payload.rtsp_url)
     camera = Camera(
         camera_code=payload.camera_code,
@@ -184,7 +168,6 @@ def create_camera(
     db.add(camera)
     db.flush()
 
-    # Step 4: Write audit trail
     audit_entry = AuditLog(
         action="CAMERA_CREATE",
         user_id=current_user.id,
@@ -197,12 +180,12 @@ def create_camera(
     db.commit()
     db.refresh(camera)
 
-    return _format_camera_response(camera)
+    return _format_camera_response(camera, include_credentials=True)
 
 
 @router.get("/streams/status", response_model=Dict[str, Any])
 def get_rtsp_streams_status(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("cameras:view")),
 ) -> Any:
     """Return status of server-side 24/7 RTSP AI ingestion workers."""
     return {"streams": rtsp_stream_manager.get_statuses()}
@@ -244,21 +227,13 @@ async def stop_camera_ai_stream(
 @router.get("/{camera_id}", response_model=CameraOut)
 def get_camera(
     camera_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("cameras:view")),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Retrieve single camera details by ID or code.
-
-    Args:
-        camera_id (str): Camera identifier or code.
-        current_user (User): Authenticated user.
-        db (Session): Database session.
-
-    Returns:
-        CameraOut: Camera entity response.
-    """
+    """Retrieve single camera details by ID or code."""
     cam = _find_camera_by_id_or_code(camera_id, db)
-    return _format_camera_response(cam)
+    is_admin = bool(getattr(current_user, "is_superuser", False) or normalize_role(current_user.role) == "ADMIN")
+    return _format_camera_response(cam, include_credentials=is_admin)
 
 
 @router.put("/{camera_id}", response_model=CameraOut)
@@ -333,6 +308,7 @@ def delete_camera(
 @router.post("/{camera_id}/test", response_model=CameraTestResponse)
 def test_camera_connection(
     camera_id: str,
+    current_user: User = Depends(require_permission("cameras:manage")),
     db: Session = Depends(get_db),
 ) -> Any:
     """Test real TCP/RTSP connectivity and latency of a camera (with virtual fallback)."""

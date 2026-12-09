@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { login, getSession, getDefaultRouteForRole } from "@/lib/auth";
 
@@ -267,6 +267,8 @@ function DemoHint({ onFill }: { onFill: (u: string, p: string) => void }) {
   );
 }
 
+const emptySubscribe = () => () => {};
+
 // ─── Main Login Page ──────────────────────────────────────────────────────────
 export default function LoginPage() {
   const router = useRouter();
@@ -276,17 +278,17 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [shake, setShake] = useState(false);
-  const [mounted, setMounted] = useState(false);
+  const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
   const [success, setSuccess] = useState(false);
 
   useEffect(() => {
-    setMounted(true);
+    if (!mounted) return;
     // If already logged in → redirect to role-appropriate home route
     const existing = getSession();
     if (existing) {
       router.replace(getDefaultRouteForRole(existing.user.role));
     }
-  }, [router]);
+  }, [mounted, router]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -309,9 +311,9 @@ export default function LoginPage() {
         setError("Sai email/tên đăng nhập hoặc mật khẩu.");
         triggerShake();
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setLoading(false);
-      setError(err?.message || "Không thể kết nối đến máy chủ xác thực.");
+      setError(err instanceof Error ? err.message : "Không thể kết nối đến máy chủ xác thực.");
       triggerShake();
     }
   };

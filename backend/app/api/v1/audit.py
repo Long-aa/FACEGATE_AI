@@ -12,13 +12,14 @@ import io
 import json
 import math
 from typing import Any, Dict, Optional
-from fastapi import APIRouter, Body, Depends, Query, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 from sqlalchemy import or_
 from sqlalchemy.orm import Query as SqlQuery, Session
 
 from app.core.config import settings
 from app.core.security import get_current_active_admin
+from app.core.utils import VIETNAM_TIMEZONE, sanitize_csv_cell
 from app.database.session import get_db
 from app.models.audit import AuditLog
 from app.models.user import User
@@ -113,20 +114,32 @@ def _apply_audit_filters(
     if user_name and user_name.strip():
         query = query.filter(AuditLog.user_name.ilike(f"%{user_name.strip()}%"))
 
-    # 5. Temporal range filters
-    if date_from:
+    # 5. Temporal range filters (UTC+7 aware)
+    if date_from and date_from.strip():
         try:
-            parsed_from = datetime.fromisoformat(date_from)
+            parsed_from = datetime.fromisoformat(date_from.strip().replace("Z", "+00:00"))
+            if parsed_from.tzinfo is None:
+                parsed_from = parsed_from.replace(tzinfo=VIETNAM_TIMEZONE)
             query = query.filter(AuditLog.created_at >= parsed_from)
-        except (ValueError, TypeError):
-            pass
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Tham số date_from '{date_from}' không đúng định dạng ISO.",
+            ) from exc
 
-    if date_to:
+    if date_to and date_to.strip():
         try:
-            parsed_to = datetime.fromisoformat(date_to)
+            parsed_to = datetime.fromisoformat(date_to.strip().replace("Z", "+00:00"))
+            if parsed_to.tzinfo is None:
+                parsed_to = parsed_to.replace(tzinfo=VIETNAM_TIMEZONE)
+            if len(date_to.strip()) == 10:
+                parsed_to = parsed_to.replace(hour=23, minute=59, second=59, microsecond=999999)
             query = query.filter(AuditLog.created_at <= parsed_to)
-        except (ValueError, TypeError):
-            pass
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Tham số date_to '{date_to}' không đúng định dạng ISO.",
+            ) from exc
 
     return query
 
@@ -244,22 +257,28 @@ def export_audit_logs(
     ])
 
     for log in logs:
-        timestamp_str = log.created_at.strftime("%Y-%m-%d %H:%M:%S") if log.created_at else ""
+        ts_raw = log.created_at
+        if ts_raw is not None:
+            if ts_raw.tzinfo is None:
+                ts_raw = ts_raw.replace(tzinfo=timezone.utc)
+            timestamp_str = ts_raw.astimezone(VIETNAM_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            timestamp_str = ""
         writer.writerow([
-            log.id,
-            timestamp_str,
-            log.user_name or "He thong",
-            log.action,
-            log.entity_type or "",
-            log.entity_id or "",
-            log.ip_address or DEFAULT_IP_ADDRESS,
-            str(log.details) if log.details else "",
+            sanitize_csv_cell(log.id),
+            sanitize_csv_cell(timestamp_str),
+            sanitize_csv_cell(log.user_name or "He thong"),
+            sanitize_csv_cell(log.action),
+            sanitize_csv_cell(log.entity_type or ""),
+            sanitize_csv_cell(log.entity_id or ""),
+            sanitize_csv_cell(log.ip_address or DEFAULT_IP_ADDRESS),
+            sanitize_csv_cell(str(log.details) if log.details else ""),
         ])
 
     csv_payload = "\ufeff" + output.getvalue()
     digest = hashlib.sha256(csv_payload.encode("utf-8")).hexdigest()
     signature = hmac.new(settings.SECRET_KEY.encode("utf-8"), csv_payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    export_filename = f"nhat_ky_he_thong_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    export_filename = f"nhat_ky_he_thong_{datetime.now(VIETNAM_TIMEZONE).strftime('%Y%m%d_%H%M%S')}.csv"
 
     return Response(
         content=csv_payload,

@@ -5,7 +5,7 @@
  * temporal smoothing (EMA + median filter), stability detection, and anti-spoofing / anti-cheating checks.
  */
 
-import { FilesetResolver, FaceLandmarker } from "@mediapipe/tasks-vision";
+import { FilesetResolver, FaceLandmarker, NormalizedLandmark } from "@mediapipe/tasks-vision";
 
 export type HeadPoseStep = 0 | 1 | 2 | 3 | 4; // 0: Nhìn thẳng, 1: Nghiêng trái, 2: Nghiêng phải, 3: Ngửa nhẹ, 4: Cúi nhẹ
 
@@ -92,7 +92,7 @@ export interface HeadPoseAnalysisFrame {
   lux: number;
   isMirrored: boolean;
   timestamp: number;
-  landmarks?: any[];
+  landmarks?: NormalizedLandmark[];
 }
 
 export const POSE_STEP_META = [
@@ -148,7 +148,7 @@ class HeadPoseDetector {
       }
 
       // 2. Load model locally from /models/face_landmarker.task
-      let modelPath = "/models/face_landmarker.task";
+      const modelPath = "/models/face_landmarker.task";
       
       this.landmarker = await FaceLandmarker.createFromOptions(vision, {
         baseOptions: {
@@ -163,9 +163,9 @@ class HeadPoseDetector {
 
       this.isInitializing = false;
       return true;
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Failed to initialize FaceLandmarker:", err);
-      this.initError = err?.message || "Unknown error";
+      this.initError = err instanceof Error ? err.message : "Unknown error";
       this.isInitializing = false;
       return false;
     }

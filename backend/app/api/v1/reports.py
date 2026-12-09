@@ -20,6 +20,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.security import require_permission
+from app.core.utils import sanitize_csv_cell
 from app.database.session import get_db
 from app.models.access_log import AccessLog
 from app.models.alert import Alert
@@ -558,6 +559,17 @@ def get_report_summary(
     )
 
 
+def _csv_writer(output: io.StringIO) -> Any:
+    """Return a CSV writer wrapper that escapes Excel formula prefixes on every cell."""
+    raw_writer = csv.writer(output)
+
+    class _SafeCsvWriter:
+        def writerow(self, row: List[Any]) -> Any:
+            return raw_writer.writerow([sanitize_csv_cell(cell) for cell in row])
+
+    return _SafeCsvWriter()
+
+
 @router.get("/export")
 def export_report_csv(
     range_type: str = Query("today"),
@@ -573,7 +585,7 @@ def export_report_csv(
     summary = get_report_summary(range_type, start_date, end_date, site_id, department, door_id, current_user, db)
 
     output = io.StringIO()
-    writer = csv.writer(output)
+    writer = _csv_writer(output)
     writer.writerow(["BÁO CÁO TỔNG HỢP AN NINH & VẬN HÀNH FACEGATE AI", f"Kỳ: {summary.start_date} -> {summary.end_date}"])
     writer.writerow([])
 
@@ -664,7 +676,7 @@ def export_attendance_csv(
     s = res["summary"]
 
     output = io.StringIO()
-    writer = csv.writer(output)
+    writer = _csv_writer(output)
     writer.writerow(["BẢNG CHẤM CÔNG NHẬN DIỆN KHUÔN MẶT - FACEGATE AI", f"Ngày: {date_str}", f"Ca: {s['shift_name']} ({s['work_start']}-{s['work_end']})"])
     writer.writerow([
         f"Tổng NV: {s['total_employees']}",
@@ -731,7 +743,7 @@ def export_attendance_period_csv(
     """Export monthly / range HR payroll attendance summary to UTF-8 BOM CSV."""
     report = get_attendance_period_summary(start_date, end_date, department, current_user, db)
     output = io.StringIO()
-    writer = csv.writer(output)
+    writer = _csv_writer(output)
     writer.writerow(["BẢNG TỔNG HỢP CÔNG TÍNH LƯƠNG THEO KỲ - FACEGATE AI", f"{report['start_date']} -> {report['end_date']}"])
     writer.writerow([
         f"Ngày công chuẩn: {report['standard_work_days']}",
@@ -785,7 +797,7 @@ def export_attendance_matrix_csv(
     """Export Monthly D1..D31 Payroll Matrix to UTF-8 BOM CSV."""
     matrix = compute_monthly_matrix(db, month_str=month, department=department)
     output = io.StringIO()
-    writer = csv.writer(output)
+    writer = _csv_writer(output)
     writer.writerow([f"BẢNG CÔNG MA TRẬN THÁNG {matrix['month']} - FACEGATE AI", f"Công chuẩn: {matrix['standard_work_days']}"])
     writer.writerow(["Quy ước: X=Đủ công | OT=Tăng ca | M=Đi muộn | S=Về sớm | Q=Thiếu Checkout | P=Phép/Giải trình | V=Vắng | T7/CN=Cuối tuần"])
     writer.writerow([])
@@ -910,7 +922,7 @@ def export_security_risk_csv(
     s = rep["summary"]
     p = rep["security_posture"]
     output = io.StringIO()
-    writer = csv.writer(output)
+    writer = _csv_writer(output)
     writer.writerow(["BÁO CÁO PHÂN TÍCH RỦI RO & AN NINH SOC - FACEGATE AI", f"Kỳ: {rep['start_date']} -> {rep['end_date']}"])
     writer.writerow([
         f"Điểm An Ninh: {p['score']}/100 (Hạng {p['grade']} - {p['status_label']})",
@@ -1028,7 +1040,7 @@ def export_sla_compliance_csv(
     """Export P1-P4 SLA Compliance Report as UTF-8 BOM CSV."""
     report = _compute_sla_compliance_report(db, range_type)
     output = io.StringIO()
-    writer = csv.writer(output)
+    writer = _csv_writer(output)
     writer.writerow(["BÁO CÁO TUÂN THỦ SLA XỬ LÝ CẢNH BÁO - FACEGATE AI", f"Phạm vi: {report['range']}"])
     writer.writerow([f"Tổng sự cố: {report['total_incidents']}", f"Đã đóng: {report['total_resolved']}", f"Tỷ lệ đạt SLA: {report['overall_compliance_rate']}%"])
     writer.writerow([])

@@ -1,10 +1,12 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { logout, getSession, normalizeRole, getAllowedRoutes, getDefaultRouteForRole } from "@/lib/auth";
 import { api } from "@/lib/api";
+
+const emptySubscribe = () => () => {};
 
 interface NavItem {
   href: string;
@@ -145,35 +147,35 @@ function getRoleBadge(role: string): { label: string; color: string } {
 export function Sidebar() {
   const pathname = usePathname();
   const router = useRouter();
+  const isClient = useSyncExternalStore(emptySubscribe, () => true, () => false);
   const [hoveredItem, setHoveredItem] = useState<string | null>(null);
   const [unresolvedAlerts, setUnresolvedAlerts] = useState<number>(0);
-  const [userRole, setUserRole] = useState<string>("STAFF");
-  const [userName, setUserName] = useState<string>("");
+
+  const session = isClient ? getSession() : null;
+  const userRole = session?.user.role || "STAFF";
+  const userName = session?.user.name || "";
 
   const isActive = (href: string) => pathname === href || pathname.startsWith(href + "/");
 
-  // Lấy role từ session và kiểm tra quyền truy cập route hiện tại
+  // Kiểm tra quyền truy cập route hiện tại
   useEffect(() => {
-    const session = getSession();
+    if (!isClient) return;
     if (!session) {
       router.replace("/login");
       return;
     }
-    const role = session.user.role || "STAFF";
-    setUserRole(role);
-    setUserName(session.user.name || "");
-
-    const allowed = getAllowedRoutes(role);
+    const allowed = getAllowedRoutes(session.user.role || "STAFF");
     const isRouteAllowed = allowed.some(
       (r) => pathname === r || pathname.startsWith(r + "/")
     );
     if (!isRouteAllowed) {
-      router.replace(getDefaultRouteForRole(role));
+      router.replace(getDefaultRouteForRole(session.user.role || "STAFF"));
     }
-  }, [pathname, router]);
+  }, [isClient, session, pathname, router]);
 
   // Chỉ fetch alert count nếu role có quyền xem alerts
   useEffect(() => {
+    if (!isClient || !session) return;
     const r = normalizeRole(userRole);
     if (r !== "ADMIN" && r !== "SECURITY") return;
 

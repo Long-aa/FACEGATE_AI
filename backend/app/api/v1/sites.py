@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_active_admin, get_current_user
+from app.core.security import get_current_active_admin, get_current_user, require_permission
 from app.database.session import get_db
 from app.models.alert import Alert
 from app.models.audit import AuditLog
@@ -91,7 +91,7 @@ def _serialize_site(site: Site, db: Session) -> Dict[str, Any]:
 
 @router.get("", response_model=List[Dict[str, Any]])
 def list_sites(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("doors:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """List all active sites along with their security zones."""
@@ -176,7 +176,7 @@ def delete_site(
 @router.get("/zones", response_model=List[Dict[str, Any]])
 def list_zones(
     site_id: Optional[str] = None,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("doors:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     query = db.query(Zone).filter(Zone.is_deleted == False)

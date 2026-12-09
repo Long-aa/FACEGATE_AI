@@ -3,7 +3,7 @@ Common Pydantic request and response schemas for FaceGate AI.
 """
 from datetime import datetime
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -33,7 +33,7 @@ class UserProfileResponse(BaseModel):
     role: str
     status: str
     is_superuser: bool
-    avatar_url: Optional[str]
+    avatar_url: Optional[str] = None
     has_face_registration: bool
     permissions: List[str] = []
 
@@ -56,6 +56,17 @@ class UserCreate(BaseModel):
     access_areas: Optional[List[str]] = None
     avatar_url: Optional[str] = None
 
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or v == "":
+            return v
+        if len(v) < 6:
+            raise ValueError("Mật khẩu phải có ít nhất 6 ký tự")
+        if len(v.encode("utf-8")) > 72:
+            raise ValueError("Mật khẩu không được vượt quá 72 byte")
+        return v
+
 
 class UserUpdate(BaseModel):
     full_name: Optional[str] = None
@@ -69,6 +80,17 @@ class UserUpdate(BaseModel):
     card_number: Optional[str] = None
     access_areas: Optional[List[str]] = None
     avatar_url: Optional[str] = None
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or v == "":
+            return v
+        if len(v) < 6:
+            raise ValueError("Mật khẩu phải có ít nhất 6 ký tự")
+        if len(v.encode("utf-8")) > 72:
+            raise ValueError("Mật khẩu không được vượt quá 72 byte")
+        return v
 
 
 class UserStatusUpdate(BaseModel):

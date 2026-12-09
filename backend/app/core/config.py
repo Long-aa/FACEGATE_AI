@@ -13,7 +13,10 @@ class Settings(BaseSettings):
     # API
     API_V1_STR: str = "/api/v1"
     PROJECT_NAME: str = "FaceGate AI"
+    ENVIRONMENT: str = "development"
     DEBUG: Union[bool, str] = False
+    METRICS_PUBLIC: bool = False
+    ALLOW_SIMULATION_RECOGNITION: bool = False
 
     @field_validator("DEBUG", mode="before")
     @classmethod
@@ -23,6 +26,17 @@ class Settings(BaseSettings):
         if isinstance(v, str):
             return v.lower() in ("true", "1", "yes", "on")
         return bool(v)
+
+    def validate_runtime_security(self) -> List[str]:
+        """Return security warnings when default secrets are active."""
+        warnings: List[str] = []
+        if self.SECRET_KEY == "facegate-ai-super-secret-key-production-2026":
+            warnings.append("SECRET_KEY is using the default fallback value; override via environment variable.")
+        if self.INTERNAL_SERVICE_KEY == "facegate-internal-secret-key":
+            warnings.append("INTERNAL_SERVICE_KEY is using the default fallback value; override via environment variable.")
+        if self.DB_PASSWORD == "postgres" and not self.DATABASE_URL:
+            warnings.append("DB_PASSWORD is using the default fallback value.")
+        return warnings
 
     # Security
     SECRET_KEY: str = "facegate-ai-super-secret-key-production-2026"

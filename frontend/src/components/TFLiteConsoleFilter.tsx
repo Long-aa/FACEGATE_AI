@@ -30,7 +30,7 @@ export function TFLiteConsoleFilter() {
       );
     };
 
-    console.error = (...args: any[]) => {
+    console.error = (...args: unknown[]) => {
       const firstArg = typeof args[0] === "string" ? args[0] : "";
       if (isSuppressed(firstArg)) {
         return;
@@ -38,7 +38,7 @@ export function TFLiteConsoleFilter() {
       originalConsoleError(...args);
     };
 
-    console.warn = (...args: any[]) => {
+    console.warn = (...args: unknown[]) => {
       const firstArg = typeof args[0] === "string" ? args[0] : "";
       if (isSuppressed(firstArg)) {
         return;
@@ -46,7 +46,7 @@ export function TFLiteConsoleFilter() {
       originalConsoleWarn(...args);
     };
 
-    console.log = (...args: any[]) => {
+    console.log = (...args: unknown[]) => {
       const firstArg = typeof args[0] === "string" ? args[0] : "";
       if (isSuppressed(firstArg)) {
         return;

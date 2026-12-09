@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, List, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.core.security import get_current_active_admin, require_permission
@@ -128,19 +129,41 @@ def list_alerts(
         query = query.limit(limit)
 
     alerts = query.all()
-    all_in_range = base_query.all()
 
-    total = len(all_in_range)
-    unresolved_count = sum(1 for a in all_in_range if a.status in (STATUS_UNRESOLVED, STATUS_ESCALATED))
-    critical_count = sum(1 for a in all_in_range if a.severity == SEVERITY_CRITICAL)
-    warning_count = sum(1 for a in all_in_range if a.severity == SEVERITY_WARNING)
-    info_count = sum(1 for a in all_in_range if a.severity == SEVERITY_INFO)
-    p1_count = sum(1 for a in all_in_range if (a.priority or "P3") == "P1")
-    p2_count = sum(1 for a in all_in_range if (a.priority or "P3") == "P2")
-    p3_count = sum(1 for a in all_in_range if (a.priority or "P3") == "P3")
-    p4_count = sum(1 for a in all_in_range if (a.priority or "P3") == "P4")
-    escalated_count = sum(1 for a in all_in_range if a.status == STATUS_ESCALATED)
-    sla_breached_count = sum(1 for a in all_in_range if _is_sla_breached(a, now))
+    agg_row = (
+        base_query.with_entities(
+            func.count(Alert.id).label("total"),
+            func.sum(case((Alert.status.in_([STATUS_UNRESOLVED, STATUS_ESCALATED]), 1), else_=0)).label("unresolved"),
+            func.sum(case((Alert.severity == SEVERITY_CRITICAL, 1), else_=0)).label("critical"),
+            func.sum(case((Alert.severity == SEVERITY_WARNING, 1), else_=0)).label("warning"),
+            func.sum(case((Alert.severity == SEVERITY_INFO, 1), else_=0)).label("info"),
+            func.sum(case((func.coalesce(Alert.priority, "P3") == "P1", 1), else_=0)).label("p1"),
+            func.sum(case((func.coalesce(Alert.priority, "P3") == "P2", 1), else_=0)).label("p2"),
+            func.sum(case((func.coalesce(Alert.priority, "P3") == "P3", 1), else_=0)).label("p3"),
+            func.sum(case((func.coalesce(Alert.priority, "P3") == "P4", 1), else_=0)).label("p4"),
+            func.sum(case((Alert.status == STATUS_ESCALATED, 1), else_=0)).label("escalated"),
+        )
+        .one()
+    )
+
+    total = int(agg_row.total or 0)
+    unresolved_count = int(agg_row.unresolved or 0)
+    critical_count = int(agg_row.critical or 0)
+    warning_count = int(agg_row.warning or 0)
+    info_count = int(agg_row.info or 0)
+    p1_count = int(agg_row.p1 or 0)
+    p2_count = int(agg_row.p2 or 0)
+    p3_count = int(agg_row.p3 or 0)
+    p4_count = int(agg_row.p4 or 0)
+    escalated_count = int(agg_row.escalated or 0)
+
+    open_due_alerts = (
+        base_query.filter(
+            Alert.status.notin_(CLOSED_STATUSES),
+            (Alert.ack_due_at.isnot(None)) | (Alert.resolve_due_at.isnot(None)),
+        ).all()
+    )
+    sla_breached_count = sum(1 for a in open_due_alerts if _is_sla_breached(a, now))
 
     return AlertListResponse(
         items=[_format_alert_response(a, db=db) for a in alerts],

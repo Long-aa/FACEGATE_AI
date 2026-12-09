@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useCallback, useRef } from "react";
+import { NormalizedLandmark } from "@mediapipe/tasks-vision";
 import { Sidebar } from "@/components/navigation/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
 import { api } from "@/lib/api";
@@ -15,7 +16,7 @@ import {
   HeadPoseAnalysisFrame,
   POSE_STEP_META,
 } from "@/lib/headPoseService";
-import { extractGeometricFaceVector } from "@/lib/recognitionPipeline";
+import { averageNormalizedVectors, extractGeometricFaceVector, GEOMETRIC_VECTOR_ALGO } from "@/lib/recognitionPipeline";
 
 interface User {
   id: string;
@@ -70,11 +71,8 @@ function UserAvatar({
   borderRadius?: number;
   fontSize?: number;
 }) {
-  const [imgError, setImgError] = useState(false);
-
-  useEffect(() => {
-    setImgError(false);
-  }, [user.avatarUrl]);
+  const [imgErrorKey, setImgErrorKey] = useState<string | null>(null);
+  const imgError = imgErrorKey === (user.avatarUrl || null);
 
   if (user.avatarUrl && !imgError) {
     return (
@@ -93,10 +91,11 @@ function UserAvatar({
           justifyContent: "center",
         }}
       >
+        {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
           src={user.avatarUrl}
           alt={user.name}
-          onError={() => setImgError(true)}
+          onError={() => setImgErrorKey(user.avatarUrl || null)}
           style={{
             width: "100%",
             height: "100%",
@@ -203,7 +202,15 @@ function ViewDetailModal({
       try {
         const res = await api.users.getHistory(user.id);
         if (Array.isArray(res)) {
-          setHistory(res.map((item: any) => ({
+          interface UserHistoryItemDto {
+            location?: string;
+            camera_name?: string;
+            door_name?: string;
+            access_time?: string;
+            status?: string;
+            confidence?: number;
+          }
+          setHistory((res as UserHistoryItemDto[]).map((item) => ({
             location: item.location || `${item.camera_name || "Cam 01"} - ${item.door_name || "Cửa chính"}`,
             time: item.access_time ? item.access_time.split("T")[1]?.slice(0, 8) : "08:15:22",
             day: item.access_time ? item.access_time.split("T")[0] : "Hôm nay",
@@ -401,7 +408,7 @@ function EditModal({
       });
       setForm(f => ({ ...f, avatarUrl: compressed }));
       notify.success("Đã chọn & tối ưu ảnh đại diện (< 150KB). Bấm 'Lưu thay đổi' để lưu.", "ẢNH ĐẠI DIỆN");
-    } catch (err: any) {
+    } catch {
       notify.error("Không thể đọc/nén tệp ảnh đã chọn!", "LỖI TẢI ẢNH");
     } finally {
       setUploadingAvatar(false);
@@ -421,9 +428,9 @@ function EditModal({
     try {
       await onSave(form);
       onClose();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Save error:", err);
-      notify.error(err?.message || "Lỗi khi lưu thông tin vào CSDL!", "LỖI LƯU TRỮ");
+      notify.error(err instanceof Error ? err.message : "Lỗi khi lưu thông tin vào CSDL!", "LỖI LƯU TRỮ");
     } finally {
       setSaving(false);
     }
@@ -580,15 +587,25 @@ function EditModal({
 }
 
 // ─── Modal: Thêm người dùng mới ─────────────────────────────────────────────
-function CreateUserModal({ onClose, onCreate }: { onClose: () => void; onCreate: (userData: any) => Promise<void> }) {
-  const [form, setForm] = useState({
+interface CreateUserModalPayload {
+  full_name: string;
+  email: string;
+  employee_id: string;
+  department: string;
+  position: string;
+  phone?: string;
+  password?: string;
+}
+
+function CreateUserModal({ onClose, onCreate }: { onClose: () => void; onCreate: (userData: CreateUserModalPayload) => Promise<void> }) {
+  const [form, setForm] = useState(() => ({
     name: "",
     email: "",
     employeeId: `EMP-${Math.floor(1000 + Math.random() * 9000)}`,
     department: "Khối Kỹ thuật & R&D",
     role: "Kỹ sư",
     phone: "",
-  });
+  }));
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -640,7 +657,7 @@ function CreateUserModal({ onClose, onCreate }: { onClose: () => void; onCreate:
                   readOnly
                   tabIndex={-1}
                   value={form.employeeId}
-                  onChange={() => {}}
+                  onChange={() => { }}
                   title="Mã nhân viên tự tạo dạng EMP-xxxx và trường bị khóa"
                   style={{
                     ...inputStyle,
@@ -718,7 +735,7 @@ function FaceEnrollModal({
 }: {
   user: User;
   onClose: () => void;
-  onDone: (enrollData?: { vector?: number[]; photoUrl?: string; poseImages?: string[] }) => Promise<void>;
+  onDone: (enrollData?: { vector?: number[]; poseVectors?: number[][]; photoUrl?: string; poseImages?: string[] }) => Promise<void>;
 }) {
   const [step, setStep] = useState<"idle" | "scanning" | "done">("idle");
   const [enrollFrames, setEnrollFrames] = useState(0);
@@ -741,12 +758,14 @@ function FaceEnrollModal({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const animationFrameRef = useRef<number | null>(null);
-  const lastLandmarksRef = useRef<any[] | null>(null);
-  const frontalLandmarksRef = useRef<any[] | null>(null);
+  const lastLandmarksRef = useRef<NormalizedLandmark[] | null>(null);
+  const frontalLandmarksRef = useRef<NormalizedLandmark[] | null>(null);
   const frontalVectorRef = useRef<number[] | null>(null);
+  const poseSnapsRef = useRef<string[]>([]);
+  const poseFrameVectorsRef = useRef<number[][][]>([[], [], [], [], []]);
 
   // List available video cameras
-  const listCameras = async () => {
+  const listCameras = useCallback(async () => {
     try {
       if (!navigator.mediaDevices?.enumerateDevices) return;
       const devices = await navigator.mediaDevices.enumerateDevices();
@@ -755,11 +774,11 @@ function FaceEnrollModal({
       if (videoDevs.length > 0 && !selectedCamId) {
         setSelectedCamId(videoDevs[0].deviceId);
       }
-    } catch {}
-  };
+    } catch { }
+  }, [selectedCamId]);
 
   // Turn on webcam
-  const startCamera = async (deviceId?: string): Promise<boolean> => {
+  const startCamera = useCallback(async (deviceId?: string): Promise<boolean> => {
     setIsStartingCamera(true);
     setCameraError(null);
     try {
@@ -779,26 +798,27 @@ function FaceEnrollModal({
       mediaStreamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => {});
+        await videoRef.current.play().catch(() => { });
       }
       setIsCameraActive(true);
       await listCameras();
       return true;
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Camera access failed:", err);
+      const errObj = err as { name?: string; message?: string };
       const msg =
-        err.name === "NotAllowedError" || err.name === "PermissionDeniedError"
+        errObj.name === "NotAllowedError" || errObj.name === "PermissionDeniedError"
           ? "Quyền truy cập Camera bị từ chối. Vui lòng cho phép quyền trên thanh địa chỉ trình duyệt."
-          : err.name === "NotFoundError" || err.name === "DevicesNotFoundError"
-          ? "Không tìm thấy thiết bị Camera trên máy tính."
-          : `Lỗi kết nối Camera: ${err.message || err}`;
+          : errObj.name === "NotFoundError" || errObj.name === "DevicesNotFoundError"
+            ? "Không tìm thấy thiết bị Camera trên máy tính."
+            : `Lỗi kết nối Camera: ${errObj.message || String(err)}`;
       setCameraError(msg);
       setIsCameraActive(false);
       return false;
     } finally {
       setIsStartingCamera(false);
     }
-  };
+  }, [listCameras]);
 
   // Turn off webcam
   const stopCamera = () => {
@@ -869,7 +889,7 @@ function FaceEnrollModal({
   useEffect(() => {
     if (isCameraActive && videoRef.current && mediaStreamRef.current) {
       videoRef.current.srcObject = mediaStreamRef.current;
-      videoRef.current.play().catch(() => {});
+      videoRef.current.play().catch(() => { });
     }
   }, [isCameraActive]);
 
@@ -904,9 +924,14 @@ function FaceEnrollModal({
         setHeadPoseAnalysis(frame);
         if (frame.landmarks && frame.landmarks.length >= 468) {
           lastLandmarksRef.current = frame.landmarks;
+          const vec = extractGeometricFaceVector(frame.landmarks);
+          const bucket = poseFrameVectorsRef.current[activePoseIdx];
+          if (bucket && bucket.length < 15) {
+            bucket.push(vec);
+          }
           if (activePoseIdx === 0) {
             frontalLandmarksRef.current = frame.landmarks;
-            frontalVectorRef.current = extractGeometricFaceVector(frame.landmarks);
+            frontalVectorRef.current = averageNormalizedVectors(poseFrameVectorsRef.current[0]);
           }
         }
 
@@ -932,8 +957,7 @@ function FaceEnrollModal({
                 if (cctx) {
                   cctx.drawImage(v, 0, 0, c.width, c.height);
                   const snap = c.toDataURL("image/jpeg", 0.90);
-                  (frontalLandmarksRef as any)._poseSnaps = (frontalLandmarksRef as any)._poseSnaps || [];
-                  (frontalLandmarksRef as any)._poseSnaps[activePoseIdx] = snap;
+                  poseSnapsRef.current[activePoseIdx] = snap;
                 }
               }
               setPoseScores((prev) => {
@@ -1033,8 +1057,13 @@ function FaceEnrollModal({
     setSaving(true);
     try {
       const landmarks = frontalLandmarksRef.current || lastLandmarksRef.current || headPoseAnalysis?.landmarks;
+      const poseVectors = poseFrameVectorsRef.current
+        .map((frames) => averageNormalizedVectors(frames))
+        .filter((v) => v.length === 128 && v.some((x) => x !== 0));
       let faceVector: number[] = [];
-      if (frontalVectorRef.current && frontalVectorRef.current.length === 128) {
+      if (poseVectors[0] && poseVectors[0].length === 128) {
+        faceVector = poseVectors[0];
+      } else if (frontalVectorRef.current && frontalVectorRef.current.length === 128) {
         faceVector = frontalVectorRef.current;
       } else if (landmarks && landmarks.length >= 468) {
         faceVector = extractGeometricFaceVector(landmarks);
@@ -1044,18 +1073,19 @@ function FaceEnrollModal({
         faceVector = generateBiometricVector(user.employeeId);
       }
 
-      const poseSnaps: string[] = ((frontalLandmarksRef as any)._poseSnaps || []).filter(Boolean);
+      const poseSnaps: string[] = poseSnapsRef.current.filter(Boolean);
       await onDone({
         vector: faceVector,
+        poseVectors: poseVectors.length > 0 ? poseVectors : undefined,
         photoUrl: capturedPhoto || poseSnaps[0] || undefined,
         poseImages: poseSnaps.length > 0 ? poseSnaps : undefined,
       });
 
       stopCamera();
       onClose();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Save enrollment failed:", err);
-      notify.error(err?.message || "Lỗi khi lưu Face ID vào CSDL", "LỖI LƯU CSDL");
+      notify.error(err instanceof Error ? err.message : "Lỗi khi lưu Face ID vào CSDL", "LỖI LƯU CSDL");
     } finally {
       setSaving(false);
     }
@@ -1067,7 +1097,7 @@ function FaceEnrollModal({
   };
 
   return (
-    <Overlay onClose={step === "scanning" ? () => {} : handleClose}>
+    <Overlay onClose={step === "scanning" ? () => { } : handleClose}>
       <div style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 20, width: 780, maxHeight: "92vh", display: "flex", flexDirection: "column", boxShadow: "0 32px 80px rgba(0,0,0,0.6)", overflow: "hidden" }}>
         {/* Header */}
         <div style={{ padding: "18px 26px 14px", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center", background: "linear-gradient(135deg,rgba(0,198,255,0.06),rgba(0,114,255,0.03))" }}>
@@ -1306,8 +1336,8 @@ function FaceEnrollModal({
                       background: enrollFrames >= 30
                         ? "rgba(0, 212, 170, 0.9)"
                         : headPoseAnalysis?.poseStatus === "STABLE"
-                        ? "rgba(0, 163, 255, 0.9)"
-                        : "rgba(15, 23, 42, 0.92)",
+                          ? "rgba(0, 163, 255, 0.9)"
+                          : "rgba(15, 23, 42, 0.92)",
                       border: "1px solid " + (enrollFrames >= 30 ? "#00D4AA" : headPoseAnalysis?.poseStatus === "STABLE" ? "#00A3FF" : "rgba(255, 255, 255, 0.15)"),
                       backdropFilter: "blur(8px)",
                       padding: "6px 20px",
@@ -1508,13 +1538,13 @@ function FaceEnrollModal({
                         background: isPassed
                           ? "rgba(0, 212, 170, 0.08)"
                           : isActive
-                          ? "rgba(0, 163, 255, 0.12)"
-                          : "rgba(0, 0, 0, 0.25)",
+                            ? "rgba(0, 163, 255, 0.12)"
+                            : "rgba(0, 0, 0, 0.25)",
                         border: isPassed
                           ? "1px solid rgba(0, 212, 170, 0.35)"
                           : isActive
-                          ? "1px solid #00A3FF"
-                          : "1px solid rgba(255, 255, 255, 0.08)",
+                            ? "1px solid #00A3FF"
+                            : "1px solid rgba(255, 255, 255, 0.08)",
                         textAlign: "center",
                         boxShadow: isActive ? "0 0 16px rgba(0, 163, 255, 0.25)" : "none",
                         transition: "all 0.2s ease",
@@ -2014,16 +2044,6 @@ function DeleteUserModal({
   );
 }
 
-// ─── Toast notification ──────────────────────────────────────────────────────
-function Toast({ msg, type }: { msg: string; type: "success" | "info" }) {
-  return (
-    <div style={{ position: "fixed", bottom: 28, right: 28, zIndex: 99999, display: "flex", alignItems: "center", gap: 12, padding: "14px 20px", background: type === "success" ? "rgba(0,20,14,0.95)" : "rgba(0,10,30,0.95)", border: `1px solid ${type === "success" ? "rgba(0,212,170,0.4)" : "rgba(0,198,255,0.4)"}`, borderRadius: 14, boxShadow: `0 8px 32px ${type === "success" ? "rgba(0,212,170,0.2)" : "rgba(0,198,255,0.2)"}`, animation: "slideUp 0.3s cubic-bezier(0.16,1,0.3,1)" }}>
-      <span style={{ fontSize: 20 }}>{type === "success" ? "✅" : "ℹ️"}</span>
-      <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text-primary)" }}>{msg}</span>
-    </div>
-  );
-}
-
 const inputStyle: React.CSSProperties = { padding: "10px 14px", background: "var(--bg-secondary)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-primary)", fontSize: 13, outline: "none", width: "100%" };
 
 // ─── Main page ───────────────────────────────────────────────────────────────
@@ -2048,15 +2068,14 @@ export default function UsersPage() {
   useEffect(() => {
     api.departments.list().then((res) => {
       if (res && Array.isArray(res.items) && res.items.length > 0) {
-        setDepartmentsList(res.items.map((d: any) => d.name));
+        setDepartmentsList((res.items as Array<{ name: string }>).map((d) => d.name));
       }
-    }).catch(() => {});
+    }).catch(() => { });
   }, []);
 
   const [selectedDept, setSelectedDept] = useState("all");
   const [selectedStatus, setSelectedStatus] = useState("all");
   const [hovered, setHovered] = useState<string | null>(null);
-  const [toast, setToast] = useState<{ msg: string; type: "success" | "info" } | null>(null);
 
   type ModalType = { type: "view" | "edit" | "face" | "lock" | "delete"; user: User } | null;
   const [modal, setModal] = useState<ModalType>(null);
@@ -2094,7 +2113,26 @@ export default function UsersPage() {
       });
 
       if (res && Array.isArray(res.items)) {
-        const mappedUsers: User[] = res.items.map((u: any) => ({
+        interface RawUserListItem {
+          id: string;
+          full_name?: string;
+          email?: string;
+          employee_id?: string;
+          employee_code?: string;
+          department?: string;
+          position?: string;
+          role?: string;
+          status?: string;
+          registered_date?: string;
+          created_at?: string;
+          has_face_profile?: boolean;
+          face_status?: string;
+          phone?: string;
+          phone_number?: string;
+          access_areas?: string[];
+          avatar_url?: string;
+        }
+        const mappedUsers: User[] = (res.items as RawUserListItem[]).map((u) => ({
           id: u.id,
           name: u.full_name || u.email?.split("@")[0] || "Nhân viên",
           employeeId: u.employee_id || u.employee_code || `EMP-${u.id.slice(0, 4).toUpperCase()}`,
@@ -2126,7 +2164,13 @@ export default function UsersPage() {
   }, [search, selectedDept, selectedStatus, currentPage]);
 
   useEffect(() => {
-    loadUsers();
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) void loadUsers();
+    });
+    return () => {
+      active = false;
+    };
   }, [loadUsers]);
 
   const openModal = (type: "view" | "edit" | "face" | "lock" | "delete", user: User) => setModal({ type, user });
@@ -2138,16 +2182,16 @@ export default function UsersPage() {
       showToast(`Đã xóa vĩnh viễn người dùng ${modal.user.name} (${modal.user.employeeId}) khỏi CSDL!`, "success");
       setModal(null);
       await loadUsers();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Failed to delete user:", err);
-      showToast(err?.message || "Lỗi khi xóa người dùng khỏi CSDL", "info");
+      showToast(err instanceof Error ? err.message : "Lỗi khi xóa người dùng khỏi CSDL", "info");
     }
   };
 
   const handleUpdateUser = async (patch: Partial<User> & { accessAreas?: string[] }) => {
     if (!modal?.user) return;
     try {
-      const updatePayload: any = {
+      const updatePayload: Record<string, unknown> = {
         full_name: patch.name ? patch.name.trim() : undefined,
         department: patch.department ? patch.department.trim() : undefined,
         position: patch.role ? patch.role.trim() : undefined,
@@ -2170,7 +2214,7 @@ export default function UsersPage() {
             role: res.position || res.role || u.role,
             email: res.email ?? "",
             phone: res.phone ?? "",
-            status: res.status as any,
+            status: (res.status as User["status"]) || u.status,
             avatarUrl: res.avatar_url || "",
             accessAreas: res.access_areas || u.accessAreas,
           };
@@ -2178,9 +2222,9 @@ export default function UsersPage() {
         return u;
       }));
       await loadUsers();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Failed to update user in DB:", err);
-      showToast(err?.message || "Lỗi khi cập nhật vào CSDL", "info");
+      showToast(err instanceof Error ? err.message : "Lỗi khi cập nhật vào CSDL", "info");
       throw err;
     }
   };
@@ -2199,24 +2243,31 @@ export default function UsersPage() {
       );
       setModal(null);
       await loadUsers();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Failed to toggle user status:", err);
-      showToast(err?.message || "Lỗi khi thay đổi trạng thái trong CSDL", "info");
+      showToast(err instanceof Error ? err.message : "Lỗi khi thay đổi trạng thái trong CSDL", "info");
     }
   };
 
-  const handleCreateUser = async (userData: any) => {
+  const handleCreateUser = async (userData: CreateUserModalPayload) => {
     try {
-      await api.users.create(userData);
+      await api.users.create({
+        full_name: userData.full_name,
+        email: userData.email,
+        employee_id: userData.employee_id,
+        department: userData.department,
+        position: userData.position,
+        phone: userData.phone,
+      });
       showToast(`Đã tạo thành công người dùng ${userData.full_name} vào CSDL!`);
       await loadUsers();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      showToast(err?.message || "Lỗi khi tạo người dùng vào CSDL", "info");
+      showToast(err instanceof Error ? err.message : "Lỗi khi tạo người dùng vào CSDL", "info");
     }
   };
 
-  const handleEnrollFace = async (enrollData?: { vector?: number[]; photoUrl?: string; poseImages?: string[] }) => {
+  const handleEnrollFace = async (enrollData?: { vector?: number[]; poseVectors?: number[][]; photoUrl?: string; poseImages?: string[] }) => {
     if (!modal?.user) return;
     try {
       const vec =
@@ -2247,12 +2298,14 @@ export default function UsersPage() {
         quality_score: 0.98,
         samples_count: 30,
         master_photo_url: photoUrl,
-      }).catch(() => {});
+      }).catch(() => { });
 
       // 3. Register face profile in backend database (allow update/re-enroll)
       await api.faces.enroll({
         employee_id: modal.user.employeeId,
         encoding_vector: vec,
+        pose_vectors: enrollData?.poseVectors?.length ? enrollData.poseVectors : undefined,
+        vector_algo: GEOMETRIC_VECTOR_ALGO,
         quality_score: 0.98,
         samples_count: 30,
         master_photo_url: photoUrl,
@@ -2277,9 +2330,9 @@ export default function UsersPage() {
 
       showToast(msg, "success");
       await loadUsers();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Face enrollment failed:", err);
-      showToast(err?.message || "Lỗi khi nạp Face ID vào CSDL", "info");
+      showToast(err instanceof Error ? err.message : "Lỗi khi nạp Face ID vào CSDL", "info");
       throw err;
     }
   };
@@ -2599,10 +2652,8 @@ export default function UsersPage() {
         />
       )}
 
-      {/* Toast */}
-      {toast && <Toast msg={toast.msg} type={toast.type} />}
-
-      <style dangerouslySetInnerHTML={{ __html: `
+      <style dangerouslySetInnerHTML={{
+        __html: `
         @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
         @keyframes slideUp { from { opacity: 0; transform: translateY(18px) scale(0.97); } to { opacity: 1; transform: translateY(0) scale(1); } }
         input, select { color-scheme: dark; }

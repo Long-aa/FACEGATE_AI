@@ -92,7 +92,7 @@ class SimulateDoorRequest(BaseModel):
 def list_doors(
     q: Optional[str] = Query(None, description="Search keyword in door name or code"),
     status: Optional[str] = Query(None, description="Filter doors by status (Online, Offline)"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("doors:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -141,7 +141,7 @@ def create_door(
         HTTPException: If door code already exists.
     """
     clean_code = payload.door_code.strip().upper()
-    if db.query(Door).filter(Door.door_code == clean_code).first():
+    if db.query(Door).filter(Door.door_code == clean_code, Door.is_deleted == False).first():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Mã cửa '{clean_code}' đã tồn tại trong hệ thống.",
@@ -182,7 +182,7 @@ def create_door(
 
 @router.get("/hardware-health", response_model=Dict[str, Any])
 async def get_hardware_bridge_health(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("doors:view")),
 ) -> Any:
     """Return live connectivity and mode of the Hardware Device Service (:8002)."""
     health = await device_client.check_health()
@@ -221,7 +221,7 @@ async def ingest_hardware_door_event(
 
 @router.get("/virtual-states", response_model=Dict[str, Any])
 def get_all_virtual_door_states(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("doors:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -562,7 +562,7 @@ async def lock_door(
 @router.get("/{door_id}/virtual-state", response_model=Dict[str, Any])
 def get_virtual_door_state(
     door_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("doors:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """

@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef } from "react";
+import { NormalizedLandmark } from "@mediapipe/tasks-vision";
 import { api } from "@/lib/api";
 import { toast } from "@/components/ui/ToastNotification";
 import { uploadAvatarToSupabase, syncFaceProfileToSupabase } from "@/lib/supabase";
@@ -10,9 +11,8 @@ import {
   HeadPoseStep,
   HeadPoseAnalysisFrame,
   POSE_STEP_META,
-  DEFAULT_HEAD_POSE_CONFIG,
 } from "@/lib/headPoseService";
-import { extractGeometricFaceVector } from "@/lib/recognitionPipeline";
+import { averageNormalizedVectors, extractGeometricFaceVector, GEOMETRIC_VECTOR_ALGO } from "@/lib/recognitionPipeline";
 
 interface CreateUserFlowModalProps {
   onClose: () => void;
@@ -24,7 +24,7 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
   const [step, setStep] = useState<"form" | "enroll">("form");
 
   // Form Data
-  const [form, setForm] = useState({
+  const [form, setForm] = useState(() => ({
     name: "",
     employeeId: `EMP-${Math.floor(1000 + Math.random() * 9000)}`,
     email: "",
@@ -35,7 +35,7 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
     pinCode: "",
     accessLevel: "rd", // "office" | "rd" | "admin"
     workSchedule: "office", // "office" | "fulltime"
-  });
+  }));
 
   // Selected doors (default 3 / 4 doors like in screenshot 1)
   const [doors, setDoors] = useState([
@@ -62,7 +62,7 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
   useEffect(() => {
     api.departments.list().then((res) => {
       if (res && Array.isArray(res.items) && res.items.length > 0) {
-        setDepartmentsList(res.items.map((d: any) => d.name));
+        setDepartmentsList((res.items as Array<{ name: string }>).map((d) => d.name));
       }
     }).catch((err) => console.error("Could not fetch departments for modal:", err));
 
@@ -96,9 +96,11 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
   const [availableCameras, setAvailableCameras] = useState<MediaDeviceInfo[]>([]);
   const [selectedCamId, setSelectedCamId] = useState<string>("");
   const animationFrameRef = useRef<number | null>(null);
-  const lastLandmarksRef = useRef<any[] | null>(null);
-  const frontalLandmarksRef = useRef<any[] | null>(null);
+  const lastLandmarksRef = useRef<NormalizedLandmark[] | null>(null);
+  const frontalLandmarksRef = useRef<NormalizedLandmark[] | null>(null);
   const frontalVectorRef = useRef<number[] | null>(null);
+  const poseFrameVectorsRef = useRef<number[][][]>([[], [], [], [], []]);
+  const poseSnapsRef = useRef<string[]>([]);
   const [equalizerHeights, setEqualizerHeights] = useState<number[]>([
     40, 65, 80, 50, 90, 75, 45, 60, 85, 95, 70, 55, 80, 60, 45, 90, 75, 50, 65, 85, 95, 60, 75, 50, 70, 85, 45, 65
   ]);
@@ -192,7 +194,7 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
       } catch {}
 
       return true;
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Camera access failed:", err);
       setCameraError("Không thể kết nối Webcam máy tính. Vui lòng cấp quyền camera trong trình duyệt!");
       setIsStartingCamera(false);
@@ -297,9 +299,14 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
         setHeadPoseAnalysis(frame);
         if (frame.landmarks && frame.landmarks.length >= 468) {
           lastLandmarksRef.current = frame.landmarks;
+          const vec = extractGeometricFaceVector(frame.landmarks);
+          const bucket = poseFrameVectorsRef.current[activePoseIdx];
+          if (bucket && bucket.length < 15) {
+            bucket.push(vec);
+          }
           if (activePoseIdx === 0) {
             frontalLandmarksRef.current = frame.landmarks;
-            frontalVectorRef.current = extractGeometricFaceVector(frame.landmarks);
+            frontalVectorRef.current = averageNormalizedVectors(poseFrameVectorsRef.current[0]);
           }
         }
 
@@ -316,6 +323,17 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
             !frame.isLowLight
           ) {
             if (frame.poseStatus === "PASSED") {
+              if (videoRef.current) {
+                const v = videoRef.current;
+                const c = document.createElement("canvas");
+                c.width = v.videoWidth || 640;
+                c.height = v.videoHeight || 480;
+                const cctx = c.getContext("2d");
+                if (cctx) {
+                  cctx.drawImage(v, 0, 0, c.width, c.height);
+                  poseSnapsRef.current[activePoseIdx] = c.toDataURL("image/jpeg", 0.90);
+                }
+              }
               // Current pose passed!
               setPoseScores((prev) => {
                 const next = [...prev];
@@ -453,9 +471,9 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
       toast.success(`Đã lưu hồ sơ nhân sự "${form.name}" vào CSDL! Trạng thái: Chờ nạp Face (WAITING)`, "LƯU TRỮ THÀNH CÔNG");
       onSuccess(`Đã lưu hồ sơ nhân sự "${form.name}" vào CSDL! Trạng thái: Chờ nạp Face (WAITING)`);
       onClose();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Save user failed:", err);
-      toast.error(`Lỗi khi lưu vào CSDL: ${err.message || err}`, "LƯU THẤT BẠI");
+      toast.error(`Lỗi khi lưu vào CSDL: ${err instanceof Error ? err.message : String(err)}`, "LƯU THẤT BẠI");
     } finally {
       setSaving(false);
     }
@@ -526,8 +544,13 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
     }
 
     const landmarks = frontalLandmarksRef.current || lastLandmarksRef.current || headPoseAnalysis?.landmarks;
+    const poseVectors = poseFrameVectorsRef.current
+      .map((frames) => averageNormalizedVectors(frames))
+      .filter((v) => v.length === 128 && v.some((x) => x !== 0));
     let faceVector: number[] = [];
-    if (frontalVectorRef.current && frontalVectorRef.current.length === 128) {
+    if (poseVectors[0] && poseVectors[0].length === 128) {
+      faceVector = poseVectors[0];
+    } else if (frontalVectorRef.current && frontalVectorRef.current.length === 128) {
       faceVector = frontalVectorRef.current;
     } else if (landmarks && landmarks.length >= 468) {
       faceVector = extractGeometricFaceVector(landmarks);
@@ -574,9 +597,9 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
           avatar_url: photoUrl,
           password: "Password@123",
         });
-      } catch (createErr: any) {
+      } catch (createErr: unknown) {
         // If user already exists (e.g. was previously saved), update their access areas & avatar
-        console.warn("User creation info:", createErr?.message);
+        console.warn("User creation info:", createErr instanceof Error ? createErr.message : String(createErr));
         try {
           await api.users.update(form.employeeId.trim(), {
             full_name: form.name.trim(),
@@ -600,12 +623,17 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
       }).catch(() => {});
 
       // 2. Step 5, 6, 7: Biometric encoding registration with duplicate face check
+      const poseImgs = poseSnapsRef.current.filter(Boolean);
       await api.faces.enroll({
         employee_id: form.employeeId.trim(),
         encoding_vector: faceVector,
+        pose_vectors: poseVectors.length > 0 ? poseVectors : undefined,
+        pose_images_base64: poseImgs.length > 0 ? poseImgs : undefined,
+        vector_algo: GEOMETRIC_VECTOR_ALGO,
         quality_score: 0.98,
         samples_count: 30,
-        master_photo_url: photoUrl,
+        master_photo_url: photoUrl || poseImgs[0] || undefined,
+        image_base64: poseImgs[0] || undefined,
         overwrite: true,
       });
 
@@ -616,9 +644,9 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
       );
       onSuccess(`Đã nạp vector nhận diện khuôn mặt và kích hoạt thẻ số cho "${form.name}" (ACTIVE)!`);
       onClose();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Enrollment failed:", err);
-      toast.error(`Lỗi khi kích hoạt Face ID: ${err.message || err}`, "KÍCH HOẠT THẤT BẠI");
+      toast.error(`Lỗi khi kích hoạt Face ID: ${err instanceof Error ? err.message : String(err)}`, "KÍCH HOẠT THẤT BẠI");
     } finally {
       setSaving(false);
     }

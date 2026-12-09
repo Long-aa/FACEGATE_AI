@@ -1,12 +1,12 @@
 """Face embedding extraction endpoint."""
-import base64
 import logging
-import numpy as np
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from typing import Optional, List
-import cv2
+from typing import List, Optional
 
+from fastapi import APIRouter, HTTPException
+import numpy as np
+from pydantic import BaseModel
+
+from app.core.image_utils import decode_image
 from app.services.face_service import face_service
 from app.services.liveness_service import liveness_service
 
@@ -21,29 +21,17 @@ class EmbedRequest(BaseModel):
 
 
 class EmbedResponse(BaseModel):
-    embedding: List[float]       # 512D ArcFace embedding
+    embedding: List[float]
+    embedding_dim: int = 0
+    model: str = "none"
     face_detected: bool
     liveness_passed: Optional[bool] = None
     liveness_score: Optional[float] = None
     det_score: Optional[float] = None
 
 
-def decode_image(image_base64: str) -> np.ndarray:
-    try:
-        if "," in image_base64:
-            image_base64 = image_base64.split(",", 1)[1]
-        img_bytes = base64.b64decode(image_base64)
-        img_array = np.frombuffer(img_bytes, dtype=np.uint8)
-        img = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
-        if img is None:
-            raise ValueError("Could not decode image")
-        return img
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid image: {e}")
-
-
 @router.post("/extract", response_model=EmbedResponse)
-async def extract_embedding(request: EmbedRequest):
+def extract_embedding(request: EmbedRequest):
     """Extract ArcFace 512D embedding from an image."""
     if not face_service.is_loaded:
         raise HTTPException(status_code=503, detail="Face detection models not loaded")
@@ -54,6 +42,8 @@ async def extract_embedding(request: EmbedRequest):
     if not faces:
         return EmbedResponse(
             embedding=[],
+            embedding_dim=face_service.embedding_dim,
+            model=face_service.engine_name,
             face_detected=False,
             liveness_passed=None,
             liveness_score=None,
@@ -71,8 +61,11 @@ async def extract_embedding(request: EmbedRequest):
         bbox = best["bbox"] if request.bbox is None else request.bbox
         liveness_passed, liveness_score = liveness_service.check_liveness(img, bbox)
 
+    emb_list = emb.tolist() if isinstance(emb, np.ndarray) else list(emb)
     return EmbedResponse(
-        embedding=emb.tolist() if isinstance(emb, np.ndarray) else list(emb),
+        embedding=emb_list,
+        embedding_dim=len(emb_list),
+        model=face_service.engine_name,
         face_detected=True,
         liveness_passed=liveness_passed,
         liveness_score=liveness_score,

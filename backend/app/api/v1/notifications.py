@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user
+from app.core.security import get_current_user, normalize_role
 from app.database.session import get_db
 from app.models.notification import Notification
 from app.models.user import User
@@ -124,17 +124,14 @@ def create_notification(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Create a new system broadcast or recipient-specific notification.
+    """Create a notification (system broadcasts or cross-user notifications require ADMIN)."""
+    is_admin = bool(getattr(current_user, "is_superuser", False) or normalize_role(current_user.role) == "ADMIN")
+    if not is_admin and (payload.user_id is None or payload.user_id != current_user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chỉ Quản trị viên mới có quyền gửi thông báo cho người khác hoặc toàn hệ thống",
+        )
 
-    Args:
-        payload (NotificationCreate): Notification payload.
-        current_user (User): Authenticated user session.
-        db (Session): Database session.
-
-    Returns:
-        NotificationOut: Created notification record.
-    """
-    # Step 1: Instantiate notification record
     notification_entry = Notification(
         title=payload.title,
         message=payload.message,
@@ -143,7 +140,6 @@ def create_notification(
         is_read=False,
     )
 
-    # Step 2: Persist and refresh
     db.add(notification_entry)
     db.commit()
     db.refresh(notification_entry)
@@ -157,20 +153,12 @@ def mark_notification_read(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Mark an individual notification as read.
-
-    Args:
-        notification_id (str): Target notification identifier.
-        current_user (User): Authenticated user session.
-        db (Session): Database session.
-
-    Returns:
-        NotificationOut: Updated notification record.
-    """
-    # Step 1: Find notification
+    """Mark an individual notification belonging to current user (or broadcast) as read."""
     item = _find_notification_by_id(notification_id, db)
+    is_admin = bool(getattr(current_user, "is_superuser", False) or normalize_role(current_user.role) == "ADMIN")
+    if not is_admin and item.user_id is not None and item.user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền truy cập thông báo này")
 
-    # Step 2: Mark read and persist
     item.is_read = True
     db.commit()
     db.refresh(item)
@@ -183,15 +171,7 @@ def mark_all_read(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Mark all unread notifications visible to the current user as read.
-
-    Args:
-        current_user (User): Authenticated user session.
-        db (Session): Database session.
-
-    Returns:
-        dict: Success confirmation message.
-    """
+    """Mark all unread notifications visible to the current user as read."""
     db.query(Notification).filter(
         (Notification.user_id == current_user.id) | (Notification.user_id.is_(None)),
         Notification.is_read == False,
@@ -207,17 +187,11 @@ def delete_notification(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Permanently delete a notification record.
-
-    Args:
-        notification_id (str): Target notification identifier.
-        current_user (User): Authenticated user session.
-        db (Session): Database session.
-
-    Returns:
-        dict: Success confirmation message.
-    """
+    """Delete a notification owned by the user (or any notification if ADMIN)."""
     item = _find_notification_by_id(notification_id, db)
+    is_admin = bool(getattr(current_user, "is_superuser", False) or normalize_role(current_user.role) == "ADMIN")
+    if not is_admin and item.user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền xóa thông báo này")
 
     db.delete(item)
     db.commit()

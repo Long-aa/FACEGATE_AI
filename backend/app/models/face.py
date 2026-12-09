@@ -3,7 +3,7 @@ Face profile and embedding model for FaceGate AI.
 """
 from datetime import datetime
 import uuid
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import (
     DateTime,
     Float,
@@ -70,6 +70,22 @@ class FaceProfile(Base):
     # Relationships
     user: Mapped[Optional[Any]] = relationship("User", back_populates="face_profile")
 
+    def _infer_algo(self, vec: Optional[List[float]]) -> str:
+        if isinstance(self.face_encoding_json, dict) and self.face_encoding_json.get("algo"):
+            return str(self.face_encoding_json["algo"])
+        if vec and len(vec) >= 256:
+            return "arcface_512d"
+        return "legacy_128d"
+
+    def get_algorithm(self) -> str:
+        """Return algorithm identifier for primary stored vector."""
+        if isinstance(self.face_encoding_json, dict) and self.face_encoding_json.get("algo"):
+            return str(self.face_encoding_json["algo"])
+        vec = self.get_encoding_vector()
+        if vec and len(vec) >= 256:
+            return "arcface_512d"
+        return "legacy_128d"
+
     def get_encoding_vector(self) -> Optional[List[float]]:
         """Return the primary vector as a Python list of floats."""
         if self.encoding is not None:
@@ -94,23 +110,61 @@ class FaceProfile(Base):
         primary = self.get_encoding_vector()
         return [primary] if primary else []
 
+    def get_geom_vector(self) -> Tuple[Optional[List[float]], List[List[float]], Optional[str]]:
+        """Return secondary MediaPipe geometry vector, poses, and algo tag if stored alongside deep CNN vector."""
+        if isinstance(self.face_encoding_json, dict):
+            gp = self.face_encoding_json.get("geom_primary")
+            gposes = self.face_encoding_json.get("geom_poses")
+            galgo = self.face_encoding_json.get("geom_algo")
+            primary = [float(x) for x in gp] if isinstance(gp, list) and gp else None
+            poses = [[float(x) for x in p] for p in gposes if isinstance(p, list) and p] if isinstance(gposes, list) else []
+            if primary and not poses:
+                poses = [primary]
+            return primary, poses, (str(galgo) if galgo else None)
+        return None, [], None
+
     def has_vector(self) -> bool:
         """Return True if profile has valid encoding vector."""
         vec = self.get_encoding_vector()
         return bool(vec and len(vec) > 0)
 
-    def set_encoding_vector(self, vec: List[float], pose_vectors: Optional[List[List[float]]] = None):
-        """Set the primary vector (and optional multi-angle pose gallery) in ARRAY/JSONB/pgvector."""
+    def set_encoding_vector(
+        self,
+        vec: List[float],
+        pose_vectors: Optional[List[List[float]]] = None,
+        algo: Optional[str] = None,
+        geom_vector: Optional[List[float]] = None,
+        geom_poses: Optional[List[List[float]]] = None,
+        geom_algo: Optional[str] = None,
+    ):
+        """Set the primary vector, multi-angle pose gallery, and optional parallel geometry vectors."""
         clean_vec = [float(x) for x in vec]
         self.encoding = clean_vec
-        if pose_vectors and len(pose_vectors) > 0:
-            clean_poses = [[float(x) for x in p] for p in pose_vectors if p]
-            self.face_encoding_json = {
+        resolved_algo = algo or ("arcface_512d" if len(clean_vec) >= 256 else "legacy_128d")
+        clean_poses = (
+            [[float(x) for x in p] for p in pose_vectors if p]
+            if (pose_vectors and len(pose_vectors) > 0)
+            else [clean_vec]
+        )
+        if algo or (pose_vectors and len(pose_vectors) > 0) or geom_vector:
+            payload_json: Dict[str, Any] = {
                 "primary": clean_vec,
                 "poses": clean_poses,
                 "dim": len(clean_vec),
                 "poses_count": len(clean_poses),
+                "algo": resolved_algo,
+                "version": 2,
             }
+            if geom_vector:
+                clean_g = [float(x) for x in geom_vector]
+                payload_json["geom_primary"] = clean_g
+                payload_json["geom_poses"] = (
+                    [[float(x) for x in p] for p in geom_poses if p]
+                    if (geom_poses and len(geom_poses) > 0)
+                    else [clean_g]
+                )
+                payload_json["geom_algo"] = geom_algo or "geom_v2_128d"
+            self.face_encoding_json = payload_json
         else:
             self.face_encoding_json = clean_vec
         if len(clean_vec) == 512:

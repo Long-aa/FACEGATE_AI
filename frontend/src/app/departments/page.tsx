@@ -22,18 +22,18 @@ interface Department {
   id: string;
   code: string;
   name: string;
-  description?: string;
-  manager_name?: string;
-  contact_email?: string;
-  contact_phone?: string;
-  location?: string;
+  description?: string | null;
+  manager_name?: string | null;
+  contact_email?: string | null;
+  contact_phone?: string | null;
+  location?: string | null;
   access_level: "STANDARD" | "RESTRICTED" | "HIGH_SECURITY" | string;
-  allowed_doors: string[];
+  allowed_doors?: string[];
   color: string;
   status: "ACTIVE" | "INACTIVE" | string;
-  member_count: number;
+  member_count?: number;
   members?: DepartmentMember[];
-  created_at?: string;
+  created_at?: string | null;
 }
 
 const ACCESS_LEVEL_LABELS: Record<string, { label: string; color: string; bg: string; border: string }> = {
@@ -102,16 +102,22 @@ export default function DepartmentsPage() {
       if (res && Array.isArray(res.items)) {
         setDepartments(res.items);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Failed to load departments:", err);
-      toast.error(`Lỗi khi tải danh sách phòng ban: ${err.message || err}`);
+      toast.error(`Lỗi khi tải danh sách phòng ban: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setLoading(false);
     }
   }, [search, selectedAccessLevel, selectedStatus]);
 
   useEffect(() => {
-    loadDepartments();
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) void loadDepartments();
+    });
+    return () => {
+      active = false;
+    };
   }, [loadDepartments]);
 
   // Statistics
@@ -137,7 +143,7 @@ export default function DepartmentsPage() {
     try {
       const full = await api.departments.get(dept.id);
       setViewDept(full);
-    } catch (err) {
+    } catch {
       setViewDept(dept);
     }
   };
@@ -724,7 +730,7 @@ export default function DepartmentsPage() {
                                 color: "#64748B",
                               }}
                             >
-                              +{dept.allowed_doors.length - 3} cửa khác
+                              +{(dept.allowed_doors?.length ?? 0) - 3} cửa khác
                             </span>
                           )}
                         </div>
@@ -1020,9 +1026,9 @@ function DepartmentFormModal({ mode, department, onClose, onSuccess }: Departmen
         toast.success(`Đã cập nhật thông tin phòng ban "${form.name}"!`, "CẬP NHẬT THÀNH CÔNG");
       }
       onSuccess();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      toast.error(`Thao tác thất bại: ${err.message || err}`, "LỖI LƯU TRỮ");
+      toast.error(`Thao tác thất bại: ${err instanceof Error ? err.message : String(err)}`, "LỖI LƯU TRỮ");
     } finally {
       setSaving(false);
     }
@@ -1475,9 +1481,9 @@ function DeleteDepartmentModal({
       await api.departments.delete(department.id, force);
       toast.success(`Đã xóa phòng ban "${department.name}" khỏi CSDL!`, "XÓA THÀNH CÔNG");
       onSuccess();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      toast.error(`Không thể xóa: ${err.message || err}`, "LỖI XÓA");
+      toast.error(`Không thể xóa: ${err instanceof Error ? err.message : String(err)}`, "LỖI XÓA");
     } finally {
       setDeleting(false);
     }

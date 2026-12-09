@@ -16,7 +16,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user, get_current_user_or_service
+from app.core.config import settings
+from app.core.security import get_current_user, get_current_user_or_service, normalize_role
+from app.core.utils import VIETNAM_TIMEZONE, compute_cosine_similarity, compute_face_similarity
 from app.database.session import get_db
 from app.integrations.ai_service_client import ai_client
 from app.models.access_log import AccessLog
@@ -47,7 +49,7 @@ router = APIRouter()
 DEFAULT_RECOGNITION_THRESHOLD: float = 0.60
 UNKNOWN_ALERT_INTERVAL_SECONDS: float = 5.0
 NAMED_ALERT_INTERVAL_SECONDS: float = 3600.0
-MIN_CONSECUTIVE_FRAMES_REQUIRED: int = 3
+MIN_CONSECUTIVE_FRAMES_REQUIRED: int = 2
 DEFAULT_AUTO_LOCK_SECONDS: int = 10
 
 
@@ -61,6 +63,7 @@ class VerifyRequest(BaseModel):
     door_id: Optional[str] = Field(None, description="Identifier of the target door")
     employee_id: Optional[str] = Field(None, description="Manual employee ID override")
     face_vector: Optional[List[float]] = Field(None, description="Extracted 512D or 128D embedding vector")
+    vector_algo: Optional[str] = Field(None, description="Algorithm tag: sface_128d | arcface_512d | geom_v2_128d | legacy_128d")
     image_base64: Optional[str] = Field(None, description="Raw image frame encoded in base64")
     simulated_confidence: Optional[float] = Field(None, description="Simulated confidence score for testing")
     liveness_score: Optional[float] = Field(None, description="Anti-spoofing score from camera stream")
@@ -96,65 +99,8 @@ class VerifyResponse(BaseModel):
 # BIOMETRIC SIMILARITY ALGORITHMS
 # ─────────────────────────────────────────────────────────────────────────────
 
-def compute_face_similarity(vec_a: List[float], vec_b: List[float]) -> float:
-    """
-    Compute biometric similarity score between two facial encoding vectors.
-
-    Dispatches to the correct algorithm based on vector dimension:
-    - len >= 256 (512D ArcFace/ResNet): cosine similarity.
-    - len < 256 (128D dlib landmarks): normalized Euclidean distance mapping.
-
-    Using dimension-based dispatch prevents false duplicate positives that occurred
-    with the old mean-even heuristic when 512D embeddings happened to have positive means.
-
-    Args:
-        vec_a (List[float]): First embedding vector.
-        vec_b (List[float]): Second embedding vector.
-
-    Returns:
-        float: Normalized similarity score in range [0.0, 1.0].
-    """
-    if not vec_a or not vec_b:
-        return 0.0
-
-    min_len = min(len(vec_a), len(vec_b))
-    if min_len == 0:
-        return 0.0
-
-    # Dimension-based type detection (replaces fragile mean-even heuristic)
-    deep_a = len(vec_a) >= 256
-    deep_b = len(vec_b) >= 256
-
-    # Incompatible vector types → cannot compare
-    if deep_a != deep_b:
-        return 0.0
-
-    if deep_a:
-        # Cosine similarity for 512D unit embeddings
-        dot = sum(vec_a[i] * vec_b[i] for i in range(min_len))
-        norm_a = math.sqrt(sum(vec_a[i] * vec_a[i] for i in range(min_len)))
-        norm_b = math.sqrt(sum(vec_b[i] * vec_b[i] for i in range(min_len)))
-        if norm_a == 0.0 or norm_b == 0.0:
-            return 0.0
-        return max(0.0, min(1.0, dot / (norm_a * norm_b)))
-
-    # Normalized Euclidean distance mapping for 128D geometric landmark vectors
-    # Calibrated for real webcam landmark jitter across same-person frames:
-    #   dist <= 0.45 -> [0.80, 1.00] (same-person match)
-    #   0.45 < dist <= 0.75 -> [0.50, 0.80) (ambiguous zone)
-    #   dist > 0.75 -> [0.00, 0.50) (different person)
-    dist = math.sqrt(sum((vec_a[i] - vec_b[i]) ** 2 for i in range(min_len)))
-    if dist <= 0.45:
-        sim = 1.0 - (dist / 0.45) * 0.20
-    elif dist <= 0.75:
-        sim = 0.80 - ((dist - 0.45) / 0.30) * 0.30
-    else:
-        sim = max(0.0, 0.50 - ((dist - 0.75) / 0.75) * 0.50)
-    return round(sim, 4)
-
-
-def compute_cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
-    """Backward-compatible alias pointing to compute_face_similarity."""
+def compute_face_similarity_compat(vec_a: List[float], vec_b: List[float]) -> float:
+    """Delegate similarity computation to shared utility helper."""
     return compute_face_similarity(vec_a, vec_b)
 
 
@@ -163,19 +109,9 @@ def compute_cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def check_user_access_permission(db: Session, user: User, door: Door) -> Tuple[bool, str]:
-    """
-    Check if a user is authorized to pass through a door based on configured AccessRules.
-
-    Args:
-        db (Session): Active database session.
-        user (User): Target user entity.
-        door (Door): Target door entity.
-
-    Returns:
-        Tuple[bool, str]: (is_authorized, reason_message).
-    """
+    """Check if user is authorized through any matching active AccessRule."""
     now = datetime.now(timezone.utc)
-    vn_time = now.astimezone(timezone(timedelta(hours=7)))
+    vn_time = now.astimezone(VIETNAM_TIMEZONE)
     current_time_str = vn_time.strftime("%H:%M:%S")
     current_day = vn_time.isoweekday()  # 1=Monday ... 7=Sunday
 
@@ -189,30 +125,35 @@ def check_user_access_permission(db: Session, user: User, door: Door) -> Tuple[b
             return True, "AUTHORIZED"
         return False, f"Chưa cấu hình phân quyền cho {door.name}"
 
-    matched_rule = None
+    user_dept = (user.department or "").strip().lower()
+    matched_rules: List[AccessRule] = []
     for rule in rules:
         if rule.user_id and rule.user_id == user.id:
-            matched_rule = rule
-            break
-        elif rule.department and user.department and rule.department.lower() in user.department.lower():
-            matched_rule = rule
-            break
+            matched_rules.append(rule)
+        elif rule.department and user_dept and rule.department.strip().lower() == user_dept:
+            matched_rules.append(rule)
         elif rule.user_id is None and rule.department is None:
-            matched_rule = rule
+            matched_rules.append(rule)
 
-    if not matched_rule:
+    if not matched_rules:
         return False, f"Không có quyền ra vào tại {door.name} ({user.department or 'Nhân viên'})"
 
-    if matched_rule.allowed_days and current_day not in matched_rule.allowed_days:
-        day_label = f"thứ {current_day + 1}" if current_day < 7 else "Chủ Nhật"
-        return False, f"Không được phép truy cập vào ngày {day_label}"
+    last_denial_reason = f"Không có quyền ra vào tại {door.name}"
+    for rule in matched_rules:
+        if rule.allowed_days and current_day not in rule.allowed_days:
+            day_label = f"thứ {current_day + 1}" if current_day < 7 else "Chủ Nhật"
+            last_denial_reason = f"Không được phép truy cập vào ngày {day_label}"
+            continue
 
-    start_t = matched_rule.start_time or "00:00:00"
-    end_t = matched_rule.end_time or "23:59:59"
-    if not (start_t <= current_time_str <= end_t):
-        return False, f"Ngoài khung giờ được phép ({start_t} - {end_t})"
+        start_t = rule.start_time or "00:00:00"
+        end_t = rule.end_time or "23:59:59"
+        if not (start_t <= current_time_str <= end_t):
+            last_denial_reason = f"Ngoài khung giờ được phép ({start_t} - {end_t})"
+            continue
 
-    return True, "AUTHORIZED"
+        return True, "AUTHORIZED"
+
+    return False, last_denial_reason
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -224,68 +165,77 @@ def _resolve_target_devices(
     camera_id: Optional[str],
     db: Session,
 ) -> Tuple[Door, Optional[Camera]]:
-    """
-    Resolve door and camera database entities from request identifiers.
-
-    Args:
-        door_id (Optional[str]): Door ID, code or name keyword.
-        camera_id (Optional[str]): Camera ID or code.
-        db (Session): Database session.
-
-    Returns:
-        Tuple[Door, Optional[Camera]]: Resolved Door and Camera objects.
-
-    Raises:
-        HTTPException: If no door entity exists in the database.
-    """
+    """Resolve active Door and optional Camera; reject explicit invalid IDs with 404."""
     door = None
-    if door_id:
+    if door_id and door_id.strip():
+        clean_door = door_id.strip()
         door = db.query(Door).filter(
-            (Door.id == door_id)
-            | (Door.door_code == door_id)
-            | (Door.name == door_id)
-            | (Door.name.ilike(f"%{door_id}%"))
+            ((Door.id == clean_door) | (Door.door_code == clean_door) | (Door.name == clean_door)),
+            Door.is_deleted == False,
         ).first()
-
-    if not door:
+        if not door:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Không tìm thấy thiết bị cửa '{clean_door}' hoặc đã bị xóa.",
+            )
+    else:
         door = (
-            db.query(Door).filter(Door.name.ilike("%Cửa chính%")).first()
-            or db.query(Door).filter(Door.door_type == "entrance").first()
-            or db.query(Door).first()
+            db.query(Door).filter(Door.name.ilike("%Cửa chính%"), Door.is_deleted == False).first()
+            or db.query(Door).filter(Door.door_type == "entrance", Door.is_deleted == False).first()
+            or db.query(Door).filter(Door.is_deleted == False).first()
         )
 
     if not door:
-        raise HTTPException(status_code=500, detail="Không tìm thấy thiết bị cửa trong hệ thống.")
+        raise HTTPException(status_code=500, detail="Không tìm thấy thiết bị cửa khả dụng trong hệ thống.")
 
     camera = None
-    if camera_id:
+    if camera_id and camera_id.strip():
+        clean_cam = camera_id.strip()
         camera = db.query(Camera).filter(
-            (Camera.id == camera_id) | (Camera.camera_code == camera_id)
+            ((Camera.id == clean_cam) | (Camera.camera_code == clean_cam)),
+            Camera.is_deleted == False,
         ).first()
-
-    if not camera:
-        camera = db.query(Camera).first()
+        if not camera:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Không tìm thấy camera '{clean_cam}' hoặc đã bị xóa.",
+            )
+    else:
+        camera = db.query(Camera).filter(Camera.is_deleted == False).first()
 
     return door, camera
 
 
-async def _extract_ai_features_if_present(payload: VerifyRequest) -> None:
-    """
-    Invoke external AI Microservice to extract 512D ArcFace embeddings and check liveness.
-
-    Args:
-        payload (VerifyRequest): Mutable request payload to populate with extracted features.
-    """
+async def _extract_ai_features_if_present(
+    payload: VerifyRequest,
+    allow_uploaded_photo_bypass: bool = False,
+) -> Optional[str]:
+    """Invoke external AI Microservice to extract SFace 128D / ArcFace 512D embeddings and check liveness."""
     if not payload.image_base64:
-        return
+        return None
 
     try:
-        should_check_liveness = not bool(payload.is_uploaded_photo)
-        ai_result = await ai_client.run_pipeline(payload.image_base64, check_liveness=should_check_liveness)
+        model_ready, _ = await ai_client.is_model_ready()
+        if not model_ready:
+            return None
+
+        should_check_liveness = (not bool(payload.is_uploaded_photo)) or (not allow_uploaded_photo_bypass)
+        ai_result = await ai_client.run_pipeline(
+            payload.image_base64,
+            check_liveness=should_check_liveness,
+            request_timeout=3.5,
+        )
         if ai_result and ai_result.get("face_detected"):
             emb = ai_result.get("embedding")
-            if emb and len(emb) == 512:
+            if emb and len(emb) in (128, 512):
                 payload.face_vector = emb
+                detected_algo = str(
+                    ai_result.get("model") or ("arcface_512d" if len(emb) >= 256 else "sface_128d")
+                )
+                payload.vector_algo = detected_algo
+            else:
+                detected_algo = None
+
             if should_check_liveness and "liveness_passed" in ai_result:
                 ai_live = bool(ai_result.get("liveness_passed", True))
                 ai_score = float(ai_result.get("liveness_score", 1.0))
@@ -305,8 +255,10 @@ async def _extract_ai_features_if_present(payload: VerifyRequest) -> None:
                 payload.quality_score = float(ai_result.get("quality_score", 1.0))
             if "quality_issues" in ai_result and payload.quality_issues is None:
                 payload.quality_issues = list(ai_result.get("quality_issues") or [])
+            return detected_algo
     except Exception as exc:
         logger.warning(f"AI Service feature extraction skipped: {exc}")
+    return None
 
 
 # Track profile IDs already attempted for lazy 128D -> 512D upgrade in this process
@@ -359,35 +311,73 @@ async def _upgrade_legacy_profiles_to_512d(db: Session) -> int:
     return upgraded
 
 
+def _resolve_profile_space_vectors(
+    prof: FaceProfile,
+    probe_algo: str,
+) -> Tuple[Optional[List[float]], List[List[float]], str]:
+    """Select compatible (primary, poses, algo) from a FaceProfile matching the probe feature space."""
+    prof_algo = prof.get_algorithm() if hasattr(prof, "get_algorithm") else "legacy_128d"
+    if probe_algo in ("sface_128d", "arcface_512d"):
+        if prof_algo != probe_algo:
+            return None, [], prof_algo
+        primary = prof.get_encoding_vector()
+        poses = prof.get_pose_vectors() if hasattr(prof, "get_pose_vectors") else ([primary] if primary else [])
+        return primary, poses, prof_algo
+
+    if probe_algo == "geom_v2_128d":
+        if prof_algo == "geom_v2_128d":
+            primary = prof.get_encoding_vector()
+            poses = prof.get_pose_vectors() if hasattr(prof, "get_pose_vectors") else ([primary] if primary else [])
+            return primary, poses, "geom_v2_128d"
+        if hasattr(prof, "get_geom_vector"):
+            g_vec, g_poses, g_algo = prof.get_geom_vector()
+            if g_vec and g_algo == "geom_v2_128d":
+                return g_vec, g_poses, "geom_v2_128d"
+        return None, [], prof_algo
+
+    # Legacy 128D vector (e.g., backward-compatible tests)
+    if prof_algo == "legacy_128d":
+        primary = prof.get_encoding_vector()
+        poses = prof.get_pose_vectors() if hasattr(prof, "get_pose_vectors") else ([primary] if primary else [])
+        return primary, poses, "legacy_128d"
+    if hasattr(prof, "get_geom_vector"):
+        g_vec, g_poses, g_algo = prof.get_geom_vector()
+        if g_vec and g_algo == "legacy_128d":
+            return g_vec, g_poses, "legacy_128d"
+    return None, [], prof_algo
+
+
 def _match_face_profile(
     payload: VerifyRequest,
     threshold_val: float,
     db: Session,
+    allow_simulation_overrides: bool = False,
 ) -> Tuple[Optional[User], Optional[FaceProfile], float]:
     """
-    Search registered face profiles using pgvector HNSW cosine search or in-memory fallback.
-
-    Args:
-        payload (VerifyRequest): Request containing face vector or employee id.
-        threshold_val (float): Minimum similarity threshold required to match.
-        db (Session): Database session.
-
-    Returns:
-        Tuple[Optional[User], Optional[FaceProfile], float]: (User, FaceProfile, best_similarity).
+    Search registered face profiles within the exact matching biometric feature space
+    (ArcFace 512D, OpenCV SFace 128D, MediaPipe Canonical 3D Geometry v2, or legacy 128D)
+    with calibrated strict thresholds and Top1-vs-Top2 ambiguity rejection.
     """
     user = None
     face_profile = None
     best_similarity = 0.0
 
     if payload.face_vector and len(payload.face_vector) > 0:
-        # Strict enterprise operating thresholds:
-        # - 512D ArcFace: [0.52, 0.64] (different people < 0.35, same person 0.55 - 0.85)
-        # - 128D geometric fallback: [0.74, 0.84]
+        probe_algo = payload.vector_algo or (
+            "arcface_512d" if len(payload.face_vector) >= 256 else "legacy_128d"
+        )
+        # Strict enterprise operating thresholds per algorithm space:
+        # - OpenCV SFace 128D cosine: [0.40, 0.50] (different people ~ [-0.15..0.25], same person ~ 0.45..0.85)
+        # - InsightFace ArcFace 512D cosine: [0.52, 0.64]
+        # - MediaPipe Canonical 3D Mesh v2 cosine: [0.920, 0.958]
+        # - Legacy 128D piecewise L2: [0.76, 0.86]
         effective_512 = round(min(0.64, max(0.52, threshold_val * 0.85)), 3)
-        effective_128 = round(min(0.84, max(0.74, threshold_val * 0.92)), 3)
+        effective_sface = round(min(0.50, max(0.40, threshold_val * 0.70)), 3)
+        effective_geom_v2 = round(min(0.958, max(0.920, 0.885 + threshold_val * 0.085)), 4)
+        effective_legacy = round(min(0.86, max(0.76, threshold_val * 0.94)), 3)
 
         # Step 1: pgvector 512D HNSW search (top-2 for ambiguity margin check)
-        if len(payload.face_vector) == 512:
+        if probe_algo == "arcface_512d" and len(payload.face_vector) == 512:
             try:
                 from app.models.face import PGVECTOR_AVAILABLE
                 if PGVECTOR_AVAILABLE and hasattr(FaceProfile, "embedding") and hasattr(FaceProfile.embedding, "cosine_distance"):
@@ -409,7 +399,7 @@ def _match_face_profile(
                         if len(candidates) > 1 and candidates[1][0] and candidates[1][1] is not None:
                             if candidates[1][0].employee_id != top1_prof.employee_id:
                                 top2_sim = float(candidates[1][1])
-                        margin_ok = (top2_sim == 0.0) or ((sim_score - top2_sim) >= 0.07)
+                        margin_ok = (top2_sim == 0.0) or ((sim_score - top2_sim) >= 0.08)
                         if sim_score >= effective_512 and margin_ok:
                             face_profile = top1_prof
                             best_similarity = sim_score
@@ -425,23 +415,36 @@ def _match_face_profile(
             except Exception as exc:
                 logger.debug(f"pgvector search fallback: {exc}")
 
-        # Step 2: Multi-pose in-memory comparison with strict threshold & ambiguity margin
+        # Step 2: Multi-pose in-memory comparison within exact matching vector space
         if not face_profile:
-            is_deep = len(payload.face_vector) >= 256
-            effective_threshold = effective_512 if is_deep else effective_128
+            if probe_algo == "sface_128d":
+                effective_threshold = effective_sface
+                min_margin = 0.10
+            elif probe_algo == "arcface_512d":
+                effective_threshold = effective_512
+                min_margin = 0.08
+            elif probe_algo == "geom_v2_128d":
+                effective_threshold = effective_geom_v2
+                min_margin = 0.025
+            else:
+                effective_threshold = effective_legacy
+                min_margin = 0.09
+
             active_profiles = db.query(FaceProfile).filter(FaceProfile.status == "ACTIVE").all()
             best_prof: Optional[FaceProfile] = None
             second_best_sim = 0.0
 
             for prof in active_profiles:
-                stored_vec = prof.get_encoding_vector()
+                stored_vec, pose_vecs, target_algo = _resolve_profile_space_vectors(prof, probe_algo)
                 if not stored_vec:
                     continue
-                centroid_sim = compute_cosine_similarity(payload.face_vector, stored_vec)
-                pose_vecs = prof.get_pose_vectors() if hasattr(prof, "get_pose_vectors") else [stored_vec]
+                centroid_sim = compute_face_similarity(payload.face_vector, stored_vec, algo_a=probe_algo, algo_b=target_algo)
                 if len(pose_vecs) > 1:
-                    best_pose_sim = max(compute_cosine_similarity(payload.face_vector, pv) for pv in pose_vecs)
-                    sim = round(0.65 * best_pose_sim + 0.35 * centroid_sim, 4)
+                    best_pose_sim = max(
+                        compute_face_similarity(payload.face_vector, pv, algo_a=probe_algo, algo_b=target_algo)
+                        for pv in pose_vecs
+                    )
+                    sim = round(max(centroid_sim, best_pose_sim), 4)
                 else:
                     sim = centroid_sim
                 if sim > best_similarity:
@@ -453,12 +456,11 @@ def _match_face_profile(
                     if sim > second_best_sim:
                         second_best_sim = sim
 
-            # Require both threshold pass AND clear separation from 2nd-closest candidate
-            margin_ok = (second_best_sim == 0.0) or ((best_similarity - second_best_sim) >= 0.07)
+            margin_ok = (second_best_sim == 0.0) or ((best_similarity - second_best_sim) >= min_margin)
             if best_prof:
                 logger.info(
-                    f"Face match ({len(payload.face_vector)}D): top1={best_prof.employee_id} ({best_similarity:.3f}), "
-                    f"top2=({second_best_sim:.3f}), threshold={effective_threshold:.2f}, margin_ok={margin_ok}"
+                    f"Face match [{probe_algo}]: top1={best_prof.employee_id} ({best_similarity:.4f}), "
+                    f"top2=({second_best_sim:.4f}), threshold={effective_threshold:.4f}, margin_ok={margin_ok}"
                 )
             if best_prof and best_similarity >= effective_threshold and margin_ok:
                 face_profile = best_prof
@@ -468,12 +470,12 @@ def _match_face_profile(
                 ).first()
             elif best_prof and best_similarity >= effective_threshold and not margin_ok:
                 logger.warning(
-                    f"Ambiguous face match rejected: top1={best_prof.employee_id} ({best_similarity:.3f}) "
-                    f"vs top2 ({second_best_sim:.3f})"
+                    f"Ambiguous face match rejected [{probe_algo}]: top1={best_prof.employee_id} ({best_similarity:.4f}) "
+                    f"vs top2 ({second_best_sim:.4f})"
                 )
 
-    # Step 3: Direct employee_id fallback matching
-    if not user and payload.employee_id:
+    # Step 3: Direct employee_id fallback matching (STRICTLY gated to privileged simulation mode)
+    if not user and payload.employee_id and allow_simulation_overrides:
         user = db.query(User).filter(
             User.employee_id == payload.employee_id,
             User.is_deleted == False,
@@ -490,33 +492,39 @@ def _calculate_confidence_score(
     best_similarity: float,
     user_found: bool,
     threshold_val: float,
+    allow_simulation_overrides: bool = False,
+    probe_algo: str = "legacy_128d",
 ) -> float:
-    """
-    Calculate normalized confidence percentage for UI display and audit logs.
-
-    Args:
-        simulated_confidence (Optional[float]): Explicit test score if provided.
-        best_similarity (float): Raw cosine similarity in range [0.0, 1.0].
-        user_found (bool): Whether a matching user was identified.
-        threshold_val (float): Minimum configured threshold.
-
-    Returns:
-        float: Rounded confidence percentage.
-    """
-    if simulated_confidence is not None:
+    """Calculate calibrated confidence percentage reflecting true biometric separation."""
+    if simulated_confidence is not None and allow_simulation_overrides:
         return float(simulated_confidence)
 
     if user_found:
-        raw_pct = best_similarity * 100.0
-        return round(max(82.0, min(99.4, 75.0 + (raw_pct - 60.0) * 1.5)), 1)
+        floor_pct = max(72.0, round(threshold_val * 100.0 + 4.0, 1))
+        if probe_algo == "sface_128d":
+            span = max(0.0, min(1.0, (best_similarity - 0.38) / 0.42))
+            return round(min(99.1, floor_pct + span * (99.1 - floor_pct)), 1)
+        if probe_algo == "geom_v2_128d":
+            span = max(0.0, min(1.0, (best_similarity - 0.91) / 0.085))
+            return round(min(97.5, floor_pct + span * (97.5 - floor_pct)), 1)
+        if probe_algo == "arcface_512d":
+            span = max(0.0, min(1.0, (best_similarity - 0.50) / 0.36))
+            return round(min(99.4, floor_pct + span * (99.4 - floor_pct)), 1)
+        span = max(0.0, min(1.0, (best_similarity - 0.72) / 0.28))
+        return round(min(98.5, floor_pct + span * (98.5 - floor_pct)), 1)
 
     if best_similarity > 0.0:
-        conf = round(best_similarity * 100.0, 1)
-        if conf >= threshold_val * 100:
-            conf = round(threshold_val * 100 - 5.5, 1)
-        return conf
+        cap = round(max(15.0, threshold_val * 100.0 - 5.0), 1)
+        if probe_algo == "geom_v2_128d":
+            # Scale cosine [0.5..0.92] cleanly below threshold
+            scaled = max(12.0, (best_similarity - 0.45) / 0.55 * cap)
+            return round(min(cap, scaled), 1)
+        if probe_algo == "sface_128d":
+            scaled = max(10.0, (best_similarity / 0.42) * cap)
+            return round(min(cap, scaled), 1)
+        return round(min(cap, max(12.0, best_similarity * 100.0)), 1)
 
-    return round(random.uniform(15.0, 28.0), 1)
+    return round(random.uniform(15.0, 26.0), 1)
 
 
 def _create_throttled_alert(
@@ -685,7 +693,7 @@ def _evaluate_access_decision(
             user.employee_id,
             user.department,
             False,
-            f"Nhận diện {user.full_name}, đang tích lũy xác thực liên tục ({payload.multi_frame_count}/3 frames).",
+            f"Nhận diện {user.full_name}, đang tích lũy xác thực liên tục ({payload.multi_frame_count}/{MIN_CONSECUTIVE_FRAMES_REQUIRED} frames).",
             (None, False, False),
         )
 
@@ -773,7 +781,28 @@ async def verify_recognition(
     Returns:
         VerifyResponse: Decision details, confidence score, auto-lock duration.
     """
+    req_start = time.monotonic()
     now = datetime.now(timezone.utc)
+
+    is_internal_service = getattr(current_user, "id", "") == "internal-service-id"
+    is_admin_user = bool(
+        getattr(current_user, "is_superuser", False) or normalize_role(current_user.role) == "ADMIN"
+    )
+    allow_simulation_overrides = is_internal_service or (
+        is_admin_user
+        and (settings.DEBUG or settings.ALLOW_SIMULATION_RECOGNITION or settings.ENVIRONMENT.lower() == "test")
+    )
+
+    # Reject non-privileged callers sending raw spoof/bypass overrides without any biometric input
+    if not allow_simulation_overrides:
+        if payload.employee_id or payload.simulated_confidence is not None or payload.is_uploaded_photo:
+            logger.warning(
+                "Blocked privileged simulation flags from non-admin/production caller user_id=%s",
+                getattr(current_user, "id", "unknown"),
+            )
+            payload.employee_id = None
+            payload.simulated_confidence = None
+            payload.is_uploaded_photo = False
 
     # 1. Load System Settings & Dynamic Threshold
     sys_settings: Dict[str, Any] = {}
@@ -785,17 +814,19 @@ async def verify_recognition(
     except Exception as exc:
         logger.debug(f"Dynamic settings load error: {exc}")
 
-    raw_thresh = payload.threshold or sys_settings.get("recognition.threshold") or sys_settings.get("recognition_threshold")
+    requested_thresh = payload.threshold if allow_simulation_overrides else None
+    raw_thresh = requested_thresh or sys_settings.get("recognition.threshold") or sys_settings.get("recognition_threshold")
     threshold_val = float(raw_thresh) if raw_thresh is not None else DEFAULT_RECOGNITION_THRESHOLD
+    threshold_val = max(0.35, min(0.95, threshold_val))
 
     # 2. Resolve Target Hardware Devices (Door & Camera)
     door, camera = _resolve_target_devices(payload.door_id, payload.camera_id, db)
 
-    # 3. AI Service Feature Extraction (InsightFace 512D)
-    client_128d_vector = list(payload.face_vector) if payload.face_vector and len(payload.face_vector) < 256 else None
-    await _extract_ai_features_if_present(payload)
-    if payload.face_vector and len(payload.face_vector) == 512:
-        await _upgrade_legacy_profiles_to_512d(db)
+    # 3. AI Service Feature Extraction (SFace 128D / ArcFace 512D; health-cached for low latency)
+    await _extract_ai_features_if_present(payload, allow_uploaded_photo_bypass=allow_simulation_overrides)
+    effective_algo = payload.vector_algo or (
+        "arcface_512d" if (payload.face_vector and len(payload.face_vector) >= 256) else "legacy_128d"
+    )
 
     # 4. Multi-Face Fail-Safe Check (throttled + correlated + WS broadcast)
     if payload.face_count and payload.face_count > 1:
@@ -833,9 +864,19 @@ async def verify_recognition(
         )
 
     # 5. Biometric Profile Matching & Confidence Scoring
-    matched_user, matched_profile, best_sim = _match_face_profile(payload, threshold_val, db)
+    matched_user, matched_profile, best_sim = _match_face_profile(
+        payload,
+        threshold_val,
+        db,
+        allow_simulation_overrides=allow_simulation_overrides,
+    )
     confidence = _calculate_confidence_score(
-        payload.simulated_confidence, best_sim, bool(matched_user), threshold_val
+        payload.simulated_confidence,
+        best_sim,
+        bool(matched_user),
+        threshold_val,
+        allow_simulation_overrides=allow_simulation_overrides,
+        probe_algo=effective_algo,
     )
 
     # 6. Anti-spoofing & Liveness Evaluation
@@ -845,6 +886,9 @@ async def verify_recognition(
         liveness_ok = payload.liveness_passed
     elif payload.liveness_score is not None:
         liveness_ok = payload.liveness_score >= 0.60
+    if not allow_simulation_overrides and not payload.image_base64 and not payload.face_vector:
+        liveness_ok = False
+        liveness_score = 0.0
 
     # 7. Access Rule Evaluation & Decision
     (
@@ -894,8 +938,13 @@ async def verify_recognition(
         face_distance=round(max(0.0, 1.0 - (confidence / 100.0)), 2),
         liveness_passed=liveness_ok,
         liveness_score=liveness_score,
-        latency_ms=random.randint(28, 44),
-        ai_model="ResNet-34 512D",
+        latency_ms=max(1, int((time.monotonic() - req_start) * 1000)),
+        ai_model=(
+            "YuNet + SFace 128D" if effective_algo == "sface_128d"
+            else "InsightFace ArcFace 512D" if effective_algo == "arcface_512d"
+            else "MediaPipe 3D Mesh v2" if effective_algo == "geom_v2_128d"
+            else "MediaPipe Landmark 128D"
+        ),
         is_unknown=(result == "UNKNOWN"),
         relay_status="SUCCESS" if door_unlocked else "BLOCKED",
     )
@@ -940,6 +989,7 @@ async def verify_recognition(
                     door_name=door.name,
                     duration=auto_lock_sec,
                     user_name=user_name,
+                    sync_db=False,
                 )
             except Exception as exc:
                 logger.debug(f"Virtual door unlock trigger failed: {exc}")

@@ -178,21 +178,27 @@ class Phase3HardwareRtspAiTests(unittest.TestCase):
         self.assertEqual(h.json()["mode"], "SIMULATION")
         self.assertTrue(h.json()["fail_safe"])
 
-        u = dev_client.post("/doors/door-1/unlock", json={"door_name": "Cửa chính", "duration": 1, "auto_relock": False})
+        # Missing/wrong internal key must be rejected with 403
+        unauth_u = dev_client.post("/doors/door-1/unlock", json={"door_name": "Cửa chính", "duration": 1})
+        self.assertEqual(unauth_u.status_code, 403)
+
+        svc_headers = {"X-Internal-Service-Key": dev_main.device_settings.INTERNAL_SERVICE_KEY}
+
+        u = dev_client.post("/doors/door-1/unlock", json={"door_name": "Cửa chính", "duration": 1, "auto_relock": False}, headers=svc_headers)
         self.assertEqual(u.status_code, 200)
         self.assertEqual(u.json()["telemetry"]["relay_state"], "UNLOCKED")
 
-        lk = dev_client.post("/doors/door-1/lock", json={"door_name": "Cửa chính", "duration": 0})
+        lk = dev_client.post("/doors/door-1/lock", json={"door_name": "Cửa chính", "duration": 0}, headers=svc_headers)
         self.assertEqual(lk.status_code, 200)
         self.assertEqual(lk.json()["telemetry"]["relay_state"], "LOCKED")
 
-        ev = dev_client.post("/doors/emergency/evacuate", json={"door_ids": ["door-1"]})
+        ev = dev_client.post("/doors/emergency/evacuate", json={"door_ids": ["door-1"]}, headers=svc_headers)
         self.assertEqual(ev.status_code, 200)
         self.assertEqual(ev.json()["affected_doors"], 1)
 
         with patch.object(dev_main.httpx.AsyncClient, "post", new_callable=AsyncMock) as mock_post:
             mock_post.return_value.status_code = 200
-            sens = dev_client.post("/sensors/event", json={"door_id": "door-1", "event": "OPEN"})
+            sens = dev_client.post("/sensors/event", json={"door_id": "door-1", "event": "OPEN"}, headers=svc_headers)
             self.assertEqual(sens.status_code, 200)
             self.assertEqual(sens.json()["telemetry"]["contact_sensor"], "OPEN")
             self.assertTrue(sens.json()["forwarded_to_backend"])

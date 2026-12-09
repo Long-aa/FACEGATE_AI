@@ -3,6 +3,7 @@ import "./globals.css";
 import { ToastContainer } from "@/components/ui/ToastNotification";
 import { ConfirmDialogContainer } from "@/components/ui/ConfirmDialog";
 import { TFLiteConsoleFilter } from "@/components/TFLiteConsoleFilter";
+import { AuthGuard } from "@/components/auth/AuthGuard";
 
 export const metadata: Metadata = {
   title: "FaceGate AI — Hệ Thống Kiểm Soát An Toàn",
@@ -31,7 +32,7 @@ export default function RootLayout({
       </head>
       <body>
         <TFLiteConsoleFilter />
-        {children}
+        <AuthGuard>{children}</AuthGuard>
         <ToastContainer />
         <ConfirmDialogContainer />
       </body>

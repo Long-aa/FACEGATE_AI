@@ -1,20 +1,24 @@
 """
 Authentication endpoints for FaceGate AI.
-
-Handles credential verification, secure JWT issuance via HttpOnly cookies,
-logout audit tracking, and current user profile resolution.
+Handles credential verification with brute-force rate limiting, JWT issuance via
+HttpOnly cookies, JTI revocation on logout, and current user profile resolution.
 """
 from datetime import datetime, timezone
-from typing import Any, List
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+import threading
+import time
+from typing import Any, Dict, List
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.security import (
     create_access_token,
+    decode_access_token,
+    extract_token_from_request,
     get_current_user,
     get_permissions_for_role,
     normalize_role,
+    revoke_token,
     verify_password,
 )
 from app.database.session import get_db
@@ -22,28 +26,48 @@ from app.models.audit import AuditLog
 from app.models.user import User
 from app.schemas.common import LoginRequest, TokenResponse, UserProfileResponse
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
 AUTH_COOKIE_NAME = "access_token"
 SECONDS_IN_ONE_DAY = 86400
 ADMIN_WILDCARD_PERMISSION = ["*"]
 
+LOGIN_MAX_ATTEMPTS = 10
+LOGIN_WINDOW_SECONDS = 300.0
+_LOGIN_ATTEMPTS: Dict[str, List[float]] = {}
+_LOGIN_LOCK = threading.Lock()
+
 router = APIRouter()
 
 
-# ---------------------------------------------------------------------------
-# Helper Functions
-# ---------------------------------------------------------------------------
+def _check_login_rate_limit(key: str) -> None:
+    now = time.monotonic()
+    with _LOGIN_LOCK:
+        if len(_LOGIN_ATTEMPTS) > 1000:
+            stale = [k for k, ts_list in _LOGIN_ATTEMPTS.items() if not ts_list or (now - ts_list[-1]) > LOGIN_WINDOW_SECONDS]
+            for k in stale:
+                _LOGIN_ATTEMPTS.pop(k, None)
+        recent = [ts for ts in _LOGIN_ATTEMPTS.get(key, []) if (now - ts) <= LOGIN_WINDOW_SECONDS]
+        _LOGIN_ATTEMPTS[key] = recent
+        if len(recent) >= LOGIN_MAX_ATTEMPTS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Đăng nhập thất bại quá nhiều lần. Vui lòng thử lại sau 5 phút.",
+            )
+
+
+def _record_login_failure(key: str) -> None:
+    now = time.monotonic()
+    with _LOGIN_LOCK:
+        recent = [ts for ts in _LOGIN_ATTEMPTS.get(key, []) if (now - ts) <= LOGIN_WINDOW_SECONDS]
+        recent.append(now)
+        _LOGIN_ATTEMPTS[key] = recent
+
+
+def _clear_login_failures(key: str) -> None:
+    with _LOGIN_LOCK:
+        _LOGIN_ATTEMPTS.pop(key, None)
+
+
 def _resolve_user_permissions(user: User) -> List[str]:
-    """Resolve effective permission keys based on user role, M2M roles, and admin status.
-
-    Args:
-        user (User): Target user entity.
-
-    Returns:
-        List[str]: Combined, deduplicated list of permitted action strings.
-    """
     if user.is_superuser or normalize_role(user.role) == "ADMIN":
         return ADMIN_WILDCARD_PERMISSION
 
@@ -51,81 +75,51 @@ def _resolve_user_permissions(user: User) -> List[str]:
     for role in user.roles:
         if role.permissions and isinstance(role.permissions, list):
             permissions.update(role.permissions)
-
     return sorted(permissions)
 
 
 def _has_active_face_registration(user: User) -> bool:
-    """Check whether the user possesses an active biometric face profile.
-
-    Args:
-        user (User): Target user model.
-
-    Returns:
-        bool: True if profile exists and status is ACTIVE.
-    """
     return bool(user.face_profile and user.face_profile.status == "ACTIVE")
 
 
-# ---------------------------------------------------------------------------
-# Router Endpoints
-# ---------------------------------------------------------------------------
 @router.post("/login", response_model=TokenResponse)
 def login(
     payload: LoginRequest,
+    request: Request,
     response: Response,
     db: Session = Depends(get_db),
 ) -> Any:
-    """Authenticate credentials, issue JWT access token, and set HttpOnly session cookie.
-
-    Args:
-        payload (LoginRequest): Username/email and password payload.
-        response (Response): FastAPI response to set HTTP cookie.
-        db (Session): Database session.
-
-    Returns:
-        TokenResponse: Signed token, profile metadata, and expiry timestamp.
-
-    Raises:
-        HTTPException: 401 for invalid credentials, 403 if account is locked.
-    """
-    # Step 1: Query user by email, employee_id, or full_name
+    """Authenticate credentials by unique email/employee_id and issue JWT cookie."""
     query_identity = payload.username_or_email.strip()
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = f"{client_ip}:{query_identity.lower()}"
+    _check_login_rate_limit(rate_key)
+
     user = (
         db.query(User)
         .filter(
             User.is_deleted == False,
-            (User.email.ilike(query_identity))
-            | (User.employee_id.ilike(query_identity))
-            | (User.full_name.ilike(query_identity)),
+            (User.email.ilike(query_identity)) | (User.employee_id.ilike(query_identity)),
         )
         .first()
     )
 
-    if not user:
+    if not user or not user.hashed_password or not verify_password(payload.password, user.hashed_password):
+        _record_login_failure(rate_key)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Tài khoản hoặc mật khẩu không chính xác",
         )
 
-    # Step 2: Verify password hash
-    if not user.hashed_password:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Tài khoản chưa được thiết lập mật khẩu. Vui lòng liên hệ Quản trị viên.",
-        )
-
-    if not verify_password(payload.password, user.hashed_password):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Tài khoản hoặc mật khẩu không chính xác",
-        )
-
-    # Step 3: Check account lockout status & allowed login roles
     if user.status == "LOCKED":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tài khoản của bạn đã bị khóa. Vui lòng liên hệ Quản trị viên.",
+        )
+    if user.status != "ACTIVE":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tài khoản chưa được kích hoạt hoặc đã ngừng hoạt động.",
         )
 
     canonical_role = normalize_role(user.role)
@@ -135,7 +129,7 @@ def login(
             detail="Tài khoản thiết bị phần cứng không được phép đăng nhập cổng quản trị web.",
         )
 
-    # Step 4: Resolve permissions and generate JWT
+    _clear_login_failures(rate_key)
     permissions = _resolve_user_permissions(user)
     token = create_access_token(
         subject=user.id,
@@ -146,7 +140,6 @@ def login(
         },
     )
 
-    # Step 5: Set secure HttpOnly session cookie
     response.set_cookie(
         key=AUTH_COOKIE_NAME,
         value=token,
@@ -158,20 +151,19 @@ def login(
         path="/",
     )
 
-    # Step 6: Record login audit event
     audit_entry = AuditLog(
         action="AUTH_LOGIN",
         user_id=user.id,
         user_name=user.full_name,
         entity_type="user",
         entity_id=user.id,
+        ip_address=client_ip,
         details={"email": user.email, "role": user.role},
     )
     db.add(audit_entry)
     db.commit()
 
     has_face = _has_active_face_registration(user)
-
     return TokenResponse(
         access_token=token,
         token_type="bearer",
@@ -193,20 +185,18 @@ def login(
 
 @router.post("/logout")
 def logout(
+    request: Request,
     response: Response,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Clear session authentication cookie and record user logout in audit trail.
+    """Clear session cookie, revoke current JWT ID, and record logout in audit trail."""
+    token = extract_token_from_request(request)
+    if token:
+        decoded = decode_access_token(token)
+        if decoded:
+            revoke_token(decoded.get("jti"), decoded.get("exp"))
 
-    Args:
-        response (Response): FastAPI response to delete cookie.
-        current_user (User): Authenticated user session.
-        db (Session): Database session.
-
-    Returns:
-        dict: Success message.
-    """
     response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
 
     audit_entry = AuditLog(
@@ -218,7 +208,6 @@ def logout(
     )
     db.add(audit_entry)
     db.commit()
-
     return {"success": True, "message": "Đăng xuất thành công"}
 
 
@@ -226,14 +215,7 @@ def logout(
 def get_current_user_profile(
     current_user: User = Depends(get_current_user),
 ) -> Any:
-    """Retrieve full account profile and effective permissions of currently authenticated user.
-
-    Args:
-        current_user (User): Authenticated user session.
-
-    Returns:
-        UserProfileResponse: Serialized user profile schema.
-    """
+    """Retrieve full account profile and effective permissions of authenticated user."""
     permissions = _resolve_user_permissions(current_user)
     has_face = _has_active_face_registration(current_user)
 

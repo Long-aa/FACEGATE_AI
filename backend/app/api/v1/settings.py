@@ -8,7 +8,7 @@ from typing import Any, Dict
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_active_admin, get_current_user
+from app.core.security import get_current_active_admin, get_current_user, require_permission
 from app.database.session import get_db
 from app.models.audit import AuditLog
 from app.models.setting import SystemSetting
@@ -192,7 +192,7 @@ def _synchronize_setting_aliases(update_items: Dict[str, Any]) -> Dict[str, Any]
 # ---------------------------------------------------------------------------
 @router.get("", response_model=SystemSettingsOut)
 def get_settings(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("settings:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """Retrieve full system settings mapped from the database with default fallbacks.

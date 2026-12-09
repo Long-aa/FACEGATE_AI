@@ -66,10 +66,11 @@ function RightFacePanel({ onDeviceSelected }: { onDeviceSelected?: (deviceId: st
         await videoRef.current.play().catch(() => {});
       }
       setCamStatus("live");
-    } catch (e: any) {
-      const msg = e?.name === "NotFoundError" ? "Không tìm thấy camera. Hãy kiểm tra lại thiết bị."
-        : e?.name === "NotAllowedError" ? "Bị từ chối quyền camera. Hãy cấp quyền trong trình duyệt."
-        : (e?.message || String(e));
+    } catch (e: unknown) {
+      const errObj = e as { name?: string; message?: string };
+      const msg = errObj?.name === "NotFoundError" ? "Không tìm thấy camera. Hãy kiểm tra lại thiết bị."
+        : errObj?.name === "NotAllowedError" ? "Bị từ chối quyền camera. Hãy cấp quyền trong trình duyệt."
+        : (errObj?.message || String(e));
       setErrorMsg(msg);
       setCamStatus("error");
     }
@@ -86,8 +87,8 @@ function RightFacePanel({ onDeviceSelected }: { onDeviceSelected?: (deviceId: st
       const firstId = cams[0]?.deviceId || "";
       setSelectedDeviceId(firstId);
       await startStream(firstId);
-    } catch (e: any) {
-      setErrorMsg("Không có quyền truy cập camera: " + (e?.message || ""));
+    } catch (e: unknown) {
+      setErrorMsg("Không có quyền truy cập camera: " + (e instanceof Error ? e.message : ""));
       setCamStatus("error");
     }
   };
@@ -277,7 +278,7 @@ export default function NewUserPage() {
   const router = useRouter();
 
   // ── Form state ──────────────────────────────────────────────────────────
-  const [form, setForm] = useState({
+  const [form, setForm] = useState(() => ({
     name: "",
     employeeId: `EMP-${Math.floor(1000 + Math.random() * 9000)}`,
     email: "",
@@ -289,7 +290,7 @@ export default function NewUserPage() {
     timeframe: "office",
     rfid: "8A4F-C092",
     pin: "123456",
-  });
+  }));
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -307,7 +308,7 @@ export default function NewUserPage() {
   useEffect(() => {
     api.departments.list().then((res) => {
       if (res && Array.isArray(res.items) && res.items.length > 0) {
-        setDepartmentsList(res.items.map((d: any) => d.name));
+        setDepartmentsList((res.items as Array<{ name: string }>).map((d) => d.name));
       }
     }).catch(() => {});
 
@@ -433,12 +434,13 @@ export default function NewUserPage() {
           modalVideoRef.current.play().catch(() => {});
         }
       }, 100);
-    } catch (err: any) {
-      const msg = err?.name === "NotFoundError"
+    } catch (err: unknown) {
+      const errObj = err as { name?: string; message?: string };
+      const msg = errObj?.name === "NotFoundError"
         ? "Không tìm thấy thiết bị camera. Hãy kiểm tra kết nối thiết bị."
-        : err?.name === "NotAllowedError"
+        : errObj?.name === "NotAllowedError"
         ? "Bị từ chối quyền truy cập camera. Hãy cho phép quyền trong trình duyệt."
-        : (err?.message || "Lỗi truy cập camera");
+        : (errObj?.message || "Lỗi truy cập camera");
       setWebcamModalError(msg);
       setAvatarError(msg);
     }
@@ -470,8 +472,8 @@ export default function NewUserPage() {
         setAvatarError("");
         showToast("✓ Đã chụp ảnh thẻ từ Webcam thành công");
       }
-    } catch (e: any) {
-      setAvatarError("Lỗi khi chụp khung hình: " + (e?.message || ""));
+    } catch (e: unknown) {
+      setAvatarError("Lỗi khi chụp khung hình: " + (e instanceof Error ? e.message : ""));
     }
     closeWebcamCapture();
   };

@@ -10,7 +10,7 @@ from typing import Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_active_admin, get_current_user
+from app.core.security import get_current_active_admin, get_current_user, require_permission
 from app.database.session import get_db
 from app.models.audit import AuditLog
 from app.models.department import Department
@@ -123,7 +123,7 @@ def list_departments(
     q: Optional[str] = Query(None, description="Search keyword in department name or code"),
     access_level: Optional[str] = Query(None, description="Filter by security access level"),
     status: Optional[str] = Query(None, description="Filter by status (ACTIVE / INACTIVE)"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("departments:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -173,7 +173,7 @@ def list_departments(
 @router.get("/{department_id}", response_model=DepartmentOut)
 def get_department_detail(
     department_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("departments:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """

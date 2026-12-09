@@ -1,5 +1,6 @@
 """FaceGate AI Device Service — Hardware Relay, MQTT & Door Sensor Gateway."""
 from contextlib import asynccontextmanager
+import hmac
 import logging
 from typing import Any, Dict, List, Optional
 
@@ -33,9 +34,9 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=device_settings.ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Internal-Service-Key"],
 )
 
 
@@ -58,8 +59,13 @@ class SensorEventRequest(BaseModel):
 
 
 def _verify_internal_key(x_internal_service_key: Optional[str]) -> None:
-    if x_internal_service_key and x_internal_service_key != device_settings.INTERNAL_SERVICE_KEY:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid internal service key")
+    expected = device_settings.INTERNAL_SERVICE_KEY or ""
+    if (
+        not x_internal_service_key
+        or not expected
+        or not hmac.compare_digest(x_internal_service_key.encode("utf-8"), expected.encode("utf-8"))
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid or missing internal service key")
 
 
 @app.get("/health")
@@ -146,18 +152,29 @@ async def emergency_reset_relays(
 
 
 @app.get("/doors/telemetry")
-async def get_all_telemetry() -> Dict[str, Any]:
+async def get_all_telemetry(
+    x_internal_service_key: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    _verify_internal_key(x_internal_service_key)
     return {"mode": device_settings.DEVICE_MODE.upper(), "doors": relay_driver.get_all_telemetry()}
 
 
 @app.get("/doors/{door_id}/telemetry")
-async def get_single_telemetry(door_id: str) -> Dict[str, Any]:
+async def get_single_telemetry(
+    door_id: str,
+    x_internal_service_key: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    _verify_internal_key(x_internal_service_key)
     return relay_driver.get_door_telemetry(door_id)
 
 
 @app.post("/sensors/event")
-async def ingest_hardware_sensor_event(payload: SensorEventRequest) -> Dict[str, Any]:
+async def ingest_hardware_sensor_event(
+    payload: SensorEventRequest,
+    x_internal_service_key: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
     """Receive hardware door-contact/tamper event and forward to Backend API."""
+    _verify_internal_key(x_internal_service_key)
     telemetry = relay_driver.record_sensor_event(payload.door_id, payload.event)
     forwarded = False
     backend_url = device_settings.BACKEND_URL.rstrip("/")

@@ -11,7 +11,7 @@
  * - Unified 15-stage Access Control State Machine
  */
 
-import { FilesetResolver, FaceLandmarker } from "@mediapipe/tasks-vision";
+import { FilesetResolver, FaceLandmarker, FaceLandmarkerResult, NormalizedLandmark } from "@mediapipe/tasks-vision";
 import { api } from "@/lib/api";
 import { toast } from "@/components/ui/ToastNotification";
 import { soundEngine } from "@/lib/soundEngine";
@@ -62,7 +62,7 @@ export interface FrameAnalysis {
   state: PipelineState;
   faceCount: number;
   boundingBox: FaceBoundingBox | null;
-  landmarks: any[] | null;
+  landmarks: NormalizedLandmark[] | null;
   livenessScore: number;
   livenessPassed: boolean;
   eyeBlinkDetected: boolean;
@@ -111,7 +111,10 @@ export async function getFaceLandmarker(): Promise<FaceLandmarker> {
         setTimeout(() => reject(new Error("GPU delegate timeout")), 1200)
       );
 
-      landmarker = (await Promise.race([gpuPromise, timeoutPromise])) as any;
+      landmarker = await Promise.race([
+        gpuPromise,
+        timeoutPromise as Promise<FaceLandmarker>,
+      ]);
     } catch (gpuErr) {
       console.warn("MediaPipe GPU delegate slow/failed, falling back to CPU:", gpuErr);
       landmarker = await FaceLandmarker.createFromOptions(vision, {
@@ -145,7 +148,7 @@ function dist3D(p1: { x: number; y: number; z?: number }, p2: { x: number; y: nu
 }
 
 // Helper: Compute Eye Aspect Ratio (EAR) for blink detection
-export function computeEyeAspectRatio(landmarks: any[], eyeIndices: [number, number, number, number, number, number]): number {
+export function computeEyeAspectRatio(landmarks: NormalizedLandmark[], eyeIndices: [number, number, number, number, number, number]): number {
   const [p1, p2, p3, p4, p5, p6] = eyeIndices.map((idx) => landmarks[idx]);
   if (!p1 || !p2 || !p3 || !p4 || !p5 || !p6) return 0.3;
   const vertical1 = dist3D(p2, p6);
@@ -156,7 +159,7 @@ export function computeEyeAspectRatio(landmarks: any[], eyeIndices: [number, num
 }
 
 // Helper: Compute 3D Depth Variance to detect flat photo spoofs
-export function compute3DDepthRelief(landmarks: any[]): number {
+export function compute3DDepthRelief(landmarks: NormalizedLandmark[]): number {
   // Key points across face contour & nose: 1 (nose tip), 33 (left eye), 263 (right eye), 152 (chin), 10 (forehead)
   const keyPoints = [1, 33, 263, 152, 10, 61, 291];
   const zValues = keyPoints.map((idx) => landmarks[idx]?.z || 0);
@@ -165,50 +168,136 @@ export function compute3DDepthRelief(landmarks: any[]): number {
   return Math.sqrt(variance);
 }
 
-// Helper: Extract 128-dimensional geometric face descriptor
-export function extractGeometricFaceVector(landmarks: any[]): number[] {
+export const GEOMETRIC_VECTOR_ALGO = "geom_v2_128d";
+
+/** L2-normalize and average multiple biometric vectors into one stable centroid. */
+export function averageNormalizedVectors(vectors: number[][]): number[] {
+  const valid = vectors.filter((v) => Array.isArray(v) && v.length === 128 && v.some((x) => x !== 0));
+  if (valid.length === 0) return new Array(128).fill(0);
+  const sum = new Array(128).fill(0);
+  for (const vec of valid) {
+    for (let i = 0; i < 128; i++) sum[i] += vec[i];
+  }
+  const avg = sum.map((v) => v / valid.length);
+  const norm = Math.hypot(...avg) || 1;
+  return avg.map((v) => Number((v / norm).toFixed(6)));
+}
+
+// Helper: Extract Canonical 3D Pose-Aligned 128-D Geometric Face Descriptor (v2)
+export function extractGeometricFaceVector(landmarks: NormalizedLandmark[]): number[] {
   if (!landmarks || landmarks.length < 468) return new Array(128).fill(0);
 
-  const noseTip = landmarks[1];
-  const leftEye = landmarks[33];
-  const rightEye = landmarks[263];
-  const chin = landmarks[152];
-  const forehead = landmarks[10];
+  const sub = (a: { x: number; y: number; z?: number }, b: { x: number; y: number; z?: number }) => ({
+    x: a.x - b.x,
+    y: a.y - b.y,
+    z: (a.z || 0) - (b.z || 0),
+  });
+  const dot = (a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }) =>
+    a.x * b.x + a.y * b.y + a.z * b.z;
+  const cross = (a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }) => ({
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  });
+  const normVec = (v: { x: number; y: number; z: number }) => {
+    const len = Math.sqrt(dot(v, v)) || 1e-6;
+    return { x: v.x / len, y: v.y / len, z: v.z / len };
+  };
 
-  const interPupillaryDist = Math.max(dist3D(leftEye, rightEye), 0.05);
+  // Orthonormal face-centric coordinate basis (cancels yaw/pitch/roll & distance)
+  const leftEyeCenter = {
+    x: (landmarks[33].x + landmarks[133].x) * 0.5,
+    y: (landmarks[33].y + landmarks[133].y) * 0.5,
+    z: ((landmarks[33].z || 0) + (landmarks[133].z || 0)) * 0.5,
+  };
+  const rightEyeCenter = {
+    x: (landmarks[263].x + landmarks[362].x) * 0.5,
+    y: (landmarks[263].y + landmarks[362].y) * 0.5,
+    z: ((landmarks[263].z || 0) + (landmarks[362].z || 0)) * 0.5,
+  };
+  const eyeAxisRaw = sub(rightEyeCenter, leftEyeCenter);
+  const interEyeDist = Math.max(Math.sqrt(dot(eyeAxisRaw, eyeAxisRaw)), 0.03);
+  const eX = normVec(eyeAxisRaw);
 
-  const vector: number[] = [];
+  const vertRaw = sub(landmarks[152], landmarks[10]);
+  const faceHeight = Math.max(Math.sqrt(dot(vertRaw, vertRaw)), 0.04);
+  const projX = dot(vertRaw, eX);
+  const eY = normVec({
+    x: vertRaw.x - projX * eX.x,
+    y: vertRaw.y - projX * eX.y,
+    z: vertRaw.z - projX * eX.z,
+  });
+  const eZ = normVec(cross(eX, eY));
 
-  // Sample 64 landmark pairs to produce 128 normalized distance and proportion features
-  const samplePairs: [number, number][] = [
-    [1, 33], [1, 263], [1, 152], [1, 10], [33, 152], [263, 152], [10, 152],
-    [61, 291], [0, 17], [13, 14], [78, 308], [37, 267], [133, 362], [168, 1],
-    [107, 336], [21, 251], [162, 389], [234, 454], [58, 288], [172, 397],
-    [136, 365], [150, 379], [176, 400], [148, 377], [152, 2], [164, 18],
-    [19, 20], [94, 324], [105, 334], [66, 296], [108, 337], [69, 299],
-    [109, 338], [67, 297], [103, 332], [54, 284], [127, 356], [162, 389],
-    [143, 372], [111, 340], [117, 346], [119, 348], [120, 349], [121, 350],
-    [128, 357], [245, 465], [193, 417], [122, 351], [196, 419], [197, 420],
-    [3, 4], [5, 6], [195, 419], [98, 327], [97, 326], [2, 164], [164, 0],
-    [11, 12], [13, 15], [16, 17], [18, 200], [200, 199], [199, 175], [175, 152],
+  const origin = landmarks[168]; // nasal root
+  const faceScale = Math.sqrt((interEyeDist * interEyeDist + faceHeight * faceHeight) * 0.5);
+
+  const toCanonical = (idx: number) => {
+    const rel = sub(landmarks[idx], origin);
+    return {
+      x: dot(rel, eX) / faceScale,
+      y: dot(rel, eY) / faceScale,
+      z: dot(rel, eZ) / faceScale,
+    };
+  };
+
+  // 36 canonical key landmarks (36 * 3 = 108 dims) covering brow, ocular, nasal, malar, jaw, mouth, chin
+  const keyIndices = [
+    10, 105, 66, 107, 336, 296, 334,
+    33, 133, 159, 145, 362, 263, 386, 374,
+    6, 195, 1, 2, 98, 327,
+    234, 454, 116, 345, 58, 288, 172, 397, 152,
+    61, 291, 0, 13, 14, 17,
   ];
 
-  for (const [pA, pB] of samplePairs) {
-    const ptA = landmarks[pA];
-    const ptB = landmarks[pB];
-    if (ptA && ptB) {
-      const d = dist3D(ptA, ptB) / interPupillaryDist;
-      vector.push(Number(d.toFixed(4)));
-      const dz = ((ptA.z || 0) - (ptB.z || 0)) / interPupillaryDist;
-      vector.push(Number(dz.toFixed(4)));
-    } else {
-      vector.push(0, 0);
-    }
+  const vector: number[] = [];
+  for (const idx of keyIndices) {
+    const pt = toCanonical(idx);
+    vector.push(pt.x, pt.y, pt.z);
   }
 
-  // Ensure exact 128 elements
-  while (vector.length < 128) vector.push(0.0);
-  return vector.slice(0, 128);
+  // 20 high-discrimination anthropometric proportion features (108 + 20 = 128 dims)
+  const cDist = (a: number, b: number) => dist3D(toCanonical(a), toCanonical(b));
+  const leftEyeW = Math.max(cDist(33, 133), 0.01);
+  const rightEyeW = Math.max(cDist(362, 263), 0.01);
+  const noseLen = Math.max(cDist(168, 1), 0.01);
+  const alarW = Math.max(cDist(98, 327), 0.01);
+  const mouthW = Math.max(cDist(61, 291), 0.01);
+  const bizygomatic = Math.max(cDist(234, 454), 0.01);
+  const jawW = Math.max(cDist(172, 397), 0.01);
+  const chinJawW = Math.max(cDist(150, 379), 0.01);
+  const biocularW = Math.max(cDist(33, 263), 0.01);
+
+  vector.push(
+    cDist(159, 145) / leftEyeW,           // Left eye aperture ratio
+    cDist(386, 374) / rightEyeW,          // Right eye aperture ratio
+    cDist(133, 362) / biocularW,          // Intercanthal / biocular ratio
+    (leftEyeW + rightEyeW) / (2 * biocularW),
+    alarW / noseLen,                      // Nasal index (width / length)
+    Math.abs(toCanonical(1).z),           // Nasal tip relief depth
+    Math.abs(toCanonical(6).z),           // Nasal bridge depth
+    cDist(2, 0) / mouthW,                 // Philtrum length / mouth width
+    cDist(0, 13) / mouthW,                // Upper lip thickness / mouth width
+    cDist(14, 17) / mouthW,               // Lower lip thickness / mouth width
+    mouthW / jawW,                        // Mouth-to-jaw proportion
+    jawW / bizygomatic,                   // Mandibular taper ratio
+    chinJawW / jawW,                      // Lower chin taper ratio
+    cDist(116, 345) / bizygomatic,        // Malar prominence width ratio
+    cDist(105, 159) / leftEyeW,           // Left brow-to-eye height
+    cDist(334, 386) / rightEyeW,          // Right brow-to-eye height
+    cDist(107, 336) / cDist(133, 362),    // Glabella brow spacing ratio
+    cDist(17, 152) / cDist(168, 152),     // Chin height / mid-lower face height
+    cDist(10, 168) / cDist(168, 152),     // Forehead / lower face balance
+    cDist(58, 288) / bizygomatic          // Gonion / zygion ratio
+  );
+
+  // Mean-center & L2-normalize so cosine similarity strictly measures individual facial signature
+  const len = Math.min(128, vector.length);
+  const slice = vector.slice(0, len);
+  const mean = slice.reduce((a, b) => a + b, 0) / len;
+  const centered = slice.map((v) => v - mean);
+  const norm = Math.hypot(...centered) || 1;
+  return centered.map((v) => Number((v / norm).toFixed(6)));
 }
 
 export class RecognitionPipelineController {
@@ -224,7 +313,7 @@ export class RecognitionPipelineController {
     confidence: number;
     result: string;
   }[] = [];
-  private readonly REQUIRED_CONFIRMED_FRAMES = 3;
+  private readonly REQUIRED_CONFIRMED_FRAMES = 2;
 
   // Door and Cooldown state
   private state: PipelineState = "IDLE";
@@ -249,7 +338,7 @@ export class RecognitionPipelineController {
   private targetDoorId: string | null = null;
   private targetCameraId: string | null = null;
 
-  constructor() {}
+  constructor() { }
 
   public configure(options: { threshold?: number; doorId?: string; cameraId?: string }) {
     if (options.threshold !== undefined) this.threshold = options.threshold;
@@ -281,23 +370,42 @@ export class RecognitionPipelineController {
   }
 
   /**
-   * Captures an optimized JPEG snapshot of the current video frame for high-accuracy
-   * server-side 512D ArcFace feature extraction & MiniFASNet anti-spoofing verification.
+   * Captures a tight face-centered JPEG crop (plus padding for alignment landmarks) so
+   * AI Service YuNet + SFace inference runs quickly with higher facial detail.
    */
-  private captureFrameSnapshot(): string | undefined {
+  private captureFrameSnapshot(bbox?: FaceBoundingBox | null): string | undefined {
     if (!this.videoEl || !this.videoEl.videoWidth || !this.videoEl.videoHeight) {
       return undefined;
     }
     try {
+      const vW = this.videoEl.videoWidth;
+      const vH = this.videoEl.videoHeight;
+      let sx = 0;
+      let sy = 0;
+      let sw = vW;
+      let sh = vH;
+      if (bbox) {
+        const padW = bbox.width * 0.45;
+        const padH = bbox.height * 0.45;
+        const nx1 = Math.max(0, bbox.x - padW);
+        const ny1 = Math.max(0, bbox.y - padH);
+        const nx2 = Math.min(1, bbox.x + bbox.width + padW);
+        const ny2 = Math.min(1, bbox.y + bbox.height + padH);
+        sx = Math.floor(nx1 * vW);
+        sy = Math.floor(ny1 * vH);
+        sw = Math.max(120, Math.floor((nx2 - nx1) * vW));
+        sh = Math.max(120, Math.floor((ny2 - ny1) * vH));
+      }
+
       const canvas = document.createElement("canvas");
-      const targetWidth = Math.min(this.videoEl.videoWidth, 640);
-      const targetHeight = Math.round((this.videoEl.videoHeight / this.videoEl.videoWidth) * targetWidth);
-      canvas.width = targetWidth;
-      canvas.height = targetHeight;
+      const maxOut = 320;
+      const scale = Math.min(1, maxOut / Math.max(sw, sh));
+      canvas.width = Math.max(160, Math.round(sw * scale));
+      canvas.height = Math.max(160, Math.round(sh * scale));
       const ctx = canvas.getContext("2d");
       if (!ctx) return undefined;
-      ctx.drawImage(this.videoEl, 0, 0, targetWidth, targetHeight);
-      return canvas.toDataURL("image/jpeg", 0.75);
+      ctx.drawImage(this.videoEl, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL("image/jpeg", 0.82);
     } catch {
       return undefined;
     }
@@ -369,7 +477,7 @@ export class RecognitionPipelineController {
     this.lastTimestampMs = timestampMs;
 
     // Run MediaPipe detection safely with try-catch
-    let results: any = null;
+    let results: FaceLandmarkerResult | null = null;
     try {
       results = this.landmarker.detectForVideo(this.videoEl, timestampMs);
     } catch {
@@ -479,19 +587,20 @@ export class RecognitionPipelineController {
       return emptyAnalysis;
     }
 
-    // Call API at throttled intervals (every 250ms) to update multi-frame buffer (no overlapping requests)
-    if (now - this.lastCallTime > 250 && !this.isVerifying) {
+    // Call API at fast throttled intervals (every 180ms) to confirm in ~0.4-0.6s without overlapping requests
+    if (now - this.lastCallTime > 180 && !this.isVerifying) {
       this.lastCallTime = now;
       this.isVerifying = true;
       this.state = "RECOGNIZING";
 
       try {
-        const imageBase64 = this.captureFrameSnapshot();
+        const imageBase64 = this.captureFrameSnapshot(bbox);
         const verifyResp = await api.recognition.verify({
           camera_id: this.targetCameraId || undefined,
           door_id: this.targetDoorId || undefined,
           image_base64: imageBase64,
           face_vector: faceVector,
+          vector_algo: GEOMETRIC_VECTOR_ALGO,
           liveness_score: livenessScore,
           liveness_passed: livenessPassed,
           threshold: this.threshold,
@@ -511,16 +620,16 @@ export class RecognitionPipelineController {
             result: "LIVENESS_FAILED",
             confidence: verifyResp.confidence,
             userName: verifyResp.user_name || "Cảnh báo giả mạo",
-            employeeId: verifyResp.employee_id,
-            department: verifyResp.department,
-            doorName: verifyResp.door_name,
-            cameraName: verifyResp.camera_name,
+            employeeId: verifyResp.employee_id || undefined,
+            department: verifyResp.department || undefined,
+            doorName: verifyResp.door_name || "Cửa chính",
+            cameraName: verifyResp.camera_name || "Camera",
             doorUnlocked: false,
             autoLockSeconds: verifyResp.auto_lock_seconds || 10,
             livenessPassed: false,
             message: verifyResp.message || "Phát hiện nghi vấn giả mạo qua ảnh/màn hình điện thoại. Cửa tiếp tục khóa.",
-            logId: verifyResp.log_id,
-            timestamp: verifyResp.timestamp,
+            logId: verifyResp.log_id || undefined,
+            timestamp: verifyResp.timestamp || "",
           };
           emptyAnalysis.verificationResult = this.lastVerificationResult;
 
@@ -548,14 +657,14 @@ export class RecognitionPipelineController {
             userName: verifyResp.user_name || "Người chưa đăng ký (Unknown)",
             employeeId: undefined,
             department: "Khách vãng lai",
-            doorName: verifyResp.door_name,
-            cameraName: verifyResp.camera_name,
+            doorName: verifyResp.door_name || "Cửa chính",
+            cameraName: verifyResp.camera_name || "Camera",
             doorUnlocked: false,
             autoLockSeconds: verifyResp.auto_lock_seconds || 10,
             livenessPassed: verifyResp.liveness_passed,
             message: verifyResp.message || "Khuôn mặt chưa được đăng ký trong hệ thống. Cửa tiếp tục khóa (Fail-Safe).",
-            logId: verifyResp.log_id,
-            timestamp: verifyResp.timestamp,
+            logId: verifyResp.log_id || undefined,
+            timestamp: verifyResp.timestamp || "",
           };
           emptyAnalysis.verificationResult = this.lastVerificationResult;
 
@@ -605,20 +714,33 @@ export class RecognitionPipelineController {
 
         if (isQueueFull && allSameResult && allSameUser) {
           // Identity CONFIRMED across consecutive frames
+          const validResults: VerificationResult["result"][] = [
+            "GRANTED",
+            "DENIED",
+            "UNKNOWN",
+            "UNAUTHORIZED",
+            "LIVENESS_FAILED",
+            "MULTIPLE_FACES",
+          ];
+          const normalizedResult: VerificationResult["result"] = validResults.includes(
+            verifyResp.result as VerificationResult["result"]
+          )
+            ? (verifyResp.result as VerificationResult["result"])
+            : "DENIED";
           this.lastVerificationResult = {
-            result: verifyResp.result,
+            result: normalizedResult,
             confidence: verifyResp.confidence,
             userName: verifyResp.user_name,
-            employeeId: verifyResp.employee_id,
-            department: verifyResp.department,
-            doorName: verifyResp.door_name,
-            cameraName: verifyResp.camera_name,
+            employeeId: verifyResp.employee_id || undefined,
+            department: verifyResp.department || undefined,
+            doorName: verifyResp.door_name || "Cửa chính",
+            cameraName: verifyResp.camera_name || "Camera",
             doorUnlocked: verifyResp.door_unlocked,
             autoLockSeconds: verifyResp.auto_lock_seconds || 10,
             livenessPassed: verifyResp.liveness_passed,
-            message: verifyResp.message,
-            logId: verifyResp.log_id,
-            timestamp: verifyResp.timestamp,
+            message: verifyResp.message || "",
+            logId: verifyResp.log_id || undefined,
+            timestamp: verifyResp.timestamp || "",
           };
           emptyAnalysis.verificationResult = this.lastVerificationResult;
 
@@ -635,7 +757,7 @@ export class RecognitionPipelineController {
             this.state = "DOOR_OPEN";
             emptyAnalysis.statusText = `✓ XÁC THỰC THÀNH CÔNG • ${verifyResp.user_name} • CỬA ĐÃ MỞ`;
             soundEngine.play("GRANTED");
-            this.startAutoLockCountdown(verifyResp.auto_lock_seconds || 10, verifyResp.door_id);
+            this.startAutoLockCountdown(verifyResp.auto_lock_seconds || 10, verifyResp.door_id || undefined);
             toast.success(
               `Xác thực thành công: ${verifyResp.user_name} (${verifyResp.employee_id || "--"}). Cửa mở ${verifyResp.auto_lock_seconds || 10}s.`,
               "TRUY CẬP ĐƯỢC CHẤP THUẬN"
@@ -658,7 +780,7 @@ export class RecognitionPipelineController {
           // Buffer still confirming consecutive frames for registered user
           emptyAnalysis.statusText = `Đang xác thực danh tính (${verifyResp.user_name || "Nhân viên"}: ${this.predictionQueue.length}/${this.REQUIRED_CONFIRMED_FRAMES})...`;
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         console.error("Verification call error:", err);
         emptyAnalysis.statusText = "LỖI KẾT NỐI MÁY CHỦ • CỬA TIẾP TỤC KHÓA (FAIL-SAFE)";
       } finally {

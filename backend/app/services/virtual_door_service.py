@@ -38,6 +38,13 @@ class VirtualDoorManager:
         self._doors: Dict[str, Dict[str, Any]] = {}
         # door_id -> running asyncio.Task
         self._tasks: Dict[str, asyncio.Task] = {}
+        # door_id -> monotonic generation counter preventing stale timer races
+        self._generations: Dict[str, int] = {}
+
+    def _bump_generation(self, door_id: str) -> int:
+        gen = self._generations.get(door_id, 0) + 1
+        self._generations[door_id] = gen
+        return gen
 
     def _ensure_door_init(self, door_id: str, door_name: str = "Cửa", unlock_duration: int = 5) -> Dict[str, Any]:
         if door_id not in self._doors:
@@ -96,13 +103,21 @@ class VirtualDoorManager:
         except Exception as e:
             logger.debug(f"Broadcast failed: {e}")
 
-    async def unlock(self, door_id: str, door_name: str = "Cửa", duration: int = 10, user_name: str = "Hệ thống") -> Dict[str, Any]:
+    async def unlock(
+        self,
+        door_id: str,
+        door_name: str = "Cửa",
+        duration: int = 10,
+        user_name: str = "Hệ thống",
+        sync_db: bool = True,
+    ) -> Dict[str, Any]:
         """Trigger timed unlock sequence (e.g. from face recognition or manual unlock)."""
         d = self._ensure_door_init(door_id, door_name, duration)
         
         # Cancel previous timer if any
         if door_id in self._tasks and not self._tasks[door_id].done():
             self._tasks[door_id].cancel()
+        gen = self._bump_generation(door_id)
 
         d["state"] = VirtualDoorState.UNLOCKING.value
         d["lock_bolt"] = "UNLOCKED"
@@ -112,8 +127,9 @@ class VirtualDoorManager:
         d["last_event"] = f"UNLOCK_REQUEST ({user_name})"
         d["last_updated"] = datetime.now(timezone.utc).isoformat()
 
-        # Update database & hardware relay bridge (best-effort)
-        self._sync_db_lock_status(door_id, "Unlocked", user_name)
+        # Update database & hardware relay bridge (best-effort; skip duplicate DB lock write if caller already committed)
+        if sync_db:
+            await asyncio.to_thread(self._sync_db_lock_status, door_id, "Unlocked", user_name)
         await device_client.unlock_door(door_id=door_id, duration=duration, door_name=d["door_name"])
         await self._broadcast_state(door_id)
 
@@ -121,8 +137,12 @@ class VirtualDoorManager:
         async def _countdown_and_relock():
             try:
                 for rem in range(duration, 0, -1):
+                    if self._generations.get(door_id) != gen:
+                        return
                     d["countdown_seconds"] = rem
                     await asyncio.sleep(1)
+                if self._generations.get(door_id) != gen:
+                    return
                 # If door was never opened, or finished, auto-lock
                 if d["state"] == VirtualDoorState.UNLOCKING.value:
                     d["state"] = VirtualDoorState.LOCKED.value
@@ -130,7 +150,7 @@ class VirtualDoorManager:
                     d["countdown_seconds"] = 0
                     d["last_event"] = "AUTO_RELOCK"
                     d["last_updated"] = datetime.now(timezone.utc).isoformat()
-                    self._sync_db_lock_status(door_id, "Locked", "Hệ thống tự động")
+                    await asyncio.to_thread(self._sync_db_lock_status, door_id, "Locked", "Hệ thống tự động")
                     await self._broadcast_state(door_id)
             except asyncio.CancelledError:
                 pass
@@ -144,6 +164,7 @@ class VirtualDoorManager:
         d = self._ensure_door_init(door_id, door_name)
         if door_id in self._tasks and not self._tasks[door_id].done():
             self._tasks[door_id].cancel()
+        self._bump_generation(door_id)
 
         d["state"] = VirtualDoorState.LOCKED.value
         d["lock_bolt"] = "LOCKED"
@@ -154,7 +175,7 @@ class VirtualDoorManager:
         d["last_event"] = f"MANUAL_LOCK ({user_name})"
         d["last_updated"] = datetime.now(timezone.utc).isoformat()
 
-        self._sync_db_lock_status(door_id, "Locked", user_name)
+        await asyncio.to_thread(self._sync_db_lock_status, door_id, "Locked", user_name)
         await device_client.lock_door(door_id=door_id, door_name=d["door_name"])
         await self._broadcast_state(door_id)
         return d
@@ -163,10 +184,13 @@ class VirtualDoorManager:
         """Automatically transition OPEN -> HELD_OPEN_WARNING if door remains open past threshold."""
         if door_id in self._tasks and not self._tasks[door_id].done():
             self._tasks[door_id].cancel()
+        gen = self._bump_generation(door_id)
 
         async def _held_open_watcher() -> None:
             try:
                 await asyncio.sleep(max(1, threshold_seconds))
+                if self._generations.get(door_id) != gen:
+                    return
                 d = self._doors.get(door_id)
                 if d and d["state"] == VirtualDoorState.OPEN.value and d["contact_sensor"] == "OPEN":
                     d["state"] = VirtualDoorState.HELD_OPEN_WARNING.value
@@ -174,7 +198,8 @@ class VirtualDoorManager:
                     d["alarm_message"] = f"CẢNH BÁO: Cửa {d['door_name']} bị giữ mở quá {threshold_seconds}s!"
                     d["last_event"] = "SENSOR: AUTO_HELD_OPEN_WARNING"
                     d["last_updated"] = datetime.now(timezone.utc).isoformat()
-                    self._create_security_alert(
+                    await asyncio.to_thread(
+                        self._create_security_alert,
                         door_id=door_id,
                         door_name=d["door_name"],
                         alert_type="Giữ cửa quá lâu (Door Held Open)",
@@ -208,7 +233,8 @@ class VirtualDoorManager:
                 d["alarm_active"] = True
                 d["alarm_message"] = f"CẢNH BÁO: Phát hiện mở cửa trái phép khi chốt đang khóa tại {d['door_name']}!"
                 d["last_event"] = "SENSOR: FORCED_ENTRY_DETECTED"
-                self._create_security_alert(
+                await asyncio.to_thread(
+                    self._create_security_alert,
                     door_id=door_id,
                     door_name=d["door_name"],
                     alert_type="Cạy cửa trái phép (Forced Entry)",
@@ -226,6 +252,7 @@ class VirtualDoorManager:
             # Door closed -> bolt locks immediately
             if door_id in self._tasks and not self._tasks[door_id].done():
                 self._tasks[door_id].cancel()
+            self._bump_generation(door_id)
             d["state"] = VirtualDoorState.LOCKED.value
             d["contact_sensor"] = "CLOSED"
             d["lock_bolt"] = "LOCKED"
@@ -233,7 +260,7 @@ class VirtualDoorManager:
             d["alarm_active"] = False
             d["alarm_message"] = None
             d["last_event"] = "SENSOR: DOOR_CLOSED"
-            self._sync_db_lock_status(door_id, "Locked", "Cảm biến tiếp điểm đóng")
+            await asyncio.to_thread(self._sync_db_lock_status, door_id, "Locked", "Cảm biến tiếp điểm đóng")
 
         elif evt in ("DOOR_HELD", "HELD"):
             # Door held open too long
@@ -242,7 +269,8 @@ class VirtualDoorManager:
             d["alarm_active"] = True
             d["alarm_message"] = f"CẢNH BÁO: Cửa {d['door_name']} bị giữ mở quá thời gian quy định!"
             d["last_event"] = "SENSOR: DOOR_HELD_OPEN_WARNING"
-            self._create_security_alert(
+            await asyncio.to_thread(
+                self._create_security_alert,
                 door_id=door_id,
                 door_name=d["door_name"],
                 alert_type="Giữ cửa quá lâu (Door Held Open)",
@@ -257,7 +285,8 @@ class VirtualDoorManager:
             d["alarm_active"] = True
             d["alarm_message"] = f"BÁO ĐỘNG ĐỎ: Phá khóa/Cạy cửa trái phép tại {d['door_name']}!"
             d["last_event"] = "SENSOR: TAMPER_FORCE_ALARM"
-            self._create_security_alert(
+            await asyncio.to_thread(
+                self._create_security_alert,
                 door_id=door_id,
                 door_name=d["door_name"],
                 alert_type="Báo động phá khóa (Door Forced)",
@@ -267,6 +296,7 @@ class VirtualDoorManager:
 
         elif evt in ("RESET_ALARM", "RESET"):
             # Reset alarm
+            self._bump_generation(door_id)
             d["state"] = VirtualDoorState.LOCKED.value
             d["contact_sensor"] = "CLOSED"
             d["lock_bolt"] = "LOCKED"
@@ -274,7 +304,7 @@ class VirtualDoorManager:
             d["alarm_message"] = None
             d["countdown_seconds"] = 0
             d["last_event"] = f"ALARM_RESET ({user_name})"
-            self._sync_db_lock_status(door_id, "Locked", user_name)
+            await asyncio.to_thread(self._sync_db_lock_status, door_id, "Locked", user_name)
 
         else:
             d["last_event"] = f"UNKNOWN_SIMULATION_EVENT ({evt})"
@@ -288,17 +318,19 @@ class VirtualDoorManager:
         for door_id, d in self._doors.items():
             if door_id in self._tasks and not self._tasks[door_id].done():
                 self._tasks[door_id].cancel()
+            self._bump_generation(door_id)
             d["state"] = VirtualDoorState.EMERGENCY_UNLOCKED.value
             d["lock_bolt"] = "UNLOCKED"
             d["alarm_active"] = True
             d["alarm_message"] = "CHẾ ĐỘ SƠ TÁN KHẨN CẤP: Toàn bộ cửa đã mở khóa tự do!"
             d["last_event"] = f"EMERGENCY_EVACUATE ({user_name})"
             d["last_updated"] = datetime.now(timezone.utc).isoformat()
-            self._sync_db_lock_status(door_id, "Unlocked", user_name)
+            await asyncio.to_thread(self._sync_db_lock_status, door_id, "Unlocked", user_name)
             await self._broadcast_state(door_id)
 
         await device_client.emergency_action("evacuate", list(self._doors.keys()))
-        self._create_security_alert(
+        await asyncio.to_thread(
+            self._create_security_alert,
             door_id=None,
             door_name="Toàn hệ thống",
             alert_type="Kích hoạt sơ tán khẩn cấp",
@@ -312,6 +344,7 @@ class VirtualDoorManager:
         for door_id, d in self._doors.items():
             if door_id in self._tasks and not self._tasks[door_id].done():
                 self._tasks[door_id].cancel()
+            self._bump_generation(door_id)
             d["state"] = VirtualDoorState.EMERGENCY_LOCKED.value
             d["lock_bolt"] = "LOCKED"
             d["contact_sensor"] = "CLOSED"
@@ -319,11 +352,12 @@ class VirtualDoorManager:
             d["alarm_message"] = "CHẾ ĐỘ PHONG TỎA KHẨN CẤP: Toàn bộ cửa bị khóa cứng!"
             d["last_event"] = f"EMERGENCY_LOCKDOWN ({user_name})"
             d["last_updated"] = datetime.now(timezone.utc).isoformat()
-            self._sync_db_lock_status(door_id, "Locked", user_name)
+            await asyncio.to_thread(self._sync_db_lock_status, door_id, "Locked", user_name)
             await self._broadcast_state(door_id)
 
         await device_client.emergency_action("lockdown", list(self._doors.keys()))
-        self._create_security_alert(
+        await asyncio.to_thread(
+            self._create_security_alert,
             door_id=None,
             door_name="Toàn hệ thống",
             alert_type="Kích hoạt phong tỏa khẩn cấp",
@@ -337,6 +371,7 @@ class VirtualDoorManager:
         for door_id, d in self._doors.items():
             if door_id in self._tasks and not self._tasks[door_id].done():
                 self._tasks[door_id].cancel()
+            self._bump_generation(door_id)
             d["state"] = VirtualDoorState.LOCKED.value
             d["lock_bolt"] = "LOCKED"
             d["contact_sensor"] = "CLOSED"
@@ -345,7 +380,7 @@ class VirtualDoorManager:
             d["countdown_seconds"] = 0
             d["last_event"] = f"EMERGENCY_RESET ({user_name})"
             d["last_updated"] = datetime.now(timezone.utc).isoformat()
-            self._sync_db_lock_status(door_id, "Locked", user_name)
+            await asyncio.to_thread(self._sync_db_lock_status, door_id, "Locked", user_name)
             await self._broadcast_state(door_id)
 
         await device_client.emergency_action("reset", list(self._doors.keys()))
@@ -364,6 +399,9 @@ class VirtualDoorManager:
                     door.last_activity = datetime.now(timezone.utc)
                     door.last_user_name = user_name
                     db.commit()
+            except Exception:
+                db.rollback()
+                raise
             finally:
                 db.close()
         except Exception as e:
@@ -416,6 +454,9 @@ class VirtualDoorManager:
                     dedup_window_seconds=0 if resolved_code in ("FORCED_ENTRY", "EMERGENCY_EVACUATE", "EMERGENCY_LOCKDOWN") else 60,
                     commit=True,
                 )
+            except Exception:
+                db.rollback()
+                raise
             finally:
                 db.close()
         except Exception as e:

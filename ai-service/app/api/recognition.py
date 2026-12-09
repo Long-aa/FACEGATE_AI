@@ -1,12 +1,12 @@
 """Full recognition pipeline endpoint (detect + liveness + embed)."""
-import base64
 import logging
-import numpy as np
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
 from typing import List
-import cv2
 
+from fastapi import APIRouter, HTTPException
+import numpy as np
+from pydantic import BaseModel
+
+from app.core.image_utils import decode_image
 from app.services.face_service import face_service
 from app.services.liveness_service import liveness_service
 
@@ -23,7 +23,8 @@ class PipelineRequest(BaseModel):
 class PipelineResponse(BaseModel):
     face_detected: bool
     face_count: int
-    embedding: List[float]       # 512D ArcFace, empty if no face
+    embedding: List[float]       # 512D ArcFace or 128D SFace unit vector
+    embedding_dim: int = 0
     det_score: float
     liveness_passed: bool
     liveness_score: float
@@ -33,22 +34,8 @@ class PipelineResponse(BaseModel):
     model: str
 
 
-def decode_image(image_base64: str) -> np.ndarray:
-    try:
-        if "," in image_base64:
-            image_base64 = image_base64.split(",", 1)[1]
-        img_bytes = base64.b64decode(image_base64)
-        img_array = np.frombuffer(img_bytes, dtype=np.uint8)
-        img = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
-        if img is None:
-            raise ValueError("Could not decode image")
-        return img
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Image decode error: {e}")
-
-
 @router.post("/pipeline", response_model=PipelineResponse)
-async def recognition_pipeline(request: PipelineRequest):
+def recognition_pipeline(request: PipelineRequest):
     """
     Full AI pipeline: SCRFD detection -> liveness check -> ArcFace embedding.
     Returns 512D embedding ready for pgvector cosine similarity search.
@@ -67,10 +54,11 @@ async def recognition_pipeline(request: PipelineRequest):
             face_detected=False,
             face_count=0,
             embedding=[],
+            embedding_dim=face_service.embedding_dim,
             det_score=0.0,
             liveness_passed=False,
             liveness_score=0.0,
-            model="buffalo_l",
+            model=face_service.engine_name,
         )
 
     face_count = len(faces)
@@ -98,11 +86,12 @@ async def recognition_pipeline(request: PipelineRequest):
         face_detected=True,
         face_count=face_count,
         embedding=emb_list,
+        embedding_dim=len(emb_list),
         det_score=float(best["det_score"]),
         liveness_passed=liveness_passed,
         liveness_score=float(liveness_score),
         quality_score=quality_score,
         quality_issues=quality_issues,
         liveness_mode=liveness_mode,
-        model="buffalo_l",
+        model=face_service.engine_name,
     )

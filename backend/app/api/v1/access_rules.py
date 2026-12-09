@@ -101,7 +101,7 @@ def _validate_door_and_user(
 ) -> None:
     """Verify referenced Door and User exist before persisting an AccessRule."""
     if door_id is not None:
-        door = db.query(Door).filter(Door.id == door_id).first()
+        door = db.query(Door).filter(Door.id == door_id, Door.is_deleted == False).first()
         if not door:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -109,7 +109,7 @@ def _validate_door_and_user(
             )
 
     if user_id is not None:
-        user = db.query(User).filter(User.id == user_id).first()
+        user = db.query(User).filter(User.id == user_id, User.is_deleted == False).first()
         if not user:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -156,7 +156,7 @@ def list_access_rules(
     door_id: Optional[str] = Query(None, description="Filter rules by specific door ID"),
     department: Optional[str] = Query(None, description="Filter rules by department name"),
     is_active: Optional[bool] = Query(None, description="Filter rules by active state"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("doors:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """
@@ -257,7 +257,7 @@ def create_access_rule(
 @router.get("/{rule_id}", response_model=AccessRuleOut)
 def get_access_rule(
     rule_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("doors:view")),
     db: Session = Depends(get_db),
 ) -> Any:
     """

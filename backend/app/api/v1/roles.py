@@ -8,7 +8,7 @@ from typing import Any, Dict, List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_active_admin, get_current_user
+from app.core.security import get_current_active_admin, get_current_user, require_permission
 from app.database.session import get_db
 from app.models.audit import AuditLog
 from app.models.user import Role, User, user_roles
@@ -85,7 +85,7 @@ def _format_role_response(role: Role, user_count: int) -> RoleOut:
 # ---------------------------------------------------------------------------
 @router.get("/permissions/available", response_model=List[dict])
 def get_available_permissions(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("roles:manage")),
 ) -> Any:
     """Retrieve full catalog of system permissions available for role assignment.
 
@@ -100,7 +100,7 @@ def get_available_permissions(
 
 @router.get("", response_model=List[RoleOut])
 def list_roles(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("roles:manage")),
     db: Session = Depends(get_db),
 ) -> Any:
     """List all system roles with their assigned permission lists and member counts.
@@ -124,7 +124,7 @@ def list_roles(
 @router.get("/{code}", response_model=RoleOut)
 def get_role_detail(
     code: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("roles:manage")),
     db: Session = Depends(get_db),
 ) -> Any:
     """Retrieve detailed role configuration by unique role code.

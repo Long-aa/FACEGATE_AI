@@ -13,6 +13,7 @@ from sqlalchemy import not_, or_
 from sqlalchemy.orm import Session
 
 from app.core.security import get_current_user, require_permission
+from app.core.utils import VIETNAM_TIMEZONE, sanitize_csv_cell
 from app.database.session import get_db
 from app.models.access_log import AccessLog
 from app.models.user import User
@@ -20,31 +21,30 @@ from app.schemas.common import AccessLogListResponse, AccessLogOut
 
 router = APIRouter()
 
-TZ_VN = timezone(timedelta(hours=7))
+TZ_VN = VIETNAM_TIMEZONE
 
 
 def _parse_date_param(val: Optional[str], is_end: bool = False) -> Optional[datetime]:
-    if not val:
+    if not val or not val.strip():
         return None
     val = val.strip()
-    # Try DD/MM/YYYY
-    m_dmy = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", val)
-    if m_dmy:
-        d, m, y = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
-        if is_end:
-            return datetime(y, m, d, 23, 59, 59, 999999, tzinfo=TZ_VN)
-        return datetime(y, m, d, 0, 0, 0, 0, tzinfo=TZ_VN)
-
-    # Try YYYY-MM-DD
-    m_ymd = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", val)
-    if m_ymd:
-        y, m, d = int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))
-        if is_end:
-            return datetime(y, m, d, 23, 59, 59, 999999, tzinfo=TZ_VN)
-        return datetime(y, m, d, 0, 0, 0, 0, tzinfo=TZ_VN)
-
-    # Try ISO
     try:
+        # Try DD/MM/YYYY
+        m_dmy = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", val)
+        if m_dmy:
+            d, m, y = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
+            if is_end:
+                return datetime(y, m, d, 23, 59, 59, 999999, tzinfo=TZ_VN)
+            return datetime(y, m, d, 0, 0, 0, 0, tzinfo=TZ_VN)
+
+        # Try YYYY-MM-DD
+        m_ymd = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", val)
+        if m_ymd:
+            y, m, d = int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))
+            if is_end:
+                return datetime(y, m, d, 23, 59, 59, 999999, tzinfo=TZ_VN)
+            return datetime(y, m, d, 0, 0, 0, 0, tzinfo=TZ_VN)
+
         clean_iso = val.replace("Z", "+00:00")
         dt = datetime.fromisoformat(clean_iso)
         if dt.tzinfo is None:
@@ -52,8 +52,11 @@ def _parse_date_param(val: Optional[str], is_end: bool = False) -> Optional[date
         if is_end and dt.hour == 0 and dt.minute == 0 and dt.second == 0:
             dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
         return dt
-    except Exception:
-        return None
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Định dạng ngày không hợp lệ '{val}' (Hỗ trợ YYYY-MM-DD hoặc DD/MM/YYYY).",
+        ) from exc
 
 
 def _to_log_out(log: AccessLog) -> AccessLogOut:
@@ -260,25 +263,31 @@ def export_access_logs_csv(
     ])
 
     for log in logs:
-        ts = log.timestamp.strftime("%Y-%m-%d %H:%M:%S") if log.timestamp else ""
+        ts_raw = log.timestamp
+        if ts_raw is not None:
+            if ts_raw.tzinfo is None:
+                ts_raw = ts_raw.replace(tzinfo=timezone.utc)
+            ts = ts_raw.astimezone(TZ_VN).strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            ts = ""
         writer.writerow([
-            log.log_number,
-            ts,
-            log.employee_id or "N/A",
-            log.user_name or "Người lạ",
-            log.department or "N/A",
-            log.door_name or "Cửa chính",
-            log.camera_name or "Camera",
-            log.result,
-            log.confidence,
-            log.latency_ms or "",
-            log.relay_status or "",
+            sanitize_csv_cell(log.log_number),
+            sanitize_csv_cell(ts),
+            sanitize_csv_cell(log.employee_id or "N/A"),
+            sanitize_csv_cell(log.user_name or "Người lạ"),
+            sanitize_csv_cell(log.department or "N/A"),
+            sanitize_csv_cell(log.door_name or "Cửa chính"),
+            sanitize_csv_cell(log.camera_name or "Camera"),
+            sanitize_csv_cell(log.result),
+            sanitize_csv_cell(log.confidence),
+            sanitize_csv_cell(log.latency_ms or ""),
+            sanitize_csv_cell(log.relay_status or ""),
         ])
 
-    csv_data = output.getvalue()
+    csv_data = "\ufeff" + output.getvalue()
     return Response(
         content=csv_data,
-        media_type="text/csv",
+        media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": "attachment; filename=access_logs_export.csv"},
     )
 

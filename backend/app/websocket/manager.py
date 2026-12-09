@@ -69,41 +69,47 @@ class ConnectionManager:
             self._redis_pub = None
 
     async def _listen_redis(self) -> None:
-        """Subscribe to Redis Pub/Sub channel and forward payloads to local WebSocket clients."""
-        sub_client: Optional[aioredis.Redis] = None
-        pubsub = None
-        try:
-            sub_client = aioredis.from_url(self._redis_url, decode_responses=True)
-            pubsub = sub_client.pubsub()
-            await pubsub.subscribe(WS_REDIS_CHANNEL)
-            async for raw_msg in pubsub.listen():
-                if raw_msg.get("type") != "message":
-                    continue
-                data_str = raw_msg.get("data")
-                if not isinstance(data_str, str):
-                    continue
-                try:
-                    payload = json.loads(data_str)
-                    await self._broadcast_local(payload)
-                except Exception as exc:
-                    logger.debug(f"Failed to parse Redis WS payload: {exc}")
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning(f"Redis Pub/Sub listener stopped ({exc}); falling back to local mode.")
-            self._redis_ready = False
-        finally:
-            if pubsub is not None:
-                try:
-                    await pubsub.unsubscribe(WS_REDIS_CHANNEL)
-                    await pubsub.aclose()
-                except Exception:
-                    pass
-            if sub_client is not None:
-                try:
-                    await sub_client.aclose()
-                except Exception:
-                    pass
+        """Subscribe to Redis Pub/Sub channel with reconnect backoff and forward events."""
+        backoff = 1.0
+        while True:
+            sub_client: Optional[aioredis.Redis] = None
+            pubsub = None
+            try:
+                sub_client = aioredis.from_url(self._redis_url, decode_responses=True)
+                pubsub = sub_client.pubsub()
+                await pubsub.subscribe(WS_REDIS_CHANNEL)
+                self._redis_ready = True
+                backoff = 1.0
+                async for raw_msg in pubsub.listen():
+                    if raw_msg.get("type") != "message":
+                        continue
+                    data_str = raw_msg.get("data")
+                    if not isinstance(data_str, str):
+                        continue
+                    try:
+                        payload = json.loads(data_str)
+                        await self._broadcast_local(payload)
+                    except Exception as exc:
+                        logger.debug(f"Failed to parse Redis WS payload: {exc}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"Redis Pub/Sub listener error ({exc}); retrying in {backoff:.0f}s.")
+                self._redis_ready = False
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2.0)
+            finally:
+                if pubsub is not None:
+                    try:
+                        await pubsub.unsubscribe(WS_REDIS_CHANNEL)
+                        await pubsub.aclose()
+                    except Exception:
+                        pass
+                if sub_client is not None:
+                    try:
+                        await sub_client.aclose()
+                    except Exception:
+                        pass
 
     async def connect(self, websocket: WebSocket) -> None:
         await websocket.accept()
@@ -115,18 +121,25 @@ class ConnectionManager:
             self.active_connections.remove(websocket)
             logger.info(f"WebSocket client disconnected. Total active: {len(self.active_connections)}")
 
-    async def _broadcast_local(self, message: Dict[str, Any]) -> None:
-        """Send JSON payload directly to all WebSocket clients connected to this process."""
-        dead_connections = []
-        for connection in list(self.active_connections):
-            try:
-                await connection.send_json(message)
-            except Exception as e:
-                logger.warning(f"Failed to send to client: {e}")
-                dead_connections.append(connection)
+    async def _send_with_timeout(self, connection: WebSocket, message: Dict[str, Any]) -> Optional[WebSocket]:
+        try:
+            await asyncio.wait_for(connection.send_json(message), timeout=2.0)
+            return None
+        except Exception as exc:
+            logger.warning(f"Failed to send to client: {exc}")
+            return connection
 
-        for dead in dead_connections:
-            if dead in self.active_connections:
+    async def _broadcast_local(self, message: Dict[str, Any]) -> None:
+        """Send JSON payload concurrently with bounded timeouts to all local clients."""
+        snapshot = list(self.active_connections)
+        if not snapshot:
+            return
+        results = await asyncio.gather(
+            *(self._send_with_timeout(conn, message) for conn in snapshot),
+            return_exceptions=False,
+        )
+        for dead in results:
+            if dead is not None and dead in self.active_connections:
                 self.active_connections.remove(dead)
 
     async def broadcast(self, message: Dict[str, Any]) -> None:

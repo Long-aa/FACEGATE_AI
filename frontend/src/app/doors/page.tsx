@@ -125,9 +125,25 @@ function getVirtualBadge(vState?: string, countdown?: number) {
   }
 }
 
+interface VirtualDoorRuntimeState {
+  door_id?: string;
+  state?: string;
+  alarm_active?: boolean;
+  alarm_message?: string | null;
+  contact_sensor?: string;
+  lock_bolt?: string;
+  last_event?: string;
+  last_updated?: string;
+  countdown_seconds?: number;
+}
+
+function getNowMs(): number {
+  return Date.now();
+}
+
 export default function DoorsPage() {
   const [doors, setDoors] = useState<Door[]>([]);
-  const [virtualStates, setVirtualStates] = useState<Record<string, any>>({});
+  const [virtualStates, setVirtualStates] = useState<Record<string, VirtualDoorRuntimeState>>({});
   const [loading, setLoading] = useState(true);
   const [hovered, setHovered] = useState<string | null>(null);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -154,7 +170,19 @@ export default function DoorsPage() {
     try {
       const data = await api.doors.list();
       if (Array.isArray(data)) {
-        const mapped: Door[] = data.map((d: any) => {
+        interface DoorDto {
+          id: string;
+          name: string;
+          door_code?: string;
+          status?: string;
+          lock_status?: string;
+          last_activity?: string;
+          last_user_name?: string;
+          relay_pin?: number;
+          unlock_duration?: number;
+          controller_ip?: string;
+        }
+        const mapped: Door[] = (data as DoorDto[]).map((d) => {
           const isOnline = d.status?.toUpperCase() === "ONLINE" || d.status === "Online";
           const isUnlocked = d.lock_status === "UNLOCKED" || d.lock_status === "Unlocked";
           const nameLower = d.name.toLowerCase();
@@ -199,31 +227,39 @@ export default function DoorsPage() {
   }, []);
 
   useEffect(() => {
-    loadDoors();
-    loadVirtualStates();
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      void loadDoors();
+      void loadVirtualStates();
+    });
+    return () => {
+      active = false;
+    };
   }, [loadDoors, loadVirtualStates]);
 
   // Real-time WebSocket event listener
   useRealtimeEvents((event) => {
     if (event.type === "VIRTUAL_DOOR_STATE_CHANGE") {
       const data = event.data;
-      if (data && data.door_id) {
+      const doorId = data?.door_id;
+      if (data && doorId) {
         setVirtualStates((prev) => ({
           ...prev,
-          [data.door_id]: data,
+          [doorId]: data as VirtualDoorRuntimeState,
         }));
         // Play siren automatically per door without overwriting alarms on other doors
-        if (Date.now() - lastLocalAudioAtRef.current > 800) {
+        if (getNowMs() - lastLocalAudioAtRef.current > 800) {
           soundEngine.playForDoorState(
             data.state,
-            `ws-door-${data.door_id}-${data.state || ""}`,
-            data.door_id,
+            `ws-door-${doorId}-${data.state || ""}`,
+            doorId,
             data.last_event
           );
         }
       }
     } else if (event.type === "DOOR_UPDATE") {
-      loadDoors();
+      void loadDoors();
     }
   });
 
@@ -231,7 +267,7 @@ export default function DoorsPage() {
   const handleSimulate = async (doorId: string, simEvent: string) => {
     const actionKey = `${doorId}-${simEvent}`;
     setActionLoadingId(actionKey);
-    lastLocalAudioAtRef.current = Date.now();
+    lastLocalAudioAtRef.current = getNowMs();
     const doorSource = `door:${doorId}`;
     try {
       const res = await api.doors.simulate(doorId, simEvent);
@@ -260,8 +296,8 @@ export default function DoorsPage() {
         toast.info(`Cảm biến mô phỏng: ${simEvent}`, "PHẦN CỨNG ẢO");
       }
       await loadDoors();
-    } catch (err: any) {
-      toast.error(err.message || "Lỗi mô phỏng sự kiện.", "LỖI MÔ PHỎNG");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Lỗi mô phỏng sự kiện.", "LỖI MÔ PHỎNG");
     } finally {
       setActionLoadingId(null);
     }
@@ -286,7 +322,7 @@ export default function DoorsPage() {
       toast.warning("ĐÃ KÍCH HOẠT SƠ TÁN KHẨN CẤP! TOÀN BỘ CỬA ĐÃ MỞ.", "SƠ TÁN KHẨN CẤP");
       await loadDoors();
       await loadVirtualStates();
-    } catch (err: any) {
+    } catch {
       toast.error("Lỗi kích hoạt sơ tán.", "THẤT BẠI");
     }
   };
@@ -302,20 +338,20 @@ export default function DoorsPage() {
       cancelText: "Hủy bỏ",
     });
     if (!confirmed) return;
-    lastLocalAudioAtRef.current = Date.now();
+    lastLocalAudioAtRef.current = getNowMs();
     try {
       await api.doors.emergencyLockdown();
       soundEngine.play("P1_LOOP", true, "emergency");
       toast.error("ĐÃ PHONG TỎA TOÀN BỘ CỬA HỆ THỐNG!", "PHONG TỎA KHẨN CẤP");
       await loadDoors();
       await loadVirtualStates();
-    } catch (err: any) {
+    } catch {
       toast.error("Lỗi kích hoạt phong tỏa.", "THẤT BẠI");
     }
   };
 
   const handleEmergencyReset = async () => {
-    lastLocalAudioAtRef.current = Date.now();
+    lastLocalAudioAtRef.current = getNowMs();
     try {
       await api.doors.emergencyReset();
       soundEngine.stop();
@@ -323,7 +359,7 @@ export default function DoorsPage() {
       toast.success("Đã khôi phục trạng thái cửa bình thường & tắt còi.", "KHÔI PHỤC THÀNH CÔNG");
       await loadDoors();
       await loadVirtualStates();
-    } catch (err: any) {
+    } catch {
       toast.error("Lỗi khôi phục khẩn cấp.", "THẤT BẠI");
     }
   };
@@ -337,9 +373,9 @@ export default function DoorsPage() {
       toast.success(`Đã xóa cửa "${doorToDelete.name}" khỏi CSDL thành công!`, "XÓA CỬA THÀNH CÔNG");
       setDoorToDelete(null);
       await loadDoors();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Failed to delete door:", err);
-      toast.error(err.message || "Lỗi khi xóa cửa khỏi CSDL.", "XÓA THẤT BẠI");
+      toast.error(err instanceof Error ? err.message : "Lỗi khi xóa cửa khỏi CSDL.", "XÓA THẤT BẠI");
     } finally {
       setDeletingId(null);
     }
@@ -403,9 +439,9 @@ export default function DoorsPage() {
       toast.success(`Đã thêm cửa "${newDoorName}" vào CSDL!`, "TẠO CỬA THÀNH CÔNG");
       await loadDoors();
       await loadVirtualStates();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Failed to create door:", err);
-      toast.error(err.message || "Lỗi khi thêm cửa vào CSDL.", "TẠO THẤT BẠI");
+      toast.error(err instanceof Error ? err.message : "Lỗi khi thêm cửa vào CSDL.", "TẠO THẤT BẠI");
     }
   };
 
@@ -503,7 +539,7 @@ export default function DoorsPage() {
               { label: "Tổng số cửa", value: doors.length, color: "var(--accent-teal)", icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 3h6v18H3z"/><path d="M9 3h6l3 3v12l-3 3H9"/></svg> },
               { label: "Đang trực tuyến", value: doors.filter(d => d.status === "Online").length, color: "var(--accent-green)", icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg> },
               { label: "Đang mở khóa", value: doors.filter(d => d.lockStatus === "Unlocked").length, color: "var(--accent-orange)", icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg> },
-              { label: "Cảnh báo / Báo động", value: Object.values(virtualStates).filter((v: any) => v.alarm_active).length, color: "var(--accent-red)", icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg> },
+              { label: "Cảnh báo / Báo động", value: Object.values(virtualStates).filter((v) => Boolean(v.alarm_active)).length, color: "var(--accent-red)", icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg> },
             ].map((stat) => (
               <div key={stat.label} style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 12, padding: "14px 16px", display: "flex", alignItems: "center", gap: 12 }}>
                 <div style={{ width: 40, height: 40, borderRadius: 10, background: `${stat.color}18`, border: `1px solid ${stat.color}30`, display: "flex", alignItems: "center", justifyContent: "center", color: stat.color, flexShrink: 0 }}>
@@ -730,7 +766,7 @@ export default function DoorsPage() {
                 <label style={{ fontSize: 12, fontWeight: 500, color: "var(--text-secondary)", display: "block", marginBottom: 4 }}>Loại cửa</label>
                 <select
                   value={newDoorType}
-                  onChange={e => setNewDoorType(e.target.value as any)}
+                  onChange={e => setNewDoorType(e.target.value as Door["type"])}
                   style={{ width: "100%", padding: "10px 14px", background: "rgba(255,255,255,0.04)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-primary)", fontSize: 13, outline: "none", cursor: "pointer" }}
                 >
                   <option value="entrance">Cửa chính / Lối vào (Entrance)</option>
@@ -816,7 +852,7 @@ export default function DoorsPage() {
               </div>
             </div>
             <p style={{ fontSize: 13, color: "var(--text-secondary)", margin: 0 }}>
-              Bạn có chắc chắn muốn xóa cửa <strong>"{doorToDelete.name}"</strong>? Lịch sử quẹt thẻ và quyền truy cập liên quan có thể bị ảnh hưởng.
+              Bạn có chắc chắn muốn xóa cửa <strong>&ldquo;{doorToDelete.name}&rdquo;</strong>? Lịch sử quẹt thẻ và quyền truy cập liên quan có thể bị ảnh hưởng.
             </p>
             <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
               <button

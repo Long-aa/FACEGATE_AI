@@ -1,41 +1,38 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { getSession, normalizeRole, getAllowedRoutes, getDefaultRouteForRole } from "@/lib/auth";
 import { Sidebar } from "@/components/navigation/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
 
+const emptySubscribe = () => () => {};
+
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
-  const [checked, setChecked] = useState(false);
+  const isClient = useSyncExternalStore(emptySubscribe, () => true, () => false);
+
+  const session = isClient ? getSession() : null;
+  const role = session ? normalizeRole(session.user.role) : null;
+  const isAllowed = Boolean(
+    session &&
+      role &&
+      getAllowedRoutes(role).some((r) => pathname === r || pathname.startsWith(r + "/"))
+  );
 
   useEffect(() => {
-    const session = getSession();
-    if (!session) {
+    if (!isClient) return;
+    if (!session || !role) {
       router.replace("/login");
       return;
     }
-
-    const role = normalizeRole(session.user.role);
-    const allowed = getAllowedRoutes(role);
-
-    // Kiểm tra trang hiện tại có được phép không
-    const currentAllowed = allowed.some(
-      (r) => pathname === r || pathname.startsWith(r + "/")
-    );
-
-    if (!currentAllowed) {
-      // Redirect về trang mặc định của role
+    if (!isAllowed) {
       router.replace(getDefaultRouteForRole(role));
-      return;
     }
+  }, [isClient, session, role, isAllowed, router]);
 
-    setChecked(true);
-  }, [router, pathname]);
-
-  if (!checked) {
+  if (!isClient || !isAllowed) {
     return (
       <div style={{ display: "flex", height: "100vh", alignItems: "center", justifyContent: "center", background: "#080C14" }}>
         <div style={{ textAlign: "center" }}>

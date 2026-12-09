@@ -46,27 +46,6 @@ interface AuditLogRecord {
 
 const INITIAL_LOGS: AuditLogRecord[] = [];
 
-// ─── HELPER COMPONENT: ANIMATED COUNTER ────────────────────────────────────────
-
-function useCounter(target: number, duration: number = 1000) {
-  const [count, setCount] = useState(0);
-  useEffect(() => {
-    let start = 0;
-    const increment = target / (duration / 25);
-    const timer = setInterval(() => {
-      start += increment;
-      if (start >= target) {
-        setCount(target);
-        clearInterval(timer);
-      } else {
-        setCount(Math.floor(start));
-      }
-    }, 25);
-    return () => clearInterval(timer);
-  }, [target, duration]);
-  return count;
-}
-
 // ─── MAIN PAGE COMPONENT ───────────────────────────────────────────────────────
 
 export default function AccessLogsPage() {
@@ -88,31 +67,20 @@ export default function AccessLogsPage() {
   // User options for dropdown
   const [userOptions, setUserOptions] = useState<{ id: string; name: string; employee_id: string }[]>([]);
 
-  // KPI stats synchronized with the 20/09 scenario dataset (Total 10, Granted 7, Denied 2, Unknown 2, Manual Verify 1)
-  const [kpi, setKpi] = useState({
-    total: 10,
-    granted: 7,
-    denied: 2,
-    unknown: 2,
-    manualVerify: 1,
-    avgLatency: 38,
-  });
-
   // DB options
-  const [cameraOptions, setCameraOptions] = useState<any[]>([]);
-  const [doorOptions, setDoorOptions] = useState<any[]>([]);
+  const [cameraOptions, setCameraOptions] = useState<Array<{ id: string; name: string }>>([]);
+  const [doorOptions, setDoorOptions] = useState<Array<{ id: string; name: string }>>([]);
 
   // Modals & Popups
   const [showExportModal, setShowExportModal] = useState(false);
   const [exportFormat, setExportFormat] = useState<"xlsx" | "csv" | "pdf">("xlsx");
   const [isExporting, setIsExporting] = useState(false);
-  const [showToast, setShowToast] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   // Pagination State
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  const [totalCount, setTotalCount] = useState(10);
+  const [, setTotalCount] = useState(10);
 
   // Detail panel open/close
   const [showDetailPanel, setShowDetailPanel] = useState(true);
@@ -145,9 +113,9 @@ export default function AccessLogsPage() {
       if (Array.isArray(cams)) setCameraOptions(cams);
       if (Array.isArray(drs)) setDoorOptions(drs);
       if (usrs && Array.isArray(usrs.items)) {
-        setUserOptions(usrs.items.map((u: any) => ({
+        setUserOptions((usrs.items as Array<{ id: string; full_name?: string; email?: string; employee_id?: string }>).map((u) => ({
           id: u.id,
-          name: u.full_name || u.email,
+          name: u.full_name || u.email || "",
           employee_id: u.employee_id || "",
         })));
       }
@@ -161,8 +129,8 @@ export default function AccessLogsPage() {
       else if (confFilter === "<70") cMax = 69.99;
 
       // 3. Date filters
-      let date_from: string | undefined = startDate || undefined;
-      let date_to: string | undefined = endDate || undefined;
+      const date_from: string | undefined = startDate || undefined;
+      const date_to: string | undefined = endDate || undefined;
 
       // 4. Fetch logs from DB with dynamic filters
       const res = await api.accessLogs.list({
@@ -186,11 +154,39 @@ export default function AccessLogsPage() {
           setTotalCount(0);
           setSelectedLogId("");
         } else {
-          const mapped: AuditLogRecord[] = res.items.map((item: any, idx: number) => {
+          interface RawAccessLogItem {
+            id?: string;
+            log_number?: number;
+            result?: string;
+            is_unknown?: boolean;
+            user_id?: string;
+            user_name?: string;
+            confidence?: number;
+            time?: string;
+            date?: string;
+            timestamp?: string;
+            full_timestamp?: string;
+            employee_id?: string;
+            department?: string;
+            job_title?: string;
+            camera_name?: string;
+            door_name?: string;
+            live_photo_url?: string;
+            snapshot_url?: string;
+            cosine_score?: number;
+            face_distance?: number;
+            liveness_passed?: boolean;
+            liveness_score?: number;
+            latency_ms?: number;
+            ai_model?: string;
+            relay_status?: string;
+            is_masked?: boolean;
+          }
+          const mapped: AuditLogRecord[] = (res.items as RawAccessLogItem[]).map((item, idx) => {
             const resUpper = (item.result || "").toUpperCase();
             const isGranted = resUpper === "GRANTED";
             const isManualVerify = resUpper === "MANUAL_VERIFY" || resUpper === "MANUAL VERIFY";
-            const isUnknown = item.is_unknown || resUpper === "UNKNOWN" || !item.user_id || (item.user_name && item.user_name.includes("Người lạ"));
+            const isUnknown = Boolean(item.is_unknown || resUpper === "UNKNOWN" || !item.user_id || (item.user_name && item.user_name.includes("Người lạ")));
             const conf = item.confidence != null ? Number(item.confidence) : (isGranted ? 96.8 : isManualVerify ? 68.5 : 41.3);
             const timePart = item.time || (item.timestamp ? item.timestamp.split("T")[1]?.slice(0, 8) : "00:00:00");
             const datePart = item.date || (item.timestamp ? item.timestamp.split("T")[0] : "20/09/2026");
@@ -238,9 +234,7 @@ export default function AccessLogsPage() {
           });
           setLogs(mapped);
           setTotalCount(res.total ?? mapped.length);
-          if (!mapped.some((m) => m.id === selectedLogId)) {
-            setSelectedLogId(mapped[0]?.id || "");
-          }
+          setSelectedLogId((prev) => (mapped.some((m) => m.id === prev) ? prev : mapped[0]?.id || ""));
         }
       }
     } catch (err) {
@@ -249,10 +243,16 @@ export default function AccessLogsPage() {
       setTotalCount(0);
       setSelectedLogId("");
     }
-  }, [searchQuery, userFilter, camFilter, doorFilter, resultFilter, confFilter, startDate, endDate, currentPage, pageSize, selectedLogId, timeFilter]);
+  }, [searchQuery, userFilter, camFilter, doorFilter, resultFilter, confFilter, startDate, endDate, currentPage, pageSize]);
 
   useEffect(() => {
-    loadData();
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) void loadData();
+    });
+    return () => {
+      active = false;
+    };
   }, [loadData]);
 
   // Active record
@@ -365,8 +365,8 @@ export default function AccessLogsPage() {
     });
   }, [logs, searchQuery, userFilter, camFilter, doorFilter, resultFilter, confFilter, startDate, endDate]);
 
-  // Synchronize KPI cards with filtered logs
-  useEffect(() => {
+  // Derive KPI metrics directly from filtered logs
+  const kpi = useMemo(() => {
     const total = filteredLogs.length;
     const granted = filteredLogs.filter(l => l.result === "GRANTED").length;
     const denied = filteredLogs.filter(l => l.result === "DENIED").length;
@@ -374,7 +374,7 @@ export default function AccessLogsPage() {
     const manualVerify = filteredLogs.filter(l => l.result === "MANUAL_VERIFY").length;
     const sumLatency = filteredLogs.reduce((acc, l) => acc + (l.latencyMs || 38), 0);
     const avgLatency = total > 0 ? Math.round(sumLatency / total) : 38;
-    setKpi({ total, granted, denied, unknown, manualVerify, avgLatency });
+    return { total, granted, denied, unknown, manualVerify, avgLatency };
   }, [filteredLogs]);
 
   // Handle Refresh
@@ -413,7 +413,7 @@ export default function AccessLogsPage() {
   const handleDownloadReport = () => {
     setIsExporting(true);
     const exportUrl = api.accessLogs.getExportUrl({
-      status: resultFilter !== "all" ? (resultFilter as any) : undefined,
+      status: resultFilter !== "all" ? (resultFilter as "GRANTED" | "DENIED" | "UNKNOWN") : undefined,
     });
     window.open(exportUrl, "_blank");
     setTimeout(() => {
@@ -2717,72 +2717,6 @@ export default function AccessLogsPage() {
       </div>
 
       {/* ───────────────────────────────────────────────────────────── */}
-      {/* FLOATING TOAST NOTIFICATION (BOTTOM RIGHT)                     */}
-      {/* ───────────────────────────────────────────────────────────── */}
-      {showToast && (
-        <div
-          style={{
-            position: "fixed",
-            bottom: 24,
-            right: 24,
-            zIndex: 900,
-            background: "rgba(13, 19, 33, 0.95)",
-            border: "1px solid rgba(0, 212, 170, 0.35)",
-            borderRadius: 12,
-            padding: "12px 18px",
-            boxShadow: "0 16px 36px rgba(0, 0, 0, 0.6)",
-            backdropFilter: "blur(12px)",
-            display: "flex",
-            alignItems: "center",
-            gap: 12,
-            animation: "slideInRight 0.3s ease",
-          }}
-        >
-          <div
-            style={{
-              width: 32,
-              height: 32,
-              borderRadius: 8,
-              background: "rgba(0, 212, 170, 0.15)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              color: "#00D4AA",
-            }}
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-              <polyline points="14 2 14 8 20 8" />
-              <line x1="16" y1="13" x2="8" y2="13" />
-              <line x1="16" y1="17" x2="8" y2="17" />
-            </svg>
-          </div>
-          <div>
-            <div style={{ fontSize: 12, fontWeight: 800, color: "#FFFFFF" }}>
-              Ghi nhận kiểm toán: Log #1284
-            </div>
-            <div style={{ fontSize: 11, color: "#94A3B8" }}>
-              Nguyễn Văn An • Flap Barrier Cửa chính
-            </div>
-          </div>
-          <button
-            onClick={() => setShowToast(false)}
-            style={{
-              background: "none",
-              border: "none",
-              color: "#64748B",
-              cursor: "pointer",
-              fontSize: 14,
-              padding: 4,
-              marginLeft: 6,
-            }}
-          >
-            ✕
-          </button>
-        </div>
-      )}
-
-      {/* ───────────────────────────────────────────────────────────── */}
       {/* EXPORT REPORT MODAL                                            */}
       {/* ───────────────────────────────────────────────────────────── */}
       {showExportModal && (
@@ -2841,7 +2775,7 @@ export default function AccessLogsPage() {
                 ].map((fmt) => (
                   <button
                     key={fmt.id}
-                    onClick={() => setExportFormat(fmt.id as any)}
+                    onClick={() => setExportFormat(fmt.id as "xlsx" | "csv" | "pdf")}
                     style={{
                       background: exportFormat === fmt.id ? "rgba(0, 212, 170, 0.12)" : "rgba(255, 255, 255, 0.04)",
                       border: exportFormat === fmt.id ? "1px solid #00D4AA" : "1px solid rgba(255, 255, 255, 0.08)",
