@@ -57,8 +57,8 @@ VIETNAM_TIMEZONE = timezone(timedelta(hours=VIETNAM_UTC_OFFSET_HOURS))
 
 TOP_USERS_LIMIT = 10
 
-DENIED_RESULTS = {"DENIED", "UNAUTHORIZED", "SPOOF_ATTEMPT", "LIVENESS_FAILED", "INACTIVE_USER"}
-UNKNOWN_RESULTS = {"UNKNOWN", "LOW CONF", "MULTIPLE_FACES"}
+DENIED_RESULTS = {"DENIED", "ACCESS_DENIED", "UNAUTHORIZED", "SPOOF_ATTEMPT", "LIVENESS_FAILED", "SPOOF_DETECTED", "INACTIVE_USER"}
+UNKNOWN_RESULTS = {"UNKNOWN", "LOW CONF", "LOW_CONFIDENCE", "MANUAL_VERIFY", "MULTIPLE_FACES"}
 
 router = APIRouter()
 
@@ -82,7 +82,7 @@ def _to_utc_aware(ts: Optional[datetime]) -> Optional[datetime]:
 
 def _classify_result(result: Optional[str]) -> str:
     res = (result or "").strip().upper()
-    if res == "GRANTED":
+    if res in ("GRANTED", "AUTHORIZED"):
         return "granted"
     if res in DENIED_RESULTS:
         return "denied"
@@ -284,13 +284,13 @@ def get_report_summary(
             granted_count += 1
         elif cls == "denied":
             denied_count += 1
-            if res_upper == "UNAUTHORIZED":
+            if res_upper in ("UNAUTHORIZED", "ACCESS_DENIED"):
                 unauthorized_count += 1
-            if res_upper in ("SPOOF_ATTEMPT", "LIVENESS_FAILED"):
+            if res_upper in ("SPOOF_ATTEMPT", "LIVENESS_FAILED", "SPOOF_DETECTED"):
                 spoof_count += 1
         else:
             unknown_count += 1
-            if res_upper == "LOW CONF":
+            if res_upper in ("LOW CONF", "LOW_CONFIDENCE", "MANUAL_VERIFY"):
                 low_conf_count += 1
 
         if entry.confidence is not None and entry.confidence > 0:

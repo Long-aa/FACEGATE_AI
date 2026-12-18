@@ -302,7 +302,7 @@ def compute_security_risk_report(
             continue
 
         d_entry = _get_door_entry(lg.door_id, lg.door_name)
-        is_spoof = res_u in ("SPOOF_ATTEMPT", "LIVENESS_FAILED") or lg.liveness_passed is False
+        is_spoof = res_u in ("SPOOF_ATTEMPT", "LIVENESS_FAILED", "SPOOF_DETECTED") or lg.liveness_passed is False
         if is_spoof:
             spoof_attempts += 1
             d_entry["spoof_count"] += 1
@@ -316,7 +316,7 @@ def compute_security_risk_report(
                 "result": res_u,
             })
 
-        if res_u == "UNAUTHORIZED":
+        if res_u in ("UNAUTHORIZED", "ACCESS_DENIED"):
             unauthorized_attempts += 1
 
         if cls == "denied":

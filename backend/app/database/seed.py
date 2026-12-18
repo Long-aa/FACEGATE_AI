@@ -18,10 +18,12 @@ from app.models.access_log import AccessLog
 from app.models.access_rule import AccessRule
 from app.models.alert import Alert
 from app.models.camera import Camera
+from app.models.department import Department
 from app.models.door import Door
 from app.models.face import FaceProfile
 from app.models.notification import Notification
 from app.models.setting import SystemSetting
+from app.models.site import Site, Zone
 from app.models.user import Role, User
 from app.core.security import get_password_hash
 
@@ -714,7 +716,7 @@ def seed_data():
             notifs = [
                 Notification(
                     title="Khởi tạo hệ thống thành công",
-                    message="Hệ thống FaceGate AI đã kết nối thành công tới máy chủ PostgreSQL (port 8000).",
+                    message="Hệ thống FaceGate AI đã kết nối thành công tới máy chủ PostgreSQL (port 5432).",
                     type="success",
                     user_id=users_dict["EMP-0001"].id,
                 ),
@@ -727,6 +729,141 @@ def seed_data():
             ]
             db.add_all(notifs)
             print("Notifications seeded.")
+
+        # ── 11. Departments ───────────────────────────────────────
+        departments_data = [
+            {
+                "code": "RD",
+                "name": "Khối Kỹ thuật & R&D",
+                "description": "Nghiên cứu & phát triển mô hình AI, thị giác máy tính và hệ thống nhúng.",
+                "manager_name": "Nguyễn Văn An",
+                "contact_email": "rd@aiaccess.corp",
+                "contact_phone": "024.7300.8888",
+                "location": "Tầng 4 - Khu Công nghệ cao",
+                "access_level": "RESTRICTED",
+                "allowed_doors": ["Cửa chính Lobby", "Phòng Server Kỹ thuật", "Phòng họp A"],
+                "color": "#00A3FF",
+                "status": "ACTIVE",
+            },
+            {
+                "code": "OPS",
+                "name": "Khối Vận hành",
+                "description": "Giám sát an ninh 24/7, vận hành hệ thống kiểm soát cửa và xử lý sự cố.",
+                "manager_name": "Phạm Quang Huy",
+                "contact_email": "ops@aiaccess.corp",
+                "contact_phone": "024.7300.9999",
+                "location": "Tầng 1 - Phòng Điều hành An ninh",
+                "access_level": "HIGH_SECURITY",
+                "allowed_doors": ["Cửa chính Lobby", "Phòng Server Kỹ thuật", "Phòng họp A", "Lối thoát hiểm"],
+                "color": "#F59E0B",
+                "status": "ACTIVE",
+            },
+            {
+                "code": "FIN",
+                "name": "Kế toán",
+                "description": "Quản trị tài chính, hạch toán kế toán và chế độ nhân sự.",
+                "manager_name": "Trần Minh Đức",
+                "contact_email": "finance@aiaccess.corp",
+                "contact_phone": "024.7300.1111",
+                "location": "Tầng 2 - Phòng 204",
+                "access_level": "STANDARD",
+                "allowed_doors": ["Cửa chính Lobby", "Phòng họp A"],
+                "color": "#10B981",
+                "status": "ACTIVE",
+            },
+            {
+                "code": "SALES",
+                "name": "Kinh doanh",
+                "description": "Phát triển đối tác và tư vấn giải pháp kiểm soát ra vào AI.",
+                "manager_name": "Lê Hoàng Nam",
+                "contact_email": "sales@aiaccess.corp",
+                "contact_phone": "024.7300.2222",
+                "location": "Tầng 2 - Phòng 201",
+                "access_level": "STANDARD",
+                "allowed_doors": ["Cửa chính Lobby", "Phòng họp A"],
+                "color": "#8B5CF6",
+                "status": "ACTIVE",
+            },
+            {
+                "code": "HR",
+                "name": "Phòng Nhân Sự",
+                "description": "Tuyển dụng, đào tạo nội bộ và quản lý hồ sơ sinh trắc học nhân sự.",
+                "manager_name": "Quản Lý Nhân Sự",
+                "contact_email": "hr@aiaccess.corp",
+                "contact_phone": "024.7300.3333",
+                "location": "Tầng 3 - Phòng 302",
+                "access_level": "STANDARD",
+                "allowed_doors": ["Cửa chính Lobby", "Phòng họp A"],
+                "color": "#EC4899",
+                "status": "ACTIVE",
+            },
+            {
+                "code": "BOD",
+                "name": "Ban Giám Đốc & IT",
+                "description": "Lãnh đạo chiến lược và quản trị hạ tầng CNTT toàn hệ thống.",
+                "manager_name": "Admin Quản Trị",
+                "contact_email": "board@aiaccess.corp",
+                "contact_phone": "024.7300.0001",
+                "location": "Tầng 5 - Executive Suite",
+                "access_level": "HIGH_SECURITY",
+                "allowed_doors": ["Cửa chính Lobby", "Phòng Server Kỹ thuật", "Phòng họp A", "Lối thoát hiểm"],
+                "color": "#00D4AA",
+                "status": "ACTIVE",
+            },
+        ]
+        for dept_info in departments_data:
+            dept = db.query(Department).filter(
+                (Department.code == dept_info["code"]) | (Department.name == dept_info["name"])
+            ).first()
+            if not dept:
+                db.add(Department(**dept_info))
+        print("Departments seeded.")
+
+        # ── 12. Enterprise Sites & Security Zones (Phase 4) ───────
+        hq_site = db.query(Site).filter(Site.code == "HQ-HN").first()
+        if not hq_site:
+            hq_site = Site(
+                code="HQ-HN",
+                name="Trụ sở chính Hà Nội",
+                address="Khu Công nghệ cao Hòa Lạc / Cầu Giấy, Hà Nội",
+                timezone="Asia/Ho_Chi_Minh",
+                status="ACTIVE",
+            )
+            db.add(hq_site)
+            db.flush()
+
+        zones_data = [
+            ("ZONE-LOBBY", "Khu Sảnh chính & Lễ tân", "PUBLIC", "Tầng 1", "Khu vực đón tiếp và lối vào chính"),
+            ("ZONE-OFFICE", "Khu Văn phòng & Phòng họp", "STANDARD", "Tầng 2 - 3", "Khu làm việc nhân viên và phòng họp"),
+            ("ZONE-SERVER", "Khu Trung tâm Dữ liệu & Server", "HIGH_SECURITY", "Tầng hầm B1", "Khu vực máy chủ hạn chế truy cập"),
+        ]
+        zones_dict = {}
+        for z_code, z_name, z_level, z_floor, z_desc in zones_data:
+            zone = db.query(Zone).filter(Zone.code == z_code).first()
+            if not zone:
+                zone = Zone(
+                    site_id=hq_site.id,
+                    code=z_code,
+                    name=z_name,
+                    security_level=z_level,
+                    floor_label=z_floor,
+                    description=z_desc,
+                )
+                db.add(zone)
+                db.flush()
+            zones_dict[z_code] = zone
+
+        door_zone_map = {
+            "D-001": "ZONE-LOBBY",
+            "D-002": "ZONE-SERVER",
+            "D-003": "ZONE-OFFICE",
+            "D-004": "ZONE-LOBBY",
+        }
+        for d_code, z_code in door_zone_map.items():
+            door_obj = doors_dict.get(d_code)
+            if door_obj and not door_obj.zone_id and z_code in zones_dict:
+                door_obj.zone_id = zones_dict[z_code].id
+        print("Sites and Security Zones seeded.")
 
         # Commit all changes
         db.commit()

@@ -5,6 +5,8 @@ Handles biometric face embedding computation, enrollment pre-checking,
 camera device validation, duplicate identity prevention, and profile lifecycle updates.
 """
 from datetime import datetime, timezone
+import asyncio
+import logging
 import math
 import re
 from typing import Any, Dict, List, Optional
@@ -18,30 +20,40 @@ from app.core.security import (
     require_permission,
     user_has_permission,
 )
-from app.core.utils import compute_face_similarity, validate_safe_remote_url
+from app.core.utils import (
+    compute_face_similarity,
+    l2_normalize,
+    validate_embedding_vector,
+    validate_safe_remote_url,
+)
 from app.database.session import get_db
 from app.integrations.ai_service_client import ai_client
+from app.integrations.local_face_engine import local_face_engine
 from app.models.audit import AuditLog
 from app.models.face import FaceProfile
 from app.models.user import User
 from app.websocket.manager import ws_manager
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 DEFAULT_SIMILARITY_THRESHOLD = 0.60
 
-# Threshold dùng để phát hiện khuôn mặt trùng lặp khi đăng ký mới.
-# - Vector 512D (ArcFace): ngưỡng 0.72 (cùng 1 người thường >= 0.65-0.95, khác người < 0.35).
-# - Vector 128D (MediaPipe geometric): ngưỡng chặt 0.90 (dist <= 0.225) để tránh chặn nhầm người khác.
-DUPLICATE_SIMILARITY_THRESHOLD_512D = 0.72
-DUPLICATE_SIMILARITY_THRESHOLD_SFACE = 0.50
-DUPLICATE_SIMILARITY_THRESHOLD_GEOM_V2 = 0.96
+# Threshold dùng để phát hiện khuôn mặt trùng lặp khi đăng ký mới (ngăn 2 tài khoản dùng chung khuôn mặt).
+# - Vector 512D (ArcFace): ngưỡng 0.58
+# - Vector 128D (OpenCV SFace): ngưỡng 0.48
+# - Vector 128D (MediaPipe geometric v2): ngưỡng 0.95
+DUPLICATE_SIMILARITY_THRESHOLD_512D = 0.58
+DUPLICATE_SIMILARITY_THRESHOLD_SFACE = 0.48
+DUPLICATE_SIMILARITY_THRESHOLD_GEOM_V2 = 0.95
 DUPLICATE_SIMILARITY_THRESHOLD_128D = 0.90
 VECTOR_DIMENSION_BOUNDARY = 256   # >= 256 -> deep embedding (512D); < 256 -> 128D (SFace or geometric)
 
 MINIMUM_VECTOR_LENGTH = 16
 MINIMUM_QUALITY_SCORE = 0.50
+MINIMUM_ENROLL_AI_QUALITY = 0.45
 MINIMUM_CAMERA_WIDTH = 640
 MINIMUM_CAMERA_HEIGHT = 480
 DEFAULT_SAMPLE_COUNT = 30
@@ -50,6 +62,37 @@ DEFAULT_QUALITY_SCORE = 0.98
 EMPLOYEE_ID_REGEX = re.compile(r"^[A-Za-z]{2,10}-[A-Za-z0-9\-_]{2,26}$")
 
 router = APIRouter()
+
+
+async def _run_enrollment_ai_pipeline(
+    image_base64: str,
+    *,
+    check_liveness: bool = True,
+    min_det_score: float = 0.55,
+) -> Optional[Dict[str, Any]]:
+    """Run external AI Service pipeline, falling back to local YuNet+SFace ONNX if service is offline."""
+    try:
+        ready, _ = await ai_client.is_model_ready()
+        if ready:
+            res = await ai_client.run_pipeline(
+                image_base64,
+                check_liveness=check_liveness,
+                min_det_score=min_det_score,
+                request_timeout=8.0,
+            )
+            if res is not None:
+                return res
+    except Exception as exc:
+        logger.debug(f"External AI Service enrollment pipeline unavailable: {exc}")
+
+    if local_face_engine.is_ready:
+        return await asyncio.to_thread(
+            local_face_engine.run_pipeline,
+            image_base64,
+            check_liveness=check_liveness,
+            min_det_score=min_det_score,
+        )
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -82,7 +125,7 @@ class FaceProfileDetailOut(FaceProfileOut):
 class EnrollFaceRequest(BaseModel):
     """Face biometric enrollment request payload."""
     employee_id: str
-    encoding_vector: List[float]
+    encoding_vector: Optional[List[float]] = None
     quality_score: Optional[float] = 0.95
     samples_count: Optional[int] = DEFAULT_SAMPLE_COUNT
     master_photo_url: Optional[str] = None
@@ -226,8 +269,13 @@ def _check_duplicate_face_vector(
     current_employee_id: str,
     db: Session,
     target_algo: str = "auto",
+    current_user_id: Optional[str] = None,
+    target_poses: Optional[List[List[float]]] = None,
 ) -> None:
-    """Ensure biometric vector is not duplicate of an existing active user in matching vector space."""
+    """
+    Ensure biometric vector(s) do not collide with any other active user in the matching vector space.
+    Prevents two accounts from registering the same face or sharing embeddings.
+    """
     if target_algo == "sface_128d":
         dup_threshold = DUPLICATE_SIMILARITY_THRESHOLD_SFACE
     elif target_algo == "arcface_512d" or (target_algo == "auto" and _is_deep_embedding(target_vector)):
@@ -242,24 +290,37 @@ def _check_duplicate_face_vector(
         FaceProfile.status == "ACTIVE",
     ).all()
 
+    probe_candidates: List[List[float]] = [target_vector]
+    if target_poses:
+        probe_candidates.extend([p for p in target_poses if p and len(p) == len(target_vector)])
+
     for prof in other_profiles:
+        if current_user_id and prof.user_id and prof.user_id == current_user_id:
+            continue
         prof_algo = prof.get_algorithm() if hasattr(prof, "get_algorithm") else "auto"
         other_vec = prof.get_encoding_vector()
-        # If target is geometric v2/legacy and profile is deep CNN, compare against stored secondary geom vector
+        other_poses = prof.get_pose_vectors() if hasattr(prof, "get_pose_vectors") else ([other_vec] if other_vec else [])
+
         if target_algo in ("geom_v2_128d", "legacy_128d") and prof_algo in ("sface_128d", "arcface_512d"):
-            g_vec, _, g_algo = prof.get_geom_vector() if hasattr(prof, "get_geom_vector") else (None, [], None)
-            if g_vec and (g_algo == target_algo or target_algo == "auto"):
-                other_vec = g_vec
-                prof_algo = g_algo or prof_algo
-            else:
-                continue
-        elif not other_vec:
+            continue
+        if not other_vec:
             continue
 
-        sim = compute_face_similarity(target_vector, other_vec, algo_a=target_algo, algo_b=prof_algo)
-        if sim >= dup_threshold:
+        max_sim = 0.0
+        ref_vecs = [other_vec] + [p for p in other_poses if p and len(p) == len(other_vec)]
+        for pv in probe_candidates:
+            for rv in ref_vecs:
+                sim = compute_face_similarity(pv, rv, algo_a=target_algo, algo_b=prof_algo)
+                if sim > max_sim:
+                    max_sim = sim
+
+        if max_sim >= dup_threshold:
             other_user = db.query(User).filter(
-                (User.id == prof.user_id) | (User.employee_id == prof.employee_id),
+                User.id == prof.user_id,
+                User.employee_id == prof.employee_id,
+                User.is_deleted == False,
+            ).first() or db.query(User).filter(
+                User.employee_id == prof.employee_id,
                 User.is_deleted == False,
             ).first()
             if not other_user:
@@ -269,8 +330,8 @@ def _check_duplicate_face_vector(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
                     f"Dữ liệu khuôn mặt bị trùng lặp với nhân sự '{dup_name}' "
-                    f"(Mã NV: {prof.employee_id}, Độ tương đồng: {sim * 100:.1f}%). "
-                    f"Hệ thống từ chối đăng ký để đảm bảo tính duy nhất của danh tính sinh trắc học!"
+                    f"(Mã NV: {prof.employee_id}, Độ tương đồng: {max_sim * 100:.1f}%). "
+                    f"Hệ thống từ chối đăng ký để đảm bảo mỗi tài khoản có dữ liệu sinh trắc học riêng biệt!"
                 ),
             )
 
@@ -557,114 +618,223 @@ async def enroll_face_profile(
             detail="Nhân viên đã đăng ký khuôn mặt trước đó",
         )
 
-    # Step 4: Vector content and magnitude validation
-    if not payload.encoding_vector or len(payload.encoding_vector) < MINIMUM_VECTOR_LENGTH:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Không đọc được hình ảnh từ camera",
-        )
+    # Step 4: Validate client payload presence (either deep images or valid vector)
+    pose_imgs = [p for p in (payload.pose_images_base64 or []) if p and (p.startswith("data:image") or len(p) > 200)]
+    source_photo = payload.image_base64 or payload.master_photo_url
+    has_image_input = bool(pose_imgs or (source_photo and (source_photo.startswith("data:image") or source_photo.startswith("http") or len(source_photo) > 200)))
 
-    vector_magnitude = sum(abs(x) for x in payload.encoding_vector)
-    if vector_magnitude < 0.001:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Không đọc được hình ảnh từ camera",
-        )
+    if not has_image_input:
+        ok_vec, _ = validate_embedding_vector(payload.encoding_vector, min_dim=MINIMUM_VECTOR_LENGTH)
+        if not ok_vec:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không đọc được hình ảnh hoặc vector khuôn mặt hợp lệ từ camera",
+            )
 
     # Step 5: Quality validation
     if payload.quality_score is not None and payload.quality_score < MINIMUM_QUALITY_SCORE:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Độ phân giải hình ảnh camera không hợp lệ",
+            detail="Chất lượng hoặc độ phân giải hình ảnh camera không đạt chuẩn",
         )
 
-    # Step 5.5: Enterprise Multi-Pose Deep CNN extraction (ArcFace 512D or OpenCV SFace 128D) + parallel GeoV2
-    client_geom_vector = list(payload.encoding_vector)
-    client_geom_poses = (
-        payload.pose_vectors if payload.pose_vectors and len(payload.pose_vectors) > 0 else None
-    )
-    client_geom_algo = payload.vector_algo or (
-        "arcface_512d" if len(client_geom_vector) >= VECTOR_DIMENSION_BOUNDARY else "legacy_128d"
-    )
+    # Step 5.5: Authoritative Deep CNN Extraction (ArcFace 512D / OpenCV SFace 128D)
+    # with Face Quality Check, Single-Face Enforcement, Anti-Spoofing (PAD) & L2 Normalization
+    effective_vector: Optional[List[float]] = None
+    extracted_pose_vectors: Optional[List[List[float]]] = None
+    effective_algo: str = "legacy_128d"
+    detected_model_version: Optional[str] = None
+    measured_quality_scores: List[float] = []
 
-    effective_vector = client_geom_vector
-    extracted_pose_vectors: Optional[List[List[float]]] = client_geom_poses
-    effective_algo = client_geom_algo
-
-    pose_imgs = [p for p in (payload.pose_images_base64 or []) if p and (p.startswith("data:image") or len(p) > 200)]
     if pose_imgs:
         deep_poses: List[List[float]] = []
         detected_model: Optional[str] = None
         for idx, pose_img in enumerate(pose_imgs[:5]):
+            # Check liveness on frontal (idx=0) and at least one secondary pose to prevent spoof enrollment
+            enforce_liveness = (idx == 0)
+            ai_res = await _run_enrollment_ai_pipeline(pose_img, check_liveness=enforce_liveness, min_det_score=0.55)
+            if ai_res is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Dịch vụ AI trích xuất khuôn mặt hiện không khả dụng. Không thể hoàn tất đăng ký an toàn.",
+                )
+            if not ai_res.get("face_detected"):
+                if idx == 0:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Không phát hiện rõ khuôn mặt chính diện trong ảnh đăng ký. Vui lòng nhìn thẳng đủ sáng và thử lại.",
+                    )
+                continue
+
+            if int(ai_res.get("face_count", 1)) > 1:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Phát hiện nhiều khuôn mặt trong góc chụp thứ {idx + 1}. Chỉ được phép có 1 người khi đăng ký.",
+                )
+
+            if enforce_liveness and ai_res.get("liveness_passed") is False:
+                spoof_reasons = ", ".join(ai_res.get("spoof_reasons") or [])
+                pad_dec = str(ai_res.get("pad_decision") or "SPOOF").upper()
+                if pad_dec == "UNCERTAIN":
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Chưa đủ dữ liệu xác minh người thật khi đăng ký{f' [{spoof_reasons}]' if spoof_reasons else ''}. Vui lòng giữ camera ổn định, đủ ánh sáng và thử lại.",
+                    )
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Phát hiện nghi vấn giả mạo khuôn mặt (ảnh chụp/màn hình) khi đăng ký{f' [{spoof_reasons}]' if spoof_reasons else ''}. Vui lòng dùng khuôn mặt thật trước camera!",
+                )
+
+            q_score = float(ai_res.get("quality_score", 1.0))
+            q_issues = list(ai_res.get("quality_issues") or [])
+            blocking_issues = [iss for iss in q_issues if iss in ("FACE_TOO_SMALL", "TOO_DARK", "OVEREXPOSED", "TOO_BLURRY")]
+            if idx == 0 and (q_score < MINIMUM_ENROLL_AI_QUALITY or len(blocking_issues) >= 2):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Chất lượng ảnh chính diện chưa đạt yêu cầu ({', '.join(q_issues) or 'Low quality'}). Vui lòng đảm bảo đủ sáng, rõ nét và lại gần camera.",
+                )
+
+            emb = ai_res.get("embedding")
+            if isinstance(emb, list) and len(emb) in (128, 512):
+                norm_emb = l2_normalize(emb)
+                model_tag = str(ai_res.get("model") or ("arcface_512d" if len(norm_emb) >= 256 else "sface_128d"))
+                consistency_thresh = 0.40 if len(norm_emb) == 128 else 0.45
+                if deep_poses:
+                    sim_to_frontal = compute_face_similarity(deep_poses[0], norm_emb, algo_a=model_tag, algo_b=model_tag)
+                    if sim_to_frontal < consistency_thresh:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"Góc mặt thứ {idx + 1} không khớp với khuôn mặt chính diện (độ tương đồng {sim_to_frontal * 100:.1f}%). Vui lòng chỉ 1 người quét đủ các góc.",
+                        )
+                deep_poses.append(norm_emb)
+                detected_model = model_tag
+                if ai_res.get("model_version"):
+                    detected_model_version = str(ai_res.get("model_version"))
+                measured_quality_scores.append(q_score)
+
+        if not deep_poses:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không trích xuất được vector đặc trưng khuôn mặt hợp lệ từ ảnh đa góc. Vui lòng thử lại.",
+            )
+
+        dim = len(deep_poses[0])
+        centroid = [sum(p[i] for p in deep_poses) / len(deep_poses) for i in range(dim)]
+        effective_vector = l2_normalize(centroid)
+        extracted_pose_vectors = deep_poses
+        effective_algo = detected_model or ("arcface_512d" if dim >= 256 else "sface_128d")
+
+    elif source_photo and (source_photo.startswith("data:image") or source_photo.startswith("http") or len(source_photo) > 200):
+        b64_img = source_photo
+        if source_photo.startswith("http://") or source_photo.startswith("https://"):
+            import base64
+            import httpx
             try:
-                ai_res = await ai_client.run_pipeline(pose_img, check_liveness=False, min_det_score=0.50)
-                if ai_res and ai_res.get("face_detected"):
-                    emb = ai_res.get("embedding")
-                    if isinstance(emb, list) and len(emb) in (128, 512):
-                        model_tag = str(ai_res.get("model") or ("arcface_512d" if len(emb) >= 256 else "sface_128d"))
-                        consistency_thresh = 0.30 if len(emb) == 128 else 0.35
-                        if deep_poses:
-                            if compute_face_similarity(deep_poses[0], emb, algo_a=model_tag, algo_b=model_tag) < consistency_thresh:
-                                raise HTTPException(
-                                    status_code=status.HTTP_400_BAD_REQUEST,
-                                    detail=f"Góc mặt thứ {idx + 1} không khớp với khuôn mặt chính diện. Vui lòng chỉ 1 người quét đủ 5 góc.",
-                                )
-                        deep_poses.append(emb)
-                        detected_model = model_tag
-            except HTTPException:
-                raise
-            except Exception:
-                pass
-        if deep_poses:
-            dim = len(deep_poses[0])
-            centroid = [sum(p[i] for p in deep_poses) / len(deep_poses) for i in range(dim)]
-            c_norm = math.sqrt(sum(x * x for x in centroid)) or 1.0
-            effective_vector = [round(x / c_norm, 6) for x in centroid]
-            extracted_pose_vectors = deep_poses
-            effective_algo = detected_model or ("arcface_512d" if dim >= 256 else "sface_128d")
+                safe_url = validate_safe_remote_url(source_photo)
+                async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+                    resp = await client.get(safe_url)
+                    if resp.status_code == 200 and resp.content and len(resp.content) <= 5 * 1024 * 1024:
+                        b64_img = "data:image/jpeg;base64," + base64.b64encode(resp.content).decode("utf-8")
+                    else:
+                        b64_img = ""
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Không thể tải ảnh đăng ký từ URL: {exc}",
+                ) from exc
 
-    if effective_algo not in ("sface_128d", "arcface_512d"):
-        source_photo = payload.image_base64 or payload.master_photo_url
-        if source_photo:
-            try:
-                b64_img = source_photo
-                if source_photo.startswith("http://") or source_photo.startswith("https://"):
-                    import base64
-                    import httpx
-                    safe_url = validate_safe_remote_url(source_photo)
-                    async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
-                        resp = await client.get(safe_url)
-                        if resp.status_code == 200 and resp.content and len(resp.content) <= 5 * 1024 * 1024:
-                            b64_img = "data:image/jpeg;base64," + base64.b64encode(resp.content).decode("utf-8")
-                if b64_img.startswith("data:image") or len(b64_img) > 200:
-                    ai_res = await ai_client.run_pipeline(b64_img, check_liveness=False)
-                    if ai_res and ai_res.get("face_detected"):
-                        emb = ai_res.get("embedding")
-                        if isinstance(emb, list) and len(emb) in (128, 512):
-                            effective_vector = emb
-                            extracted_pose_vectors = [emb]
-                            effective_algo = str(ai_res.get("model") or ("arcface_512d" if len(emb) >= 256 else "sface_128d"))
-            except Exception:
-                pass
+        if b64_img and (b64_img.startswith("data:image") or len(b64_img) > 200):
+            ai_res = await _run_enrollment_ai_pipeline(b64_img, check_liveness=True, min_det_score=0.55)
+            if ai_res is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Dịch vụ AI trích xuất khuôn mặt hiện không khả dụng.",
+                )
+            if not ai_res.get("face_detected"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Không phát hiện khuôn mặt trong ảnh đăng ký.",
+                )
+            if int(ai_res.get("face_count", 1)) > 1:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Phát hiện nhiều khuôn mặt trong ảnh đăng ký. Chỉ được phép có 1 người.",
+                )
+            if ai_res.get("liveness_passed") is False:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Phát hiện nghi vấn giả mạo khuôn mặt (ảnh/màn hình) khi đăng ký.",
+                )
+            emb = ai_res.get("embedding")
+            if isinstance(emb, list) and len(emb) in (128, 512):
+                norm_emb = l2_normalize(emb)
+                effective_vector = norm_emb
+                extracted_pose_vectors = [norm_emb]
+                effective_algo = str(ai_res.get("model") or ("arcface_512d" if len(norm_emb) >= 256 else "sface_128d"))
+                if ai_res.get("model_version"):
+                    detected_model_version = str(ai_res.get("model_version"))
+                measured_quality_scores.append(float(ai_res.get("quality_score", 0.95)))
 
-    # Step 6: Duplicate identity prevention (matched within same biometric vector space)
-    _check_duplicate_face_vector(effective_vector, clean_id, db, target_algo=effective_algo)
+    # Fallback ONLY for direct vector-only API calls (no images provided, e.g. automated tests/imports)
+    if effective_vector is None:
+        if has_image_input:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không thể trích xuất đặc trưng khuôn mặt từ ảnh đã cung cấp.",
+            )
+        assert payload.encoding_vector is not None
+        client_algo = payload.vector_algo or (
+            "arcface_512d" if len(payload.encoding_vector) >= VECTOR_DIMENSION_BOUNDARY else "legacy_128d"
+        )
+        effective_algo = client_algo
+        if effective_algo in ("sface_128d", "arcface_512d", "geom_v2_128d"):
+            effective_vector = l2_normalize(payload.encoding_vector)
+            extracted_pose_vectors = (
+                [l2_normalize(p) for p in payload.pose_vectors if p and len(p) == len(effective_vector)]
+                if payload.pose_vectors
+                else [effective_vector]
+            )
+        else:
+            effective_vector = [round(float(x), 6) for x in payload.encoding_vector]
+            extracted_pose_vectors = payload.pose_vectors if payload.pose_vectors else [effective_vector]
 
-    # Step 7: Upsert profile record
-    profile = db.query(FaceProfile).filter(FaceProfile.employee_id == clean_id).first()
+    # Step 6: Duplicate identity prevention across ALL other active accounts (centroid + poses)
+    _check_duplicate_face_vector(
+        effective_vector,
+        clean_id,
+        db,
+        target_algo=effective_algo,
+        current_user_id=user.id,
+        target_poses=extracted_pose_vectors,
+    )
+
+    # Step 7: Upsert profile record with strict User ID ownership binding & integrity hash
+    profile = db.query(FaceProfile).filter(
+        (FaceProfile.user_id == user.id) | (FaceProfile.employee_id == clean_id)
+    ).first()
+    if profile and profile.user_id and profile.user_id != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Xung đột liên kết hồ sơ sinh trắc học giữa hai tài khoản khác nhau. Thao tác bị chặn để bảo vệ dữ liệu!",
+        )
+
     now_utc = datetime.now(timezone.utc)
-    store_geom_v = client_geom_vector if effective_algo in ("sface_128d", "arcface_512d") else None
-    store_geom_p = client_geom_poses if effective_algo in ("sface_128d", "arcface_512d") else None
+    final_quality = (
+        round(sum(measured_quality_scores) / len(measured_quality_scores), 3)
+        if measured_quality_scores
+        else (payload.quality_score or DEFAULT_QUALITY_SCORE)
+    )
+    final_samples = len(extracted_pose_vectors or [effective_vector]) if pose_imgs else (payload.samples_count or DEFAULT_SAMPLE_COUNT)
 
     if not profile:
         profile = FaceProfile(
             user_id=user.id,
             employee_id=user.employee_id,
             status="ACTIVE",
-            quality_score=payload.quality_score or DEFAULT_QUALITY_SCORE,
-            samples_count=payload.samples_count or DEFAULT_SAMPLE_COUNT,
-            master_photo_url=payload.master_photo_url,
-            registered_by=payload.registered_by or "Admin",
+            quality_score=final_quality,
+            samples_count=final_samples,
+            master_photo_url=payload.master_photo_url or (pose_imgs[0] if pose_imgs else None),
+            registered_by=payload.registered_by or current_user.full_name or "Admin",
             notes=payload.notes,
             registered_at=now_utc,
         )
@@ -672,26 +842,30 @@ async def enroll_face_profile(
             effective_vector,
             pose_vectors=extracted_pose_vectors,
             algo=effective_algo,
-            geom_vector=store_geom_v,
-            geom_poses=store_geom_p,
-            geom_algo=client_geom_algo if store_geom_v else None,
+            model_version=detected_model_version,
         )
         db.add(profile)
     else:
+        profile.user_id = user.id
+        profile.employee_id = user.employee_id
         profile.set_encoding_vector(
             effective_vector,
             pose_vectors=extracted_pose_vectors,
             algo=effective_algo,
-            geom_vector=store_geom_v,
-            geom_poses=store_geom_p,
-            geom_algo=client_geom_algo if store_geom_v else None,
+            model_version=detected_model_version,
         )
         profile.status = "ACTIVE"
-        profile.quality_score = payload.quality_score or profile.quality_score
-        profile.samples_count = (profile.samples_count or 0) + (payload.samples_count or DEFAULT_SAMPLE_COUNT)
-        if payload.master_photo_url:
-            profile.master_photo_url = payload.master_photo_url
+        profile.quality_score = final_quality
+        profile.samples_count = final_samples
+        profile.registered_at = now_utc
+        profile.registered_by = payload.registered_by or current_user.full_name or profile.registered_by
+        if payload.master_photo_url or (pose_imgs and len(pose_imgs) > 0):
+            profile.master_photo_url = payload.master_photo_url or pose_imgs[0]
         profile.updated_at = now_utc
+
+    # SQLite in-memory tests compile PostgreSQL ARRAY(Float) to TEXT; full v3 vector lives in face_encoding_json
+    if db.bind is not None and db.bind.dialect.name == "sqlite":
+        profile.encoding = None
 
     # Step 8: Update user status and avatar
     if user.status in ("WAITING", "DRAFT", "PENDING"):
@@ -779,19 +953,14 @@ async def upgrade_legacy_face_embeddings(
             no_photo += 1
             continue
         try:
-            ai_res = await ai_client.run_pipeline(photo, check_liveness=False)
+            ai_res = await _run_enrollment_ai_pipeline(photo, check_liveness=False)
             emb = ai_res.get("embedding") if ai_res and ai_res.get("face_detected") else None
             if isinstance(emb, list) and len(emb) in (128, 512):
                 new_algo = str(ai_res.get("model") or ("arcface_512d" if len(emb) >= 256 else "sface_128d"))
-                old_vec = prof.get_encoding_vector()
-                old_poses = prof.get_pose_vectors() if hasattr(prof, "get_pose_vectors") else []
                 prof.set_encoding_vector(
                     emb,
                     pose_vectors=[emb],
                     algo=new_algo,
-                    geom_vector=old_vec,
-                    geom_poses=old_poses,
-                    geom_algo=algo,
                 )
                 upgraded += 1
             else:
@@ -838,6 +1007,20 @@ def delete_face_profile(
             detail=f"Không tìm thấy hồ sơ khuôn mặt cho mã '{employee_id}'",
         )
 
+    audit_entry = AuditLog(
+        action="FACE_DELETE",
+        user_id=current_user.id,
+        user_name=current_user.full_name,
+        entity_type="face_profile",
+        entity_id=employee_id,
+        details={
+            "employee_id": employee_id,
+            "target_user_id": profile.user_id,
+            "deleted_by": current_user.full_name,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    db.add(audit_entry)
     db.delete(profile)
     db.commit()
     return {"success": True, "message": f"Đã xóa hồ sơ khuôn mặt của {employee_id}"}

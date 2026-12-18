@@ -708,25 +708,6 @@ function CreateUserModal({ onClose, onCreate }: { onClose: () => void; onCreate:
   );
 }
 
-// ─── Helper: Sinh vector đặc trưng 128-D duy nhất chống trùng lặp ──────────────
-function generateBiometricVector(employeeId: string): number[] {
-  let hash = 0;
-  for (let i = 0; i < employeeId.length; i++) {
-    hash = ((hash << 5) - hash) + employeeId.charCodeAt(i);
-    hash |= 0;
-  }
-  const vec: number[] = [];
-  for (let i = 0; i < 128; i++) {
-    let t = (hash + (i * 0x6D2B79F5)) | 0;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    const val = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    vec.push(val * 2 - 1);
-  }
-  const norm = Math.sqrt(vec.reduce((s, x) => s + x * x, 0)) || 1;
-  return vec.map((x) => Number((x / norm).toFixed(6)));
-}
-
 // ─── Modal: Cập nhật & Nạp khuôn mặt (Tích hợp MediaPipe AI Head Pose) ────────
 function FaceEnrollModal({
   user,
@@ -871,10 +852,7 @@ function FaceEnrollModal({
       canvas.height = videoRef.current.videoHeight || 480;
       const ctx = canvas.getContext("2d");
       if (!ctx) return null;
-      if (isMirrored) {
-        ctx.translate(canvas.width, 0);
-        ctx.scale(-1, 1);
-      }
+      // Keep captured frame unmirrored so orientation matches live recognition
       ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
       const dataUrl = canvas.toDataURL("image/jpeg", 0.9);
       setCapturedPhoto(dataUrl);
@@ -1027,31 +1005,7 @@ function FaceEnrollModal({
     notify.info("Bắt đầu thu nạp: Hãy nhìn thẳng vào camera!", "BẮT ĐẦU THU NẠP");
   };
 
-  // Fallback simulated scan if no hardware camera
-  const startSimulatedScan = () => {
-    setCameraError(null);
-    setStep("scanning");
-    setEnrollFrames(0);
-    setPoseScores([0, 0, 0, 0, 0]);
-    let currentFrame = 0;
-    const interval = setInterval(() => {
-      currentFrame += 1;
-      setEnrollFrames(currentFrame);
-      const poseIdx = Math.min(4, Math.floor(currentFrame / 6));
-      setActivePoseIdx(poseIdx as HeadPoseStep);
-      setPoseScores((prev) => {
-        const next = [...prev];
-        next[poseIdx] = Math.min(100, (currentFrame % 6 || 6) * 16.7);
-        return next;
-      });
-      if (currentFrame >= 30) {
-        clearInterval(interval);
-        setPoseScores([100, 100, 100, 100, 100]);
-        captureSnapshot();
-        setStep("done");
-      }
-    }, 90);
-  };
+  // Removed simulated scan fallback to enforce real camera biometric enrollment only
 
   const handleFinish = async () => {
     setSaving(true);
@@ -1069,13 +1023,14 @@ function FaceEnrollModal({
         faceVector = extractGeometricFaceVector(landmarks);
       }
 
-      if (faceVector.length !== 128 || faceVector.every((x) => x === 0)) {
-        faceVector = generateBiometricVector(user.employeeId);
+      const poseSnaps: string[] = poseSnapsRef.current.filter(Boolean);
+      if (poseSnaps.length === 0 && !capturedPhoto) {
+        notify.error("Không chụp được ảnh khuôn mặt hợp lệ từ camera. Vui lòng bật camera và quét khuôn mặt thật!", "THIẾU ẢNH KHUÔN MẶT");
+        return;
       }
 
-      const poseSnaps: string[] = poseSnapsRef.current.filter(Boolean);
       await onDone({
-        vector: faceVector,
+        vector: faceVector.length === 128 && faceVector.some((x) => x !== 0) ? faceVector : undefined,
         poseVectors: poseVectors.length > 0 ? poseVectors : undefined,
         photoUrl: capturedPhoto || poseSnaps[0] || undefined,
         poseImages: poseSnaps.length > 0 ? poseSnaps : undefined,
@@ -1454,8 +1409,7 @@ function FaceEnrollModal({
                     <div style={{ marginTop: 14, padding: "10px 14px", background: "rgba(239, 68, 68, 0.1)", border: "1px solid rgba(239, 68, 68, 0.3)", borderRadius: 8, color: "#fca5a5", fontSize: 12, textAlign: "center", maxWidth: 440, margin: "14px auto 0" }}>
                       ⚠️ {cameraError}
                       <div style={{ marginTop: 8, display: "flex", justifyContent: "center", gap: 8 }}>
-                        <button type="button" onClick={() => startCamera()} style={{ padding: "4px 12px", background: "rgba(255,255,255,0.1)", border: "none", borderRadius: 6, color: "white", fontSize: 11, cursor: "pointer" }}>Thử lại</button>
-                        <button type="button" onClick={startSimulatedScan} style={{ padding: "4px 12px", background: "rgba(0,212,170,0.2)", border: "none", borderRadius: 6, color: "#00D4AA", fontSize: 11, cursor: "pointer" }}>⚡ Chế độ mô phỏng</button>
+                        <button type="button" onClick={() => startCamera()} style={{ padding: "4px 12px", background: "rgba(255,255,255,0.1)", border: "none", borderRadius: 6, color: "white", fontSize: 11, cursor: "pointer" }}>Thử lại mở Camera</button>
                       </div>
                     </div>
                   )}
@@ -2270,10 +2224,12 @@ export default function UsersPage() {
   const handleEnrollFace = async (enrollData?: { vector?: number[]; poseVectors?: number[][]; photoUrl?: string; poseImages?: string[] }) => {
     if (!modal?.user) return;
     try {
-      const vec =
-        enrollData?.vector && enrollData.vector.length === 128
-          ? enrollData.vector
-          : generateBiometricVector(modal.user.employeeId);
+      const hasRealPhoto = Boolean(enrollData?.photoUrl || (enrollData?.poseImages && enrollData.poseImages.length > 0));
+      if (!hasRealPhoto) {
+        notify.error("Yêu cầu ảnh khuôn mặt thật từ camera để trích xuất đặc trưng sinh trắc học!", "THIẾU ẢNH KHUÔN MẶT");
+        return;
+      }
+      const vec = enrollData?.vector && enrollData.vector.length === 128 ? enrollData.vector : undefined;
 
       // 1. Upload photo to Supabase Cloud Storage (or optimized lightweight storage)
       let photoUrl = enrollData?.photoUrl;
@@ -2292,15 +2248,17 @@ export default function UsersPage() {
       }
 
       // 2. Sync to Supabase face biometric table if available
-      syncFaceProfileToSupabase({
-        employee_id: modal.user.employeeId,
-        encoding_vector: vec,
-        quality_score: 0.98,
-        samples_count: 30,
-        master_photo_url: photoUrl,
-      }).catch(() => { });
+      if (vec) {
+        syncFaceProfileToSupabase({
+          employee_id: modal.user.employeeId,
+          encoding_vector: vec,
+          quality_score: 0.98,
+          samples_count: 30,
+          master_photo_url: photoUrl,
+        }).catch(() => { });
+      }
 
-      // 3. Register face profile in backend database (allow update/re-enroll)
+      // 3. Register face profile in backend database (server extracts authoritative Deep CNN embedding)
       await api.faces.enroll({
         employee_id: modal.user.employeeId,
         encoding_vector: vec,
@@ -2309,7 +2267,7 @@ export default function UsersPage() {
         quality_score: 0.98,
         samples_count: 30,
         master_photo_url: photoUrl,
-        image_base64: enrollData?.photoUrl || undefined,
+        image_base64: enrollData?.photoUrl || enrollData?.poseImages?.[0] || undefined,
         pose_images_base64: enrollData?.poseImages?.length ? enrollData.poseImages : undefined,
         overwrite: true,
       });

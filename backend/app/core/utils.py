@@ -5,7 +5,7 @@ from datetime import timedelta, timezone
 import ipaddress
 import math
 import socket
-from typing import Any, List
+from typing import Any, List, Optional, Tuple
 from urllib.parse import urlparse
 
 VIETNAM_TIMEZONE = timezone(timedelta(hours=7))
@@ -22,19 +22,68 @@ def sanitize_csv_cell(value: Any) -> str:
     return text
 
 
+def validate_embedding_vector(
+    vec: Any,
+    expected_dim: Optional[int] = None,
+    min_dim: int = 16,
+) -> Tuple[bool, str]:
+    """Validate that a biometric vector is a finite, non-zero float sequence of valid dimension."""
+    if not isinstance(vec, (list, tuple)) or len(vec) < min_dim:
+        return False, "INVALID_VECTOR_LENGTH"
+    if expected_dim is not None and len(vec) != expected_dim:
+        return False, f"DIMENSION_MISMATCH_{len(vec)}_VS_{expected_dim}"
+    sq_sum = 0.0
+    for val in vec:
+        if not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            return False, "NON_FINITE_VALUE"
+        fv = float(val)
+        sq_sum += fv * fv
+    if sq_sum <= 1e-12:
+        return False, "ZERO_NORM_VECTOR"
+    return True, "OK"
+
+
+def l2_normalize(vec: List[float], precision: int = 6) -> List[float]:
+    """Strictly L2-normalize a vector to unit norm (||v||_2 == 1.0)."""
+    clean = [float(x) for x in vec]
+    if not clean or not all(math.isfinite(x) for x in clean):
+        raise ValueError("Cannot L2-normalize empty or non-finite vector")
+    norm = math.sqrt(sum(x * x for x in clean))
+    if norm <= 1e-12:
+        raise ValueError("Cannot L2-normalize zero-norm vector")
+    return [round(x / norm, precision) for x in clean]
+
+
+def compute_l2_distance(vec_a: List[float], vec_b: List[float]) -> float:
+    """Compute Euclidean (L2) distance between two L2-normalized vectors."""
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return float("inf")
+    try:
+        na = l2_normalize(vec_a)
+        nb = l2_normalize(vec_b)
+    except ValueError:
+        return float("inf")
+    return round(math.sqrt(sum((a - b) ** 2 for a, b in zip(na, nb))), 6)
+
+
 def cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
-    """Compute raw cosine similarity in [-1.0, 1.0] between two equal-length vectors."""
-    if not vec_a or not vec_b:
+    """Compute cosine similarity in [-1.0, 1.0] between two equal-length finite vectors."""
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
         return 0.0
-    min_len = min(len(vec_a), len(vec_b))
-    if min_len == 0:
+    dot = 0.0
+    norm_a_sq = 0.0
+    norm_b_sq = 0.0
+    for a, b in zip(vec_a, vec_b):
+        fa = float(a)
+        fb = float(b)
+        if not (math.isfinite(fa) and math.isfinite(fb)):
+            return 0.0
+        dot += fa * fb
+        norm_a_sq += fa * fa
+        norm_b_sq += fb * fb
+    if norm_a_sq <= 1e-12 or norm_b_sq <= 1e-12:
         return 0.0
-    dot = sum(vec_a[i] * vec_b[i] for i in range(min_len))
-    norm_a = math.sqrt(sum(vec_a[i] * vec_a[i] for i in range(min_len)))
-    norm_b = math.sqrt(sum(vec_b[i] * vec_b[i] for i in range(min_len)))
-    if norm_a == 0.0 or norm_b == 0.0:
-        return 0.0
-    return max(-1.0, min(1.0, dot / (norm_a * norm_b)))
+    return max(-1.0, min(1.0, dot / (math.sqrt(norm_a_sq) * math.sqrt(norm_b_sq))))
 
 
 def _is_deep_algo(algo: str) -> bool:
@@ -47,12 +96,11 @@ def compute_face_similarity(
     algo_a: str = "auto",
     algo_b: str = "auto",
 ) -> float:
-    """Compute biometric similarity in [0.0, 1.0] across ArcFace 512D, SFace 128D, Geom v2 128D, or legacy 128D."""
-    if not vec_a or not vec_b:
-        return 0.0
-
-    min_len = min(len(vec_a), len(vec_b))
-    if min_len == 0:
+    """
+    Compute biometric similarity in [0.0, 1.0] with strict vector-space isolation
+    and L2-normalized cosine similarity for ArcFace 512D, SFace 128D, Geom v2 128D, or legacy 128D.
+    """
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
         return 0.0
 
     if algo_a != "auto" and algo_b != "auto":
@@ -60,12 +108,13 @@ def compute_face_similarity(
         if _is_deep_algo(algo_a) != _is_deep_algo(algo_b):
             return 0.0
         if algo_a in ("sface_128d", "arcface_512d"):
-            return max(0.0, cosine_similarity(vec_a, vec_b))
+            if algo_a != algo_b:
+                return 0.0
+            return round(max(0.0, cosine_similarity(vec_a, vec_b)), 6)
         if algo_a == "geom_v2_128d" or algo_b == "geom_v2_128d":
             if algo_a != algo_b:
                 return 0.0
-            cos = max(0.0, cosine_similarity(vec_a, vec_b))
-            return round(cos, 4)
+            return round(max(0.0, cosine_similarity(vec_a, vec_b)), 4)
 
     deep_a = len(vec_a) >= VECTOR_DIMENSION_BOUNDARY
     deep_b = len(vec_b) >= VECTOR_DIMENSION_BOUNDARY
@@ -73,9 +122,11 @@ def compute_face_similarity(
         return 0.0
 
     if deep_a:
-        return max(0.0, cosine_similarity(vec_a, vec_b))
+        return round(max(0.0, cosine_similarity(vec_a, vec_b)), 6)
 
-    dist = math.sqrt(sum((vec_a[i] - vec_b[i]) ** 2 for i in range(min_len)))
+    dist = math.sqrt(sum((float(a) - float(b)) ** 2 for a, b in zip(vec_a, vec_b)))
+    if not math.isfinite(dist):
+        return 0.0
     if dist <= 0.45:
         sim = 1.0 - (dist / 0.45) * 0.20
     elif dist <= 0.75:

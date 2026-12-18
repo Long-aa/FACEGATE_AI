@@ -458,24 +458,18 @@ export default function FaceRegistrationPage() {
       const poseVectors = poseFrameVectorsRef.current
         .map((frames) => averageNormalizedVectors(frames))
         .filter((v) => v.length === 128 && v.some((x) => x !== 0));
-      let faceVector = poseVectors[0] || frontalVectorRef.current || [];
-      if (faceVector.length !== 128 || faceVector.every((x) => x === 0)) {
-        // Fallback deterministic normalized 128D vector only if landmarks failed
-        const seed = verifiedEmployee.employee_id;
-        faceVector = Array.from({ length: 128 }, (_, i) => {
-          const ch = seed.charCodeAt(i % seed.length) || 65;
-          return Number((Math.sin(ch * (i + 1) * 0.13) * 0.5).toFixed(6));
-        });
-        const norm = Math.hypot(...faceVector) || 1;
-        faceVector = faceVector.map((v) => Number((v / norm).toFixed(6)));
+      const faceVector = poseVectors[0] || frontalVectorRef.current || [];
+      const poseImgs = posePhotosRef.current.filter(Boolean);
+
+      if (poseImgs.length === 0 && !photoDataUrl) {
+        throw new Error("Không chụp được ảnh khuôn mặt hợp lệ từ camera. Vui lòng thử lại trong điều kiện đủ sáng.");
       }
 
-      const poseImgs = posePhotosRef.current.filter(Boolean);
       await api.faces.enroll({
         employee_id: verifiedEmployee.employee_id,
-        encoding_vector: faceVector,
-        master_photo_url: photoDataUrl || undefined,
-        image_base64: photoDataUrl || undefined,
+        encoding_vector: faceVector.length === 128 ? faceVector : undefined,
+        master_photo_url: photoDataUrl || poseImgs[0] || undefined,
+        image_base64: photoDataUrl || poseImgs[0] || undefined,
         pose_images_base64: poseImgs.length > 0 ? poseImgs : undefined,
         pose_vectors: poseVectors.length > 0 ? poseVectors : undefined,
         vector_algo: GEOMETRIC_VECTOR_ALGO,
@@ -530,17 +524,13 @@ export default function FaceRegistrationPage() {
           }
 
           if (frame.poseStatus === "PASSED") {
-            // Chụp ảnh đại diện cho từng góc mặt (0..4) để trích xuất đa góc 512D ArcFace
+            // Chụp ảnh đại diện chuẩn (không lật gương) cho từng góc mặt (0..4) để trích xuất đa góc Deep CNN
             const c = canvasRef.current || document.createElement("canvas");
             c.width = video.videoWidth || 640;
             c.height = video.videoHeight || 480;
             const ctx = c.getContext("2d");
             if (ctx) {
-              ctx.save();
-              ctx.translate(c.width, 0);
-              ctx.scale(-1, 1);
               ctx.drawImage(video, 0, 0, c.width, c.height);
-              ctx.restore();
               const poseSnap = c.toDataURL("image/jpeg", 0.92);
               posePhotosRef.current[activePoseIdx] = poseSnap;
               if (activePoseIdx === 0 && !frontalPhotoRef.current) {
@@ -1085,7 +1075,7 @@ export default function FaceRegistrationPage() {
                   >
                     {isVerifying ? (
                       <>
-                        <span style={{ display: "inline-block", width: 14, height: 14, border: "2px solid #FFF", borderTopColor: "transparent", borderRadius: "50%", animation: "spin 1s linear infinite" }} />
+                        <span style={{ display: "inline-block", width: 14, height: 14, borderWidth: 2, borderStyle: "solid", borderTopColor: "transparent", borderRightColor: "#FFF", borderBottomColor: "#FFF", borderLeftColor: "#FFF", borderRadius: "50%", animation: "spin 1s linear infinite" }} />
                         <span>Đang kiểm tra...</span>
                       </>
                     ) : (
@@ -1711,12 +1701,12 @@ export default function FaceRegistrationPage() {
                     >
                       {isEnrolling ? (
                         <>
-                          <span style={{ display: "inline-block", width: 15, height: 15, border: "2px solid #FFF", borderTopColor: "transparent", borderRadius: "50%", animation: "spin 1s linear infinite" }} />
+                          <span style={{ display: "inline-block", width: 15, height: 15, borderWidth: 2, borderStyle: "solid", borderTopColor: "transparent", borderRightColor: "#FFF", borderBottomColor: "#FFF", borderLeftColor: "#FFF", borderRadius: "50%", animation: "spin 1s linear infinite" }} />
                           <span>Đang lưu hồ sơ 5 góc vào CSDL...</span>
                         </>
                       ) : poseScanState === "scanning" ? (
                         <>
-                          <span style={{ display: "inline-block", width: 15, height: 15, border: "2px solid #60A5FA", borderTopColor: "transparent", borderRadius: "50%", animation: "spin 1s linear infinite" }} />
+                          <span style={{ display: "inline-block", width: 15, height: 15, borderWidth: 2, borderStyle: "solid", borderTopColor: "transparent", borderRightColor: "#60A5FA", borderBottomColor: "#60A5FA", borderLeftColor: "#60A5FA", borderRadius: "50%", animation: "spin 1s linear infinite" }} />
                           <span>Đang quét góc {activePoseIdx + 1}/5: {POSE_STEP_META[activePoseIdx]?.name}...</span>
                         </>
                       ) : (

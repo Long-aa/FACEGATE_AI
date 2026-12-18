@@ -1,523 +1,533 @@
+# 🚪 FACEGATE AI — HỆ THỐNG KIỂM SOÁT RA VÀO BẰNG NHẬN DIỆN KHUÔN MẶT
+
 <div align="center">
 
-# 🚪 ĐỒ ÁN: KIỂM THỬ HỆ THỐNG RA VÀO CỬA SỬ DỤNG OPENCV VÀ FACE_RECOGNITION
-### Smart Access Control System Testing & Quality Assurance Platform
+**Zero-Trust Smart Face Recognition Access Control System**
 
-[![Tests Passing](https://img.shields.io/badge/Unit%20Tests-60%2F60%20Passed%20(100%25)-success?style=for-the-badge&logo=pytest)](scripts/run_unit_tests.py)
-[![Python](https://img.shields.io/badge/Python-3.11%2B%20%7C%203.14-blue?style=for-the-badge&logo=python)](https://python.org)
-[![OpenCV](https://img.shields.io/badge/OpenCV-4.9%2B-5C3EE8?style=for-the-badge&logo=opencv)](https://opencv.org)
-[![Face_Recognition](https://img.shields.io/badge/Face__Recognition-dlib%20128D-FF6F00?style=for-the-badge)](https://github.com/ageitgey/face_recognition)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688?style=for-the-badge&logo=fastapi)](https://fastapi.tiangolo.com)
-[![Next.js](https://img.shields.io/badge/Next.js-16-black?style=for-the-badge&logo=next.js)](https://nextjs.org)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2B%20pgvector-336791?style=for-the-badge&logo=postgresql)](https://postgresql.org)
+> *Đồ án Chuyên ngành — Công nghệ Phần mềm*
 
-> **Báo cáo & Tài liệu kỹ thuật Đồ án môn học / Nghiên cứu chuyên đề Trí Tuệ Nhân Tạo & Kiểm Thử Phần Mềm**  
-> **Sinh viên thực hiện:** Trương Văn Long &nbsp;|&nbsp; **MSSV:** 20233089  
-> **Tài liệu đặc tả kiểm thử:** `Truong_Van_Long_20233089_Unit_Test.xlsx`  
-> **Hệ thống phần mềm được kiểm thử (SUT):** **FaceGate AI** — Nền tảng kiểm soát ra vào cửa tự động bằng khuôn mặt
+| Thông tin | Chi tiết |
+| :--- | :--- |
+| **Sinh viên** | Trương Văn Long |
+| **MSSV** | 20233089 |
+| **Trường** | Đại học Công nghệ Đông Á (EAUT) |
+| **Khoa** | Công nghệ Thông tin |
+| **Chuyên ngành** | Công nghệ Phần mềm |
+| **Năm học** | 2025 – 2026 |
+
+![Python](https://img.shields.io/badge/Python-3.14-blue?logo=python)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.111-009688?logo=fastapi)
+![Next.js](https://img.shields.io/badge/Next.js-16.3-black?logo=next.js)
+![React](https://img.shields.io/badge/React-19-61DAFB?logo=react)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-336791?logo=postgresql)
+![OpenCV](https://img.shields.io/badge/OpenCV-5.0-red?logo=opencv)
 
 </div>
 
 ---
 
-## 📋 Mục Lục
+## 📋 Mục lục
 
-1. [Tổng Quan Đề Tài & Mục Tiêu Kiểm Thử](#1-tổng-quan-đề-tài--mục-tiêu-kiểm-thử)
-2. [Kiến Trúc Hệ Thống Được Kiểm Thử (SUT)](#2-kiến-trúc-hệ-thống-được-kiểm-thử-sut)
-   - [2.1 Công nghệ cốt lõi: OpenCV & Face_Recognition](#21-công-nghệ-cốt-lõi-opencv--face_recognition)
-   - [2.2 Mô hình Microservices & Luồng xử lý](#22-mô-hình-microservices--luồng-xử-lý)
-3. [Kế Hoạch & Ma Trận Ca Kiểm Thử Đơn Vị (FRM01 – FRM08)](#3-kế-hoạch--ma-trận-ca-kiểm-thử-đơn-vị-frm01--frm08)
-   - [FRM01 – Kiểm thử hợp lệ thông tin nhân viên (`validate_employee_info`)](#frm01--kiểm-thử-hợp-lệ-thông-tin-nhân-viên-validate_employee_info)
-   - [FRM02 – Kiểm thử khởi tạo và kết nối Camera OpenCV (`open_camera`)](#frm02--kiểm-thử-khởi-tạo-và-kết-nối-camera-opencv-open_camera)
-   - [FRM03 – Kiểm thử thu thập mẫu khuôn mặt (`collect_face_samples`)](#frm03--kiểm-thử-thu-thập-mẫu-khuôn-mặt-collect_face_samples)
-   - [FRM04 – Kiểm thử tiền xử lý hình ảnh khuôn mặt (`preprocess_face`)](#frm04--kiểm-thử-tiền-xử-lý-hình-ảnh-khuôn-mặt-preprocess_face)
-   - [FRM05 – Kiểm thử trích xuất vector đặc trưng 128D (`generate_face_encoding`)](#frm05--kiểm-thử-trích-xuất-vector-đặc-trưng-128d-generate_face_encoding)
-   - [FRM06 – Kiểm thử so khớp và phát hiện trùng lặp (`check_duplicate_face`)](#frm06--kiểm-thử-so-khớp-và-phát-hiện-trùng-lặp-check_duplicate_face)
-   - [FRM07 – Kiểm thử lưu trữ dữ liệu vào CSDL (`save_face_registration`)](#frm07--kiểm-thử-lưu-trữ-dữ-liệu-vào-csdl-save_face_registration)
-   - [FRM08 – Kiểm thử luồng tích hợp hoàn tất đăng ký (`complete_face_registration`)](#frm08--kiểm-thử-luồng-tích-hợp-hoàn-tất-đăng-ký-complete_face_registration)
-4. [Kiểm Thử Tích Hợp & Kiểm Thử Hệ Thống (Integration & E2E Testing)](#4-kiểm-thử-tích-hợp--kiểm-thử-hệ-thống-integration--e2e-testing)
-   - [4.1 Kiểm thử luồng xác thực ra vào (`/api/v1/recognition/verify`)](#41-kiểm-thử-luồng-xác-thực-ra-vào-apiv1recognitionverify)
-   - [4.2 Kiểm thử trực quan thời gian thực trên Web & Webcam](#42-kiểm-thử-trực-quan-thời-gian-thực-trên-web--webcam)
-   - [4.3 Kiểm thử đồng thời các API Endpoints cốt lõi](#43-kiểm-thử-đồng-thời-các-api-endpoints-cốt-lõi)
-5. [Đánh Giá Hiệu Năng & Độ Chính Xác (Metrics & Benchmarks)](#5-đánh-giá-hiệu-năng--độ-chính-xác-metrics--benchmarks)
-6. [Hướng Dẫn Cài Đặt & Chạy Kiểm Thử](#6-hướng-dẫn-cài-đặt--chạy-kiểm-thử)
-   - [6.1 Chuẩn bị môi trường](#61-chuẩn-bị-môi-trường)
-   - [6.2 Chạy bộ kiểm thử tự động 60/60 Test Cases](#62-chạy-bộ-kiểm-thử-tự-động-6060-test-cases)
-   - [6.3 Chạy kiểm thử Endpoints với CSDL thật](#63-chạy-kiểm-thử-endpoints-với-csdl-thật)
-   - [6.4 Khởi động hệ thống đầy đủ để kiểm thử GUI](#64-khởi-động-hệ-thống-đầy-đủ-để-kiểm-thử-gui)
-7. [Cấu Trúc Thư Mục Dự Án](#7-cấu-trúc-thư-mục-dự-án)
-8. [Kết Luận & Đóng Góp Của Đề Tài](#8-kết-luận--đóng-góp-của-đề-tài)
+1. [Tổng quan hệ thống](#1-tổng-quan-hệ-thống)
+2. [Kiến trúc Microservices](#2-kiến-trúc-microservices)
+3. [Quy trình nhận diện 10 bước & 6 trạng thái chuẩn hóa](#3-quy-trình-nhận-diện-10-bước--6-trạng-thái-chuẩn-hóa)
+4. [Thuật toán AI, Chống giả mạo (PAD) & Bảo mật sinh trắc học](#4-thuật-toán-ai-chống-giả-mạo-pad--bảo-mật-sinh-trắc-học)
+5. [Quy trình đăng ký khuôn mặt đa góc](#5-quy-trình-đăng-ký-khuôn-mặt-đa-góc)
+6. [Cơ sở dữ liệu & Tính toàn vẹn dữ liệu](#6-cơ-sở-dữ-liệu--tính-toàn-vẹn-dữ-liệu)
+7. [Các tính năng quản trị doanh nghiệp](#7-các-tính-năng-quản-trị-doanh-nghiệp)
+8. [Cấu trúc thư mục dự án](#8-cấu-trúc-thư-mục-dự-án)
+9. [Hướng dẫn cài đặt & Khởi chạy](#9-hướng-dẫn-cài-đặt--khởi-chạy)
+10. [Danh sách API Endpoints chính](#10-danh-sách-api-endpoints-chính)
+11. [Kiểm thử tự động](#11-kiểm-thử-tự-động)
+12. [Định hướng phát triển](#12-định-hướng-phát-triển)
 
 ---
 
-## 1. Tổng Quan Đề Tài & Mục Tiêu Kiểm Thử
+## 1. Tổng quan hệ thống
 
-### 1.1 Bối Cảnh & Đặt Vấn Đề
+**FaceGate AI** là hệ thống kiểm soát ra vào thông minh (Physical Access Control System — PACS) ứng dụng Deep Learning nhận diện khuôn mặt kết hợp chống giả mạo đa tín hiệu (**Presentation Attack Detection — PAD**), thiết kế theo nguyên tắc **Zero-Trust / Fail-Closed**:
 
-Hệ thống kiểm soát ra vào cửa thông minh (Smart Access Control System) sử dụng công nghệ nhận diện khuôn mặt đòi hỏi tính **chính xác cao**, **thời gian phản hồi tức thì (< 200ms)** và **độ tin cậy bảo mật nghiêm ngặt**. Trong môi trường vận hành thực tế, hệ thống phải đối mặt với nhiều biến số phức tạp:
-- Camera bị ngắt kết nối, mất tín hiệu hoặc độ phân giải không đạt chuẩn.
-- Góc mặt nghiêng, khoảng cách xa, điều kiện ánh sáng yếu hoặc ngược sáng.
-- Xuất hiện nhiều người cùng lúc trong khung hình camera.
-- Nguy cơ đăng ký trùng lặp khuôn mặt gây xung đột định danh người dùng.
-- Hành vi giả mạo bằng ảnh in, video trên điện thoại (Spoofing).
+> **Nguyên tắc an ninh cốt lõi**: Chỉ mở khóa cửa và kích hoạt rơ-le khi khuôn mặt vượt qua đầy đủ kiểm tra chất lượng, kiểm tra chống giả mạo, đạt ngưỡng tương đồng nghiêm ngặt (cả Cosine Similarity lẫn khoảng cách L2 và biên phân tách Top1–Top2), xác thực tính toàn vẹn HMAC của hồ sơ, và tài khoản đang ở trạng thái `ACTIVE` có quyền đi qua cửa tại khung giờ hiện tại. Mọi trường hợp không chắc chắn đều bị từ chối và giữ khóa an toàn.
 
-Do đó, công tác **Kiểm thử phần mềm (Software Testing & QA)** đóng vai trò sống còn nhằm đảm bảo toàn bộ quy trình từ khâu thu thập ảnh camera, tiền xử lý, trích xuất vector đặc trưng, so khớp nhận diện cho đến điều khiển mở cửa và cảnh báo an ninh hoạt động chính xác và an toàn tuyệt đối.
-
-### 1.2 Mục Tiêu Kiểm Thử
-
-1. **Kiểm thử đơn vị (Unit Testing):** Thiết kế và hiện thực hóa đầy đủ **60 ca kiểm thử** phân chia trên 8 mô-đun chức năng cốt lõi (**FRM01 – FRM08**), áp dụng nghiêm ngặt các phương pháp thiết kế kiểm thử:
-   - **Phân vùng tương đương (Equivalence Partitioning):** Kiểm thử ca thông thường (Normal - N) và ca bất thường (Abnormal - A).
-   - **Phân tích giá trị biên (Boundary Value Analysis):** Kiểm tra các ca biên (Boundary - B) như kích thước ảnh tối thiểu (20px), ngưỡng nhận diện biên (Threshold = 0.6), frame tối thiểu (160x120), độ dài vector (128D).
-   - **Xử lý ngoại lệ chặt chẽ:** Đảm bảo hệ thống bắt chính xác 20 lớp ngoại lệ chuyên biệt (`ValidationError`, `CameraInitializationException`, `FaceQualityException`, `DuplicateFaceException`...).
-2. **Kiểm thử tích hợp (Integration Testing):** Kiểm thử tương tác giữa tầng xử lý ảnh OpenCV, tầng suy luận AI Face_Recognition/dlib, tầng dịch vụ FastAPI và cơ sở dữ liệu PostgreSQL.
-3. **Kiểm thử hệ thống End-to-End (E2E Testing):** Kiểm thử toàn bộ chu trình thực tế: nhận diện khuôn mặt qua Webcam/Camera RTSP $\rightarrow$ xác định danh tính $\rightarrow$ kiểm tra phân quyền mở cửa $\rightarrow$ kích hoạt relay $\rightarrow$ ghi nhận nhật ký ra vào (AccessLog) $\rightarrow$ đẩy cảnh báo tức thời khi phát hiện người lạ (Alert).
-4. **Kiểm thử hiệu năng & độ chính xác:** Đánh giá độ trễ xử lý từng bước (Latency < 200ms), tỷ lệ chấp nhận sai (FAR), tỷ lệ từ chối sai (FRR) và độ chính xác tổng thể.
+### Tính năng nổi bật
+- **Nhận diện Deep CNN chuẩn hóa L2**: Hỗ trợ song song **InsightFace (SCRFD + ArcFace 512D)** và **OpenCV Zoo ONNX (YuNet + SFace 128D)**, kèm động cơ dự phòng nội bộ an toàn khi AI Service tạm ngắt kết nối.
+- **Chống giả mạo đa lớp (Face Anti-Spoofing — PAD)**: Chạy **trước** bước so khớp danh tính; phát hiện ảnh in mờ/trắng đen, màn hình điện thoại/máy tính bảng (Moiré FFT, lưới subpixel, chói sáng phản quang, ánh xanh đèn nền, viền khung thiết bị) và ảnh/video tĩnh đóng băng đa khung hình.
+- **Đăng ký khuôn mặt 5 góc độ có hướng dẫn**: Hướng dẫn trực quan theo thời gian thực bằng MediaPipe 478D Head Pose (Nhìn thẳng, Nghiêng trái, Nghiêng phải, Ngửa nhẹ, Cúi nhẹ), kiểm tra chất lượng, chống giả mạo khi đăng ký, chống trùng lặp khuôn mặt giữa các tài khoản (`HTTP 409 Conflict`).
+- **Toàn vẹn dữ liệu sinh trắc học (HMAC-SHA256)**: Mỗi `FaceProfile` được ràng buộc chặt với `(user_id, employee_id, algo, embeddings)` bằng chữ ký HMAC-SHA256 để chống tráo đổi hoặc chỉnh sửa trái phép trong CSDL.
+- **Điều khiển cửa & phần cứng rơ-le**: Máy trạng thái cửa ảo (`VirtualDoorManager`) kết nối `Device Service` hỗ trợ `SIMULATION`, `HTTP_RELAY` (ESP32/Controller), và `MQTT`, kèm chế độ sơ tán/phong tỏa khẩn cấp và cảnh báo phá khóa/giữ cửa quá lâu.
+- **Giám sát thời gian thực & Quản trị doanh nghiệp**: WebSocket real-time, hệ thống cảnh báo sự cố theo SLA (`P1–P4`), chấm công HR theo ca/ma trận tháng, báo cáo rủi ro an ninh, quản lý đa địa điểm/phân khu (`Site` / `Zone`), và phân quyền RBAC + JWT HttpOnly Cookie.
 
 ---
 
-## 2. Kiến Trúc Hệ Thống Được Kiểm Thử (SUT)
-
-### 2.1 Công Nghệ Cốt Lõi: OpenCV & Face_Recognition
+## 2. Kiến trúc Microservices
 
 ```
-  ┌────────────────────────────────────────────────────────────────────────┐
-  │                           CAMERA / VIDEO STREAM                        │
-  │                  (USB Webcam, IP Camera RTSP, Test Image)              │
-  └───────────────────────────────────┬────────────────────────────────────┘
-                                      │
-                                      ▼
-  ┌────────────────────────────────────────────────────────────────────────┐
-  │                      OPENCV (COMPUTER VISION CORE)                     │
-  │  • VideoCapture: Khởi tạo, quản lý kết nối stream camera               │
-  │  • Frame Inspection: Kiểm tra độ phân giải (≥ 160x120), kiểm tra rỗng  │
-  │  • Face Detection: HOG + 68 Landmarks, kiểm tra kích thước mặt (≥ 20px)│
-  │  • Preprocessing: Cắt vùng ROI, Resize (112x112), Chuẩn hóa pixel [0,1]│
-  └───────────────────────────────────┬────────────────────────────────────┘
-                                      │
-                                      ▼
-  ┌────────────────────────────────────────────────────────────────────────┐
-  │                 FACE_RECOGNITION / DLIB (AI INFERENCE)                 │
-  │  • 128-D Embedding: Trích xuất vector đặc trưng khuôn mặt 128 chiều    │
-  │  • Similarity Metric: Khoảng cách Euclidean & Cosine Similarity        │
-  │  • Threshold Matching: So sánh với ngưỡng mặc định 0.60                │
-  │  • Duplicate Check: Ngăn chặn một khuôn mặt đăng ký cho nhiều tài khoản│
-  └───────────────────────────────────┬────────────────────────────────────┘
-                                      │
-                                      ▼
-  ┌────────────────────────────────────────────────────────────────────────┐
-  │              BUSINESS LOGIC & ACCESS CONTROL (FASTAPI)                 │
-  │  • Quyền hạn: Kiểm tra ca làm việc, quyền truy cập của cửa mục tiêu    │
-  │  • Quyết định: GRANTED (Mở cửa) / DENIED (Từ chối) / UNKNOWN (Báo động)│
-  │  • Hardware Relay: Kích hoạt chốt điện tử mở cửa qua Device Service    │
-  │  • Audit Trail: Ghi nhận AccessLog và Security Alert vào PostgreSQL    │
-  └────────────────────────────────────────────────────────────────────────┘
+                     ┌──────────────────────────────────────┐
+                     │       NGƯỜI DÙNG / QUẢN TRỊ VIÊN     │
+                     │     Trình duyệt Web + Webcam / IP    │
+                     └──────────────────┬───────────────────┘
+                                        │ HTTP / WebSocket (/ws/events)
+                     ┌──────────────────▼───────────────────┐
+                     │          FRONTEND SERVICE            │
+                     │   Next.js 16.3 + React 19 + TS       │
+                     │   Port: 3000                         │
+                     │   MediaPipe FaceLandmarker (478D)    │
+                     └──────────────────┬───────────────────┘
+                                        │ REST API + JWT Cookie/Bearer
+                     ┌──────────────────▼───────────────────┐
+                     │           BACKEND SERVICE            │
+                     │   FastAPI + SQLAlchemy 2.0 (Python)  │
+                     │   Port: 8000                         │
+                     │   Zero-Trust Verify, RBAC, SLA, HR   │
+                     └───┬──────────────┬───────────────┬───┘
+                         │              │               │
+        X-Internal-Key   │              │ SQL           │ X-Internal-Key
+      ┌──────────────────▼───┐  ┌───────▼────────┐  ┌───▼──────────────────┐
+      │     AI SERVICE       │  │   POSTGRESQL   │  │    DEVICE SERVICE    │
+      │  FastAPI + OpenCV 5  │  │  Port: 5432    │  │  FastAPI + asyncio   │
+      │  Port: 8001          │  │  facegate_ai   │  │  Port: 8002          │
+      │  YuNet + SFace 128D  │  │  (ARRAY/JSONB/ │  │  Relay Driver:       │
+      │  ArcFace 512D (opt)  │  │   pgvector)    │  │  SIM / HTTP / MQTT   │
+      │  Multi-Signal PAD    │  │  + Redis :6379 │  │  Sensor Gateway      │
+      └──────────────────────┘  └────────────────┘  └──────────────────────┘
 ```
 
-### 2.2 Mô Hình Microservices & Luồng Xử Lý
+### Bảng dịch vụ và cổng mặc định
+
+| Dịch vụ | Công nghệ | Cổng | Đường dẫn kiểm tra |
+| :--- | :--- | :---: | :--- |
+| **Frontend** | Next.js 16.3.2 (Turbopack), React 19, TypeScript | `3000` | http://localhost:3000 |
+| **Backend API** | FastAPI, SQLAlchemy 2.0, Pydantic v2, JWT + RBAC | `8000` | http://localhost:8000/health |
+| **AI Service** | FastAPI, OpenCV 5.0 ONNX (YuNet + SFace), InsightFace, ONNX Runtime | `8001` | http://localhost:8001/health |
+| **Device Service** | FastAPI, HTTP/MQTT Relay Driver, Door Contact Sensor | `8002` | http://localhost:8002/health |
+| **PostgreSQL** | PostgreSQL 18 (`facegate_ai`) | `5432` | `scripts/verify_db.py` |
+| **Redis** *(tùy chọn)* | Redis Pub/Sub & Rate-Limit Throttling (có fallback local) | `6379` | — |
+
+---
+
+## 3. Quy trình nhận diện 10 bước & 6 trạng thái chuẩn hóa
+
+### 3.1 Luồng xác thực 10 bước (Zero-Trust Pipeline)
 
 ```
-┌──────────────────────────────────────────────────────────────────────────┐
-│                            NGINX REVERSE PROXY                           │
-└────────┬─────────────────────────┬───────────────────────────┬───────────┘
-         │                         │                           │
-    ┌────▼────┐               ┌────▼────┐                ┌─────▼──────┐
-    │Frontend │◄────REST─────►│ Backend │◄─────HTTP─────►│ AI Service │
-    │Next.js  │◄────WS───────►│ FastAPI │                │OpenCV+dlib │
-    │:3000    │               │ :8080   │                │  :8001     │
-    └─────────┘               └────┬────┘                └────────────┘
-                                   │
-                    ┌──────────────┼──────────────┐
-               ┌────▼────┐    ┌────▼────┐   ┌─────▼────────┐
-               │Postgres │    │  Redis  │   │Device Service│
-               │+pgvector│    │  :6379  │   │ Relay / MQTT │
-               │  :8000  │    └─────────┘   │    :8002     │
-               └─────────┘                  └──────────────┘
+ [1] Camera thu nhận khung hình chính + chuỗi khung hình liên tiếp (frames_base64)
+       │
+       ▼
+ [2] Phát hiện khuôn mặt (YuNet / SCRFD)
+       ├── 0 khuôn mặt  ──► UNKNOWN (Cửa khóa)
+       └── >1 khuôn mặt ──► ACCESS_DENIED / MULTIPLE_FACES (Cửa khóa + Cảnh báo)
+       │
+       ▼
+ [3] Kiểm tra chất lượng & Căn chỉnh 5 điểm mốc (Face Alignment)
+       • Kích thước mặt ≥ 64px, độ sáng ∈ [40, 230], độ nét Laplacian ≥ 22, góc yaw/roll
+       │
+       ▼
+ [4] Kiểm tra chống giả mạo — Anti-Spoofing / PAD (CHẠY TRƯỚC KHI SO KHỚP!)
+       • Passive PAD (Moiré FFT, Pixel-Grid, Glare, Chromaticity, DoG, Bezel)
+       • Temporal Multi-Frame PAD + Client Blink/Micro-Motion
+       └── Phát hiện giả mạo ──► SPOOF_DETECTED (Không trích xuất/so khớp danh tính,
+                                  Cửa khóa, Cảnh báo P1 ngay lập tức!)
+       │
+       ▼
+ [5] Trích xuất Face Embedding bằng Deep CNN & Chuẩn hóa L2 (||v||₂ = 1.0)
+       • Không bao giờ fallback về vector hình học yếu khi có ảnh camera
+       │
+       ▼
+ [6] Kiểm tra toàn vẹn HMAC-SHA256 & So khớp độc lập theo không gian vector
+       • Bỏ qua mọi hồ sơ bị sửa đổi / sai chủ sở hữu
+       • Tính Cosine Similarity + Khoảng cách Euclidean L2 + Đồng thuận Centroid/Pose
+       │
+       ▼
+ [7] Đánh giá ngưỡng nghiêm ngặt & Biên phân tách Top1–Top2
+       ├── sim < low_conf_floor                         ──► UNKNOWN
+       ├── low_conf_floor ≤ sim < effective_threshold   ──► LOW_CONFIDENCE
+       ├── Top1 − Top2 < min_margin (mơ hồ 2 người)    ──► LOW_CONFIDENCE (Cửa khóa)
+       └── Đạt ngưỡng Cosine + L2 + Margin              ──► Ứng viên hợp lệ
+       │
+       ▼
+ [8] Xác thực User ID, Trạng thái tài khoản, Đa khung hình & Quyền cửa
+       ├── user.status ≠ ACTIVE                         ──► INACTIVE_USER
+       ├── Chưa đủ số khung hình xác nhận liên tiếp     ──► Chờ xác nhận (Cửa khóa)
+       ├── Chất lượng ảnh / vùng xám dưới chuẩn         ──► LOW_CONFIDENCE
+       └── Không có AccessRule / sai ngày hoặc khung giờ──► ACCESS_DENIED
+       │
+       ▼
+ [9] CHỈ KHI ĐẠT TOÀN BỘ [1..8] ──► AUTHORIZED ──► Mở khóa cửa & Kích hoạt Relay
+       │
+       ▼
+[10] Ghi lịch sử AccessLog (cosine_score & face_distance thực) + Broadcast WebSocket
 ```
 
-| Thành Phần | Công Nghệ | Vai Trò Trong Kiểm Thử |
-|---|---|---|
-| **Frontend** | Next.js 16, TypeScript, Tailwind | Giao diện kiểm thử trực quan, live webcam stream, dashboard theo dõi sự kiện thời gian thực |
-| **Backend** | FastAPI, SQLAlchemy 2.0, Pydantic | Xử lý logic nghiệp vụ, quản lý ca kiểm thử, điều khiển mở cửa, ghi nhận log |
-| **AI Core** | OpenCV, Face_Recognition (dlib), NumPy | Thu nhận hình ảnh, tiền xử lý, trích xuất vector đặc trưng 128D, so khớp định danh |
-| **Database** | PostgreSQL 16 + pgvector | Lưu trữ thông tin nhân viên, quyền ra vào, lịch sử sự kiện và vector đặc trưng |
-| **Testing Suite** | Pytest, Unittest, Custom Runner | Thực thi tự động 60 ca kiểm thử đơn vị, kiểm thử tích hợp API endpoints |
+### 3.2 Sáu trạng thái xác thực chuẩn hóa (`VerifyResponse.status`)
+
+| Trạng thái (`status`) | Mở cửa? | Ý nghĩa & Hành động hệ thống |
+| :--- | :---: | :--- |
+| **`AUTHORIZED`** | ✅ Có | Danh tính khớp chính xác, vượt qua PAD, tài khoản `ACTIVE`, có quyền mở cửa. Kích hoạt relay & đếm ngược tự khóa. |
+| **`UNKNOWN`** | ❌ Khóa | Không phát hiện khuôn mặt hoặc không khớp bất kỳ hồ sơ nào trong hệ thống. Ghi log `is_unknown=true` & cảnh báo có throttle. |
+| **`LOW_CONFIDENCE`** | ❌ Khóa | Độ tương đồng nằm dưới ngưỡng bảo mật, mơ hồ giữa 2 tài khoản (`Top1 − Top2 < margin`), hoặc chất lượng ảnh quá mờ/tối/nhỏ. |
+| **`SPOOF_DETECTED`** | ❌ Khóa | Phát hiện giả mạo (ảnh in, màn hình điện thoại/tablet, video quay sẵn, khung hình tĩnh). Chặn trước khi khớp danh tính & tạo sự cố **P1 Critical**. |
+| **`INACTIVE_USER`** | ❌ Khóa | Khuôn mặt khớp nhưng tài khoản đang bị khóa/vô hiệu hóa (`LOCKED`, `INACTIVE`, `BLOCKED`, `WAITING`, `DRAFT`). |
+| **`ACCESS_DENIED`** | ❌ Khóa | Tài khoản hợp lệ nhưng không có quyền qua cửa mục tiêu, ngoài khung giờ/ngày cho phép, hoặc có nhiều khuôn mặt cùng lúc. |
 
 ---
 
-## 3. Kế Hoạch & Ma Trận Ca Kiểm Thử Đơn Vị (FRM01 – FRM08)
+## 4. Thuật toán AI, Chống giả mạo (PAD) & Bảo mật sinh trắc học
 
-Toàn bộ **60 ca kiểm thử đơn vị** được thiết kế dựa trên tài liệu đặc tả chuẩn `Truong_Van_Long_20233089_Unit_Test.xlsx` và được hiện thực tại [`backend/app/services/face_registration_service.py`](backend/app/services/face_registration_service.py) kết hợp với các fixtures tại [`backend/tests/unit/conftest.py`](backend/tests/unit/conftest.py).
+### 4.1 Mô hình phát hiện & trích xuất đặc trưng khuôn mặt
 
-> [!NOTE]
-> Phân loại ca kiểm thử:
-> - **(N) Normal:** Ca kiểm thử với dữ liệu hợp lệ thông thường (Positive Testing).
-> - **(A) Abnormal:** Ca kiểm thử với dữ liệu bất thường, sai kiểu hoặc lỗi cố ý (Negative Testing).
-> - **(B) Boundary:** Ca kiểm thử tại các giá trị biên của hệ thống (Boundary Testing).
+| Ưu tiên | Động cơ AI | Chiều Vector | Chuẩn hóa | Ngưỡng Cosine mặc định | Biên Top1–Top2 |
+| :---: | :--- | :---: | :---: | :---: | :---: |
+| **1** | **InsightFace `buffalo_l`** (SCRFD + ArcFace) | `512D` | L2 Unit Vector | `[0.55 – 0.72]` | `≥ 0.08` |
+| **2** | **OpenCV Zoo ONNX** (YuNet 2023 + SFace 2021) | `128D` | L2 Unit Vector | `[0.50 – 0.68]` (mặc định `0.51`) | `≥ 0.08` |
 
-```
-  TỔNG QUAN MA TRẬN 60 CA KIỂM THỬ:
-  ├── FRM01: Kiểm tra thông tin nhân viên         (7 Test Cases)
-  ├── FRM02: Khởi tạo kết nối Camera OpenCV       (7 Test Cases)
-  ├── FRM03: Thu thập mẫu khuôn mặt từ Camera     (9 Test Cases)
-  ├── FRM04: Tiền xử lý ảnh khuôn mặt             (7 Test Cases)
-  ├── FRM05: Trích xuất vector đặc trưng 128D     (7 Test Cases)
-  ├── FRM06: So khớp & Kiểm tra trùng lặp mặt     (7 Test Cases)
-  ├── FRM07: Lưu trữ hồ sơ khuôn mặt vào CSDL     (8 Test Cases)
-  └── FRM08: Hoàn tất quy trình đăng ký tích hợp  (8 Test Cases)
-```
+> **Công thức toán học cốt lõi:**
+> - **L2 Normalization**: $\hat{\mathbf{v}} = \frac{\mathbf{v}}{\|\mathbf{v}\|_2}$ đảm bảo $\|\hat{\mathbf{v}}\|_2 = 1$.
+> - **Cosine Similarity**: $\text{sim}(\hat{\mathbf{a}}, \hat{\mathbf{b}}) = \hat{\mathbf{a}} \cdot \hat{\mathbf{b}} \in [-1, 1]$.
+> - **Khoảng cách Euclidean (L2)**: $d(\hat{\mathbf{a}}, \hat{\mathbf{b}}) = \sqrt{2(1 - \text{sim})}$, đồng thời kiểm tra $d \le d_{\max}$.
+> - **Đồng thuận đa góc (chống phình FAR)**: Thay vì lấy `max()` mù quáng trên 5 góc (dễ nhận nhầm người lạ qua 1 góc nhiễu), hệ thống yêu cầu độ tương đồng với **centroid** đạt tối thiểu $\tau - 0.08$, sau đó tính điểm tổ hợp `0.55 × centroid_sim + 0.45 × best_pose_sim`.
 
----
+### 4.2 Cơ chế chống giả mạo đa tầng (Face Anti-Spoofing — PAD)
 
-### FRM01 – Kiểm thử hợp lệ thông tin nhân viên (`validate_employee_info`)
+Hệ thống kết hợp **Server-side Passive & Temporal PAD** (`ai-service/app/services/liveness_service.py`) với **Client-side Temporal/Active Liveness** (`frontend/src/lib/recognitionPipeline.ts`) và **MiniFASNet ONNX** (khi có file weights `models/minifasnet/2.7_80x80_MiniFASNetV2.onnx`):
 
-Mô-đun kiểm tra tính hợp lệ của mã định danh nhân viên trước khi cho phép thu thập dữ liệu sinh trắc học khuôn mặt.
-
-| Mã Test Case | Loại | Điều Kiện Đầu Vào | Kết Quả Mong Đợi / Ngoại Lệ | Trạng Thái |
-|---|:---:|---|---|:---:|
-| **FRM01-UTCID01** | `N` | `employee_id = "EMP-0001"`, tài khoản ACTIVE | Trả về đối tượng `EmployeeProfile` hợp lệ | ✅ **PASS** |
-| **FRM01-UTCID02** | `A` | `employee_id = ""` hoặc `None` | Ném ra ngoại lệ `ValidationError` | ✅ **PASS** |
-| **FRM01-UTCID03** | `A` | `employee_id = 12345` (không phải chuỗi) | Ném ra ngoại lệ `ValidationError` | ✅ **PASS** |
-| **FRM01-UTCID04** | `A` | `employee_id = "0001"` (sai định dạng regex `^EMP-[A-Z0-9]+$`) | Ném ra ngoại lệ `ValidationError` | ✅ **PASS** |
-| **FRM01-UTCID05** | `B` | Nhân viên không tồn tại trong cơ sở dữ liệu (`EMP-9999`) | Ném ra ngoại lệ `NotFoundException` | ✅ **PASS** |
-| **FRM01-UTCID06** | `B` | Nhân viên đã có hồ sơ khuôn mặt đang hoạt động | Ném ra ngoại lệ `DuplicateRegistrationException` | ✅ **PASS** |
-| **FRM01-UTCID07** | `B` | Trạng thái nhân viên bị vô hiệu hóa (`INACTIVE` hoặc `BLOCKED`) | Ném ra ngoại lệ `EmployeeStatusException` | ✅ **PASS** |
+| Kịch bản giả mạo | Tín hiệu phát hiện | Mã lý do (`spoof_reasons`) |
+| :--- | :--- | :--- |
+| **Ảnh in mờ / độ phân giải thấp** | Phương sai Laplacian thấp (`< 15.0`) + năng lượng DoG kết cấu da thấp | `BLURRY_OR_LOW_RES_PRINT`, `FLAT_PAPER_TEXTURE` |
+| **Ảnh in trắng đen / bạc màu** | Độ bão hòa HSV & phương sai kênh màu YCrCb (Cr/Cb) phẳng bất thường | `GRAYSCALE_OR_WASHED_PRINT` |
+| **Màn hình điện thoại / máy tính bảng** | Đỉnh phổ 2D FFT vùng tần số cao (vân Moiré) + tỷ số lưới subpixel | `MOIRE_SCREEN_PATTERN`, `SCREEN_PIXEL_GRID` |
+| **Phản quang chói màn hình / giấy bóng** | Tỷ lệ điểm ảnh chói bão hòa thấp (`V ≥ 242, S ≤ 35`) vượt ngưỡng | `SPECULAR_SCREEN_GLARE` |
+| **Ánh sáng xanh đèn nền màn hình** | Độ lệch kênh Blue vượt Red bất thường trên vùng da sáng | `SCREEN_BACKLIGHT_CAST` |
+| **Viền điện thoại / mép giấy bao quanh mặt** | Phát hiện đường thẳng Canny + Hough tạo khung hình chữ nhật quanh ROI | `DEVICE_OR_PHOTO_BEZEL` |
+| **Ảnh tĩnh / video đứng hình / chèn frame** | So sánh sai khác pixel đa khung hình liên tiếp + theo dõi chớp mắt/vi chuyển động | `STATIC_FROZEN_FRAME_REPLAY`, `LOW_TEMPORAL_LIVENESS_MOTION` |
+| **Lỗi động cơ / ROI rỗng** | Cơ chế **Fail-Closed** tuyệt đối (`is_real = False, score = 0.0`) | `LIVENESS_ENGINE_UNAVAILABLE`, `EMPTY_FACE_ROI` |
 
 ---
 
-### FRM02 – Kiểm thử khởi tạo và kết nối Camera OpenCV (`open_camera`)
+## 5. Quy trình đăng ký khuôn mặt đa góc
 
-Mô-đun kiểm tra việc khởi tạo đối tượng `cv2.VideoCapture`, kiểm tra quyền phần cứng của hệ điều hành và tính toàn vẹn của khung hình ban đầu.
-
-| Mã Test Case | Loại | Điều Kiện Đầu Vào | Kết Quả Mong Đợi / Ngoại Lệ | Trạng Thái |
-|---|:---:|---|---|:---:|
-| **FRM02-UTCID01** | `N` | `camera_index = 0`, thiết bị camera khả dụng | Trả về capture object, `isOpened() == True` | ✅ **PASS** |
-| **FRM02-UTCID02** | `A` | `camera_index = None` hoặc `camera_index = "0"` (không phải int) | Ném ra ngoại lệ `CameraInitializationException` | ✅ **PASS** |
-| **FRM02-UTCID03** | `B` | Camera bận hoặc không kết nối được (`isOpened() == False`) | Ném ra ngoại lệ `CameraInitializationException` | ✅ **PASS** |
-| **FRM02-UTCID04** | `A` | Hệ điều hành từ chối cấp quyền truy cập camera (`PermissionError`) | Ném ra ngoại lệ `PermissionException` | ✅ **PASS** |
-| **FRM02-UTCID05** | `B` | Lệnh `cap.read()` trả về `ret = False` | Ném ra ngoại lệ `FrameCaptureException` | ✅ **PASS** |
-| **FRM02-UTCID06** | `A` | Khung hình thu được rỗng (`frame.size == 0` hoặc `None`) | Ném ra ngoại lệ `FrameCaptureException` | ✅ **PASS** |
-| **FRM02-UTCID07** | `B` | Độ phân giải khung hình nhỏ hơn mức tối thiểu (< 160x120) | Ném ra ngoại lệ `CameraConfigurationException` | ✅ **PASS** |
-
----
-
-### FRM03 – Kiểm thử thu thập mẫu khuôn mặt (`collect_face_samples`)
-
-Mô-đun kiểm tra chất lượng phát hiện khuôn mặt trên từng khung hình camera: đảm bảo duy nhất 1 khuôn mặt, kích thước đủ lớn và nằm trọn trong khung hình.
-
-| Mã Test Case | Loại | Điều Kiện Đầu Vào | Kết Quả Mong Đợi / Ngoại Lệ | Trạng Thái |
-|---|:---:|---|---|:---:|
-| **FRM03-UTCID01** | `N` | Khung hình hợp lệ, phát hiện chính xác 1 khuôn mặt chuẩn | Chấp nhận mẫu, trả về trạng thái `accepted` | ✅ **PASS** |
-| **FRM03-UTCID02** | `A` | Không phát hiện khuôn mặt nào trong khung hình | Ném ra ngoại lệ `FaceDetectionException` | ✅ **PASS** |
-| **FRM03-UTCID03** | `A` | Phát hiện từ 2 khuôn mặt trở lên trong cùng một khung hình | Ném ra ngoại lệ `MultipleFaceException` | ✅ **PASS** |
-| **FRM03-UTCID04** | `A` | Tọa độ Bounding box bị âm hoặc kích thước bằng 0 | Ném ra ngoại lệ `FaceDetectionException` | ✅ **PASS** |
-| **FRM03-UTCID05** | `A` | Kích thước khuôn mặt quá nhỏ (< 20x20 pixels) | Ném ra ngoại lệ `FaceQualityException` | ✅ **PASS** |
-| **FRM03-UTCID06** | `B` | Vùng khuôn mặt bị cắt góc, vượt ra ngoài biên ảnh | Ném ra ngoại lệ `FaceQualityException` | ✅ **PASS** |
-| **FRM03-UTCID07** | `N` | Đã thu thập đủ số lượng mẫu yêu cầu (`samples >= required`) | Trả về trạng thái `completed` | ✅ **PASS** |
-| **FRM03-UTCID08** | `B` | Khung hình truyền vào là `None` do camera bị ngắt giữa chừng | Ném ra ngoại lệ `FrameCaptureException` | ✅ **PASS** |
-| **FRM03-UTCID09** | `A` | Cấu hình số mẫu cần thu thập không hợp lệ (`required_samples <= 0`) | Ném ra ngoại lệ `ValidationError` | ✅ **PASS** |
+1. **Kiểm tra điều kiện nhân viên (`GET /api/v1/faces/pre-check`)**: Xác thực định dạng mã NV (`EMP-xxxx`), tồn tại trong CSDL, chưa bị xóa, trạng thái không bị khóa, và chưa đăng ký trước đó (trừ khi quản trị viên cho phép ghi đè `overwrite=true`).
+2. **Kiểm tra thiết bị Camera (`POST /api/v1/faces/verify-camera`)**: Kiểm tra quyền truy cập, trạng thái mở luồng và độ phân giải tối thiểu `640×480`.
+3. **Thu nạp 5 góc khuôn mặt thời gian thực**: MediaPipe FaceLandmarker hướng dẫn nhân viên lần lượt giữ ổn định 5 tư thế:
+   - `0°` Nhìn thẳng • `-15°` Nghiêng trái • `+15°` Nghiêng phải • `+10°` Ngửa nhẹ • `-10°` Cúi nhẹ.
+   - Chụp ảnh gốc không lật gương để đồng bộ hướng với luồng nhận diện thực tế. Không còn fallback sinh vector giả theo `employee_id`.
+4. **Trích xuất & Kiểm định trên Server (`POST /api/v1/faces/enroll`)**:
+   - Đảm bảo đúng **1 khuôn mặt** trên từng ảnh (`face_count == 1`).
+   - Bắt buộc vượt qua **kiểm tra chống giả mạo (PAD)** và **chất lượng ảnh** ở góc chính diện.
+   - Kiểm tra **tính nhất quán trong phiên**: các góc nghiêng phải khớp cùng một người với ảnh chính diện (`≥ 0.40` SFace / `≥ 0.45` ArcFace).
+   - Tính **centroid L2-normalized** và lưu danh sách toàn bộ vector từng góc.
+5. **Chống trùng lặp danh tính giữa các tài khoản**: Đối chiếu cả centroid và toàn bộ pose mới với tất cả tài khoản `ACTIVE` khác (`SFace ≥ 0.48`, `ArcFace ≥ 0.58`) → từ chối với `HTTP 409 Conflict` nếu phát hiện trùng mặt.
+6. **Lưu trữ độc lập kèm HMAC & Audit**: Ràng buộc chặt `user_id` + `employee_id`, ký `integrity_hash`, kích hoạt trạng thái `ACTIVE`, ghi `AuditLog` (`FACE_ENROLL` / `FACE_DELETE`) mà **không ghi log vector sinh trắc học thô**.
 
 ---
 
-### FRM04 – Kiểm thử tiền xử lý hình ảnh khuôn mặt (`preprocess_face`)
+## 6. Cơ sở dữ liệu & Tính toàn vẹn dữ liệu
 
-Mô-đun sử dụng OpenCV để chuẩn hóa khuôn mặt: cắt crop vùng quan tâm (ROI), khử kênh alpha nếu có, thay đổi kích thước về 112x112 và chuẩn hóa cường độ điểm ảnh về khoảng `[0.0, 1.0]`.
+Hệ thống sử dụng **PostgreSQL** (`database/schema.sql` và `database/migrations/001..008`) với các bảng cốt lõi:
 
-| Mã Test Case | Loại | Điều Kiện Đầu Vào | Kết Quả Mong Đợi / Ngoại Lệ | Trạng Thái |
-|---|:---:|---|---|:---:|
-| **FRM04-UTCID01** | `N` | Ảnh khuôn mặt 3 kênh màu BGR chuẩn | Trả về ndarray kích thước (112, 112, 3), max <= 1.0 | ✅ **PASS** |
-| **FRM04-UTCID02** | `A` | Ảnh truyền vào là `None` | Ném ra ngoại lệ `PreprocessException` | ✅ **PASS** |
-| **FRM04-UTCID03** | `A` | Định dạng kênh màu không hợp lệ (mảng 1-D) | Ném ra ngoại lệ `PreprocessException` | ✅ **PASS** |
-| **FRM04-UTCID04** | `A` | Vùng ảnh khuôn mặt rỗng (`size == 0`) | Ném ra ngoại lệ `PreprocessException` | ✅ **PASS** |
-| **FRM04-UTCID05** | `A` | Kích thước target không hợp lệ (chiều dài/rộng <= 0) | Ném ra ngoại lệ `PreprocessException` | ✅ **PASS** |
-| **FRM04-UTCID06** | `B` | Ma trận điểm ảnh chứa giá trị lỗi (`NaN` hoặc `Inf`) | Ném ra ngoại lệ `PreprocessException` | ✅ **PASS** |
-| **FRM04-UTCID07** | `B` | Ảnh ở kích thước biên nhỏ nhất được hỗ trợ (20x20 pixels) | Tiền xử lý thành công về kích thước chuẩn | ✅ **PASS** |
+| Bảng | Vai trò |
+| :--- | :--- |
+| `users`, `roles`, `user_roles` | Tài khoản nhân sự, RBAC, soft-delete (`is_deleted`), trạng thái (`ACTIVE`, `WAITING`, `LOCKED`, `INACTIVE`, `BLOCKED`) |
+| `face_profiles` | Lưu trữ độc lập 1:1 theo `user_id` (`UNIQUE`, `FK → users.id ON DELETE CASCADE`) và `employee_id` (`UNIQUE`) |
+| `sites`, `zones`, `doors`, `cameras` | Phân cấp tòa nhà/khu vực an ninh, cấu hình cửa (relay pin, controller IP, MQTT topic, `unlock_duration`), camera RTSP |
+| `access_rules` | Phân quyền truy cập cửa theo cá nhân/phòng ban, khung giờ (`start_time–end_time`), ngày trong tuần (`allowed_days`) |
+| `access_logs` | Lịch sử xác thực chi tiết (`result`, `confidence`, `cosine_score`, `face_distance`, `liveness_passed`, `liveness_score`, `latency_ms`, `relay_status`, `notes`) |
+| `alerts`, `alert_timelines`, `escalation_policies` | Quản lý sự cố an ninh theo SLA (`P1–P4`), gộp sự kiện trùng, leo thang L1/L2, ảnh bằng chứng (`snapshot_url`) |
+| `departments`, `attendance_adjustments` | Quản lý phòng ban & điều chỉnh chấm công HR (nghỉ phép, WFH, bổ sung công) |
+| `system_settings`, `notifications`, `audit_logs` | Cấu hình động, thông báo in-app và nhật ký kiểm toán toàn hệ thống |
 
----
+### Cấu trúc lưu trữ Embedding v3 trong `face_profiles.face_encoding_json`
 
-### FRM05 – Kiểm thử trích xuất vector đặc trưng 128D (`generate_face_encoding`)
-
-Mô-đun nạp ảnh đã qua tiền xử lý vào mô hình dlib ResNet-34 để trích xuất vector đặc trưng 128 chiều đại diện cho đặc điểm sinh trắc học của khuôn mặt.
-
-| Mã Test Case | Loại | Điều Kiện Đầu Vào | Kết Quả Mong Đợi / Ngoại Lệ | Trạng Thái |
-|---|:---:|---|---|:---:|
-| **FRM05-UTCID01** | `N` | Ảnh mặt tiền xử lý chuẩn, AI Model sẵn sàng | Trả về danh sách 128 số thực `List[float]` | ✅ **PASS** |
-| **FRM05-UTCID02** | `A` | Dữ liệu ma trận điểm ảnh bị hỏng chứa giá trị `NaN` | Ném ra ngoại lệ `EncodingException` | ✅ **PASS** |
-| **FRM05-UTCID03** | `A` | Mảng dữ liệu ảnh rỗng | Ném ra ngoại lệ `EncodingException` | ✅ **PASS** |
-| **FRM05-UTCID04** | `B` | Mô hình AI chưa được nạp (`model = None`) | Ném ra ngoại lệ `EncodingException` | ✅ **PASS** |
-| **FRM05-UTCID05** | `B` | Ảnh khuôn mặt ở kích thước biên tối thiểu | Trích xuất thành công vector 128 chiều | ✅ **PASS** |
-| **FRM05-UTCID06** | `A` | Mô hình AI gặp sự cố nội bộ trả về `None` | Ném ra ngoại lệ `EncodingException` | ✅ **PASS** |
-| **FRM05-UTCID07** | `A` | Dữ liệu ảnh đầu vào là `None` | Ném ra ngoại lệ `EncodingException` | ✅ **PASS** |
-
----
-
-### FRM06 – Kiểm thử so khớp và phát hiện trùng lặp (`check_duplicate_face`)
-
-Mô-đun tính toán độ tương đồng Cosine Similarity giữa vector khuôn mặt mới với tất cả vector đã có trong CSDL để phát hiện trùng lặp với ngưỡng `THRESHOLD = 0.60`.
-
-| Mã Test Case | Loại | Điều Kiện Đầu Vào | Kết Quả Mong Đợi / Ngoại Lệ | Trạng Thái |
-|---|:---:|---|---|:---:|
-| **FRM06-UTCID01** | `N` | Vector mới khác biệt với toàn bộ dữ liệu có sẵn | Trả về `False` (Không trùng lặp) | ✅ **PASS** |
-| **FRM06-UTCID02** | `B` | Độ tương đồng đạt hoặc vượt ngưỡng (`similarity >= 0.60`) | Ném ra ngoại lệ `DuplicateFaceException` | ✅ **PASS** |
-| **FRM06-UTCID03** | `N` | CSDL chưa có bất kỳ khuôn mặt nào | Trả về `False` (An toàn cho phép đăng ký) | ✅ **PASS** |
-| **FRM06-UTCID04** | `B` | Độ tương đồng trùng khớp tuyệt đối tại biên (`similarity = 1.0`) | Ném ra ngoại lệ `DuplicateFaceException` | ✅ **PASS** |
-| **FRM06-UTCID05** | `B` | Vector lưu trong CSDL bị lỗi cấu trúc (chuỗi sai, NaN) | Ném ra ngoại lệ `DataIntegrityException` | ✅ **PASS** |
-| **FRM06-UTCID06** | `A` | Vector mới cần kiểm tra là `None` | Ném ra ngoại lệ `ValidationError` | ✅ **PASS** |
-| **FRM06-UTCID07** | `A` | Cấu hình ngưỡng Threshold âm (`threshold < 0`) | Ném ra ngoại lệ `ValidationError` | ✅ **PASS** |
-
----
-
-### FRM07 – Kiểm thử lưu trữ dữ liệu vào CSDL (`save_face_registration`)
-
-Mô-đun kiểm tra việc ghi nhận hồ sơ khuôn mặt, vector 128D và metadata vào hệ thống lưu trữ PostgreSQL, bảo đảm tính toàn vẹn ACID.
-
-| Mã Test Case | Loại | Điều Kiện Đầu Vào | Kết Quả Mong Đợi / Ngoại Lệ | Trạng Thái |
-|---|:---:|---|---|:---:|
-| **FRM07-UTCID01** | `N` | Thông tin đầy đủ, hợp lệ, CSDL sẵn sàng | Lưu thành công, trả về `True` | ✅ **PASS** |
-| **FRM07-UTCID02** | `A` | Thiếu trường `employee_id` | Ném ra ngoại lệ `ValidationError` | ✅ **PASS** |
-| **FRM07-UTCID03** | `A` | Thiếu trường vector `encoding` | Ném ra ngoại lệ `ValidationError` | ✅ **PASS** |
-| **FRM07-UTCID04** | `B` | Vi phạm ràng buộc duy nhất (Unique Constraint) trong CSDL | Ném ra ngoại lệ `DatabaseConstraintException` | ✅ **PASS** |
-| **FRM07-UTCID05** | `B` | Mất kết nối đến máy chủ CSDL PostgreSQL | Ném ra ngoại lệ `DatabaseException` | ✅ **PASS** |
-| **FRM07-UTCID06** | `B` | Lỗi rollback giao dịch (Transaction Commit Failure) | Ném ra ngoại lệ `TransactionException` | ✅ **PASS** |
-| **FRM07-UTCID07** | `A` | Metadata thiếu các trường bắt buộc (`registered_at`, `status`) | Ném ra ngoại lệ `ValidationError` | ✅ **PASS** |
-| **FRM07-UTCID08** | `N` | Metadata cung cấp dưới dạng `dict` chuẩn | Chuyển đổi và lưu thành công | ✅ **PASS** |
-
----
-
-### FRM08 – Kiểm thử luồng tích hợp hoàn tất đăng ký (`complete_face_registration`)
-
-Mô-đun điều phối (Orchestrator) toàn bộ tiến trình từ xác thực ngữ cảnh, kiểm tra mẫu ảnh, sinh vector, kiểm tra trùng lặp và lưu trữ.
-
-| Mã Test Case | Loại | Điều Kiện Đầu Vào | Kết Quả Mong Đợi / Ngoại Lệ | Trạng Thái |
-|---|:---:|---|---|:---:|
-| **FRM08-UTCID01** | `N` | Toàn bộ tiến trình thực hiện thành công | Trả về `RegistrationResponse` với `success = True` | ✅ **PASS** |
-| **FRM08-UTCID02** | `A` | Danh sách mẫu khuôn mặt rỗng hoặc không đầy đủ | Ném ra ngoại lệ `RegistrationException` | ✅ **PASS** |
-| **FRM08-UTCID03** | `B` | Vector đặc trưng chưa được tạo ra (`encoding = None`) | Ném ra ngoại lệ `RegistrationException` | ✅ **PASS** |
-| **FRM08-UTCID04** | `B` | Phát hiện khuôn mặt đã tồn tại trong CSDL | Ném ra ngoại lệ `DuplicateFaceException` | ✅ **PASS** |
-| **FRM08-UTCID05** | `B` | Lưu trữ vào CSDL thất bại | Ném ra ngoại lệ `RegistrationException` | ✅ **PASS** |
-| **FRM08-UTCID06** | `A` | Người dùng chủ động hủy tiến trình đăng ký (`cancelled = True`) | Ném ra ngoại lệ `CancellationException` | ✅ **PASS** |
-| **FRM08-UTCID07** | `N` | Dữ liệu phản hồi đảm bảo đủ `employee_id`, `status`, `registered_at` | Khớp cấu trúc schema `RegistrationResponse` | ✅ **PASS** |
-| **FRM08-UTCID08** | `A` | Đối tượng `RegistrationContext` truyền vào là `None` | Ném ra ngoại lệ `ValidationError` | ✅ **PASS** |
-
----
-
-## 4. Kiểm Thử Tích Hợp & Kiểm Thử Hệ Thống (Integration & E2E Testing)
-
-### 4.1 Kiểm Thử Luồng Xác Thực Ra Vào (`/api/v1/recognition/verify`)
-
-Endpoint cốt lõi [`backend/app/api/v1/recognition.py`](backend/app/api/v1/recognition.py) chịu trách nhiệm kiểm thử toàn bộ nghiệp vụ kiểm soát cửa:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor NhânViên as Người Dùng / Camera
-    participant API as FastAPI Backend (:8080)
-    participant DB as PostgreSQL Database
-    participant Relay as Chốt Điện Tử (Door Relay)
-    participant Alert as Hệ Thống Cảnh Báo
-
-    NhânViên->>API: POST /api/v1/recognition/verify (Mã NV/Khuôn mặt, Cửa, Camera)
-    API->>DB: Truy vấn nhân viên & Vector đặc trưng (face_profiles)
-    
-    alt Trường hợp 1: Nhận diện thành công & Có quyền (GRANTED)
-        API->>Relay: Kích hoạt tín hiệu mở khóa cửa (door_unlocked = True)
-        API->>DB: Ghi nhận AccessLog (result: GRANTED, confidence: 96.5%)
-        API-->>NhânViên: Phản hồi GRANTED kèm tên, phòng ban
-    else Trường hợp 2: Sai quyền / Tài khoản bị khóa (DENIED)
-        API->>DB: Ghi nhận AccessLog (result: DENIED, confidence: 94.0%)
-        API-->>NhânViên: Phản hồi DENIED (Cửa vẫn đóng)
-    else Trường hợp 3: Người lạ / Không nhận diện được (UNKNOWN)
-        API->>DB: Ghi nhận AccessLog (result: UNKNOWN, confidence: 41.2%)
-        API->>Alert: Tạo cảnh báo an ninh bảo mật cấp độ HIGH
-        API-->>NhânViên: Từ chối truy cập & Bật còi cảnh báo
-    end
+```json
+{
+  "version": 3,
+  "algo": "sface_128d",
+  "dim": 128,
+  "normalized": true,
+  "owner_user_id": "uuid-user",
+  "owner_employee_id": "EMP-2045",
+  "poses_count": 5,
+  "primary": [0.0412, -0.0891, "..."],
+  "poses": [[0.0412, "..."], ["..."]],
+  "integrity_hash": "<HMAC-SHA256 hex digest>"
+}
 ```
 
-### 4.2 Kiểm Thử Trực Quan Thời Gian Thực Trên Web & Webcam
+- Trước khi sử dụng bất kỳ hồ sơ nào để đối chiếu, `FaceProfile.verify_integrity()` kiểm tra số chiều, tính hữu hạn, chuẩn L2 (`0.95 ≤ ||v||₂ ≤ 1.05`), chủ sở hữu (`owner_user_id` & `owner_employee_id`) và chữ ký `integrity_hash`.
 
-Hệ thống cung cấp giao diện kiểm thử trực quan tại [`frontend/src/app/recognition/page.tsx`](frontend/src/app/recognition/page.tsx):
-- **Live Webcam Mode:** Tích hợp trực tiếp WebRTC Camera của trình duyệt để kiểm thử phát hiện khuôn mặt thời gian thực.
-- **Bounding Box & Confidence Overlay:** Vẽ khung nhận diện màu xanh lục neon `#00D4AA`, hiển thị tức thời tỷ lệ nhận diện (Confidence %).
-- **Simulation Control:** Cho phép kiểm thử viên tùy biến nhanh giữa các kịch bản:
-  - *Nhân viên hợp lệ (Nguyễn Văn A - IT)* $\rightarrow$ Mô phỏng mở cửa phòng Server.
-  - *Nhân viên không có quyền (Trần Thị B)* $\rightarrow$ Báo đỏ từ chối truy cập.
-  - *Người lạ (Unknown Face)* $\rightarrow$ Kích hoạt cảnh báo an ninh trên toàn hệ thống.
-- **Modal Cấu Hình Kiểm Thử Thuật Toán:**
-  - Chọn thuật toán phát hiện mặt: `OpenCV HOG + 68 Landmarks` / `CNN MMOD` / `MediaPipe Face Mesh`.
-  - Chọn mô hình trích xuất: `dlib ResNet-34 512D/128D` (Độ chính xác 99.38%) / `FaceNet 128D`.
-  - Điều chỉnh ngưỡng nhận diện: `Threshold` từ `0.1` đến `1.0` (mặc định `0.60`).
-  - Bật/tắt kiểm tra liveness chống giả mạo ảnh tĩnh.
+---
 
-### 4.3 Kiểm Thử Đồng Thời Các API Endpoints Cốt Lõi
+## 7. Các tính năng quản trị doanh nghiệp
 
-Script kiểm thử tích hợp tự động [`scripts/test_all_endpoints.py`](scripts/test_all_endpoints.py) kiểm tra độ sẵn sàng và tính tương thích của 11 API endpoints chính với cơ sở dữ liệu PostgreSQL thực tế:
+- **Nhận diện thời gian thực (`/recognition`)**: Giám sát webcam/IP camera, khung bao động theo trạng thái (`AUTHORIZED`, `UNKNOWN`, `LOW_CONFIDENCE`, `SPOOF_DETECTED`, `INACTIVE_USER`, `ACCESS_DENIED`), điều khiển mở/khóa khẩn cấp, cảnh báo âm thanh Web Audio đa kênh.
+- **Quản lý cửa & Mô phỏng cảm biến (`/doors`)**: Điều khiển khóa/mở từ xa, mô phỏng cảm biến tiếp điểm (`OPEN`, `CLOSE`, `HELD`, `FORCE`, `RESET_ALARM`), kích hoạt sơ tán (`EMERGENCY_EVACUATE`) & phong tỏa (`EMERGENCY_LOCKDOWN`).
+- **Giám sát Camera RTSP (`/cameras`)**: Kiểm tra kết nối TCP/RTSP, khởi chạy luồng nhận diện nền server-side 24/7 (`rtsp_worker.py`) và Watchdog phát hiện camera mất tín hiệu.
+- **Trung tâm sự cố SLA (`/alerts`)**: Tự động phân loại mức ưu tiên `P1–P4`, gộp sự kiện lặp, tự động nâng cấp `P3 → P2`, biên bản xử lý bắt buộc cho `P1/P2`, gửi cảnh báo qua WebSocket / In-App / Telegram / Webhook.
+- **Báo cáo & Chấm công HR (`/reports`, `/my-attendance`)**: Phân tích lưu lượng ra vào theo Site/Zone/Cửa/Phòng ban, chấm điểm tư thế an ninh (`Security Posture Score`), bảng chấm công theo ngày/kỳ/ma trận tháng và xuất CSV an toàn chống CSV Formula Injection.
 
-```bash
-python scripts/test_all_endpoints.py
-```
+---
 
-**Kết quả kiểm thử thực tế:**
-```
-=== TESTING REAL FASTAPI & POSTGRESQL ENDPOINTS ===
-[PASS] /health                                    (HTTP 200) -> Keys: ['status', 'service']
-[PASS] /api/v1/dashboard/stats                    (HTTP 200) -> Keys: ['total_access_today', 'granted_count', 'denied_count']
-[PASS] /api/v1/recognition/logs                   (HTTP 200) -> Length: 10
-[PASS] /api/v1/users                              (HTTP 200) -> Length: 10
-[PASS] /api/v1/access-logs?limit=2                (HTTP 200) -> Length: 2
-[PASS] /api/v1/cameras                            (HTTP 200) -> Length: 5
-[PASS] /api/v1/doors                              (HTTP 200) -> Length: 5
-[PASS] /api/v1/reports/summary?range_type=today   (HTTP 200) -> Keys: ['summary', 'hourly_traffic', 'door_breakdown']
-[PASS] /api/v1/alerts                             (HTTP 200) -> Length: 6
-[PASS] /api/v1/alerts/unresolved-count            (HTTP 200) -> Keys: ['unresolved_count']
-[PASS] /api/v1/settings                           (HTTP 200) -> Keys: ['face_threshold', 'auto_unlock_seconds']
+## 8. Cấu trúc thư mục dự án
 
-OVERALL STATUS: ALL ENDPOINTS OPERATIONAL WITH REAL DB DATA!
+```text
+FACEGATE_AI/
+├── ai-service/                        # AI Microservice (FastAPI :8001)
+│   ├── app/
+│   │   ├── api/                       # health.py, detection.py, embedding.py, recognition.py
+│   │   ├── core/                      # config.py, image_utils.py, logging.py
+│   │   └── services/
+│   │       ├── face_service.py        # InsightFace ArcFace 512D + OpenCV YuNet/SFace 128D
+│   │       └── liveness_service.py    # Fail-Closed Multi-Signal Passive/Temporal PAD + MiniFASNet
+│   └── models/opencv_face/            # face_detection_yunet_2023mar.onnx, face_recognition_sface_2021dec.onnx
+│
+├── backend/                           # Backend Core API (FastAPI :8000)
+│   ├── app/
+│   │   ├── api/v1/                    # auth, users, faces, recognition, doors, cameras,
+│   │   │                              # access_logs, access_rules, alerts, reports,
+│   │   │                              # departments, dashboard, roles, sites, settings, audit, ...
+│   │   ├── core/                      # config.py, security.py, utils.py, exceptions.py
+│   │   ├── database/                  # session.py, init_db.py, seed.py
+│   │   ├── integrations/
+│   │   │   ├── ai_service_client.py   # Pooled async client tới AI Service (:8001)
+│   │   │   ├── local_face_engine.py   # Fail-safe local OpenCV YuNet+SFace+PAD fallback
+│   │   │   └── device_service_client.py
+│   │   ├── models/                    # SQLAlchemy ORM (face.py với HMAC v3, user.py, ...)
+│   │   ├── repositories/              # face_repository.py, postgres_face_repository.py
+│   │   ├── services/                  # alert_engine, alert_watchdog, virtual_door_service,
+│   │   │                              # rtsp_worker, hr_attendance_service, security_risk_service, ...
+│   │   └── websocket/                 # manager.py (Redis Pub/Sub + local broadcast)
+│   └── tests/unit/                    # Bộ kiểm thử đơn vị & bảo mật sinh trắc học (38+ test cases)
+│
+├── device-service/                    # Hardware Relay & Sensor Gateway (FastAPI :8002)
+│   └── app/
+│       ├── main.py                    # /doors/{id}/unlock, /lock, /emergency/*, /sensors/event
+│       └── services/relay_driver.py   # SIMULATION / HTTP_RELAY / MQTT
+│
+├── frontend/                          # Web Dashboard (Next.js 16.3 + React 19 :3000)
+│   ├── public/models/                 # face_landmarker.task (MediaPipe 478D)
+│   ├── public/wasm/                   # MediaPipe Vision WASM runtime
+│   └── src/
+│       ├── app/                       # login, dashboard, recognition, face-registration,
+│       │                              # users, users/enroll, doors, cameras, departments,
+│       │                              # access-logs, alerts, reports, my-attendance, settings
+│       ├── components/                # CreateUserFlowModal, Sidebar, TopBar, AuthGuard, ...
+│       └── lib/                       # recognitionPipeline.ts, headPoseService.ts, api.ts, auth.ts, soundEngine.ts
+│
+├── database/                          # schema.sql, migrations/001..008, seeds/
+├── infrastructure/                    # postgres init, prometheus.yml
+├── scripts/                           # setup_postgres_db.py, verify_db.py, upgrade_face_profiles.py
+├── docker-compose.yml                 # Docker stack
+└── start_system.bat                   # Script khởi chạy nhanh 4 dịch vụ trên Windows
 ```
 
 ---
 
-## 5. Đánh Giá Hiệu Năng & Độ Chính Xác (Metrics & Benchmarks)
+## 9. Hướng dẫn cài đặt & Khởi chạy
 
-### 5.1 Các Chỉ Số Đo Lường Kiểm Thử
+### 9.1 Yêu cầu môi trường
 
-| Chỉ Số | Giá Trị Đo Được | Tiêu Chuẩn Công Nghiệp | Nhận Xét Đánh Giá |
-|---|:---:|:---:|---|
-| **FAR (False Acceptance Rate)** | **< 0.08%** | < 0.1% | Tỷ lệ nhận diện nhầm người lạ cực thấp ở ngưỡng threshold 0.60 |
-| **FRR (False Rejection Rate)** | **1.15%** | < 2.0% | Tỷ lệ từ chối nhầm nhân viên hợp lệ ở mức rất an toàn |
-| **Accuracy (Độ chính xác)** | **99.38%** | > 99.0% | Đạt chuẩn benchmark quốc tế LFW (Labeled Faces in the Wild) |
-| **Detection Time (OpenCV)** | **32 - 45 ms** | < 60 ms | Xử lý khung hình 720p/1080p mượt mà trên CPU |
-| **Encoding Time (dlib)** | **78 - 95 ms** | < 120 ms | Trích xuất 128 chiều tối ưu |
-| **Database Match (pgvector)** | **4 - 8 ms** | < 20 ms | Tìm kiếm vector cosine khoảng cách cực nhanh |
-| **Tổng độ trễ End-to-End** | **~145 ms** | < 200 ms | **Đạt chuẩn kiểm soát cửa thời gian thực (Real-time Access)** |
+| Thành phần | Tối thiểu | Khuyến nghị |
+| :--- | :--- | :--- |
+| **Hệ điều hành** | Windows 10/11, Ubuntu 20.04+ | Windows 11 / Ubuntu 22.04 |
+| **Python** | 3.10+ | 3.12 – 3.14 |
+| **Node.js** | 18+ | 20 LTS |
+| **PostgreSQL** | 14+ | 16 – 18 |
+| **RAM / CPU** | 8 GB / 4 cores | 16 GB / 8 cores |
 
-### 5.2 Ma Trận Nhầm Lẫn (Confusion Matrix)
-
-Dựa trên tập kiểm thử 500 lần xác thực mẫu:
-
-| Thực Tế \ Dự Đoán | Dự Đoán HỢP LỆ (Granted) | Dự Đoán TỪ CHỐI (Denied / Unknown) |
-|---|:---:|:---:|
-| **Thực sự HỢP LỆ (Positive)** | **TP = 346** (Đúng người, đúng quyền) | **FN = 4** (Từ chối sai do góc quá xiên) |
-| **Thực sự KHÔNG HỢP LỆ (Negative)** | **FP = 0** (Không có trường hợp xâm nhập lọt) | **TN = 150** (Chặn đứng người lạ & thẻ khóa) |
-
----
-
-## 6. Hướng Dẫn Cài Đặt & Chạy Kiểm Thử
-
-### 6.1 Chuẩn Bị Môi Trường
-
-- **Hệ điều hành:** Windows 10/11, Ubuntu 22.04 LTS hoặc macOS.
-- **Python:** Phiên bản ≥ 3.11.
-- **Node.js:** Phiên bản ≥ 20.x và npm ≥ 10.x.
-- **Docker & Docker Compose:** Dùng để chạy PostgreSQL 16 và Redis (hoặc dùng PostgreSQL cài trực tiếp).
-
-### 6.2 Chạy Bộ Kiểm Thử Tự Động 60/60 Test Cases
-
-Kiểm thử viên có thể chạy ngay toàn bộ 60 test cases bằng kịch bản kiểm thử độc lập mà không cần cấu hình phức tạp:
+### 9.2 Cài đặt lần đầu (Windows PowerShell)
 
 ```powershell
-# Chạy với Python có sẵn trong môi trường ảo
-ai-service\.venv\Scripts\python scripts\run_unit_tests.py
+# 1. Cài đặt Backend
+cd backend
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt
+cd ..
 
-# Hoặc kích hoạt môi trường và chạy
-.\ai-service\.venv\Scripts\Activate.ps1
-python scripts\run_unit_tests.py
+# 2. Cài đặt AI Service
+cd ai-service
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt
+cd ..
+
+# 3. Cài đặt Frontend
+cd frontend
+npm install
+cd ..
 ```
 
-> [!TIP]
-> Nếu đã cài đặt thư viện `pytest`, có thể thực thi bộ kiểm thử chuẩn hóa:
-> ```bash
-> pytest backend/tests/unit/test_face_registration.py -v
-> ```
+### 9.3 Cấu hình biến môi trường
 
-### 6.3 Chạy Kiểm Thử Endpoints Với CSDL Thật
-
-1. **Khởi chạy CSDL PostgreSQL & Redis (Docker):**
-   ```bash
-   docker compose -f docker-compose.dev.yml up postgres redis -d
+1. Tạo `backend/.env` (tham khảo `backend/.env.example`):
+   ```env
+   DEBUG=True
+   SECRET_KEY=thay-doi-secret-key-bao-mat
+   INTERNAL_SERVICE_KEY=facegate-internal-secret-key
+   DATABASE_URL=postgresql://postgres:YOUR_PASSWORD@localhost:5432/facegate_ai
+   REDIS_URL=redis://localhost:6379
+   AI_SERVICE_URL=http://localhost:8001
+   DEVICE_SERVICE_URL=http://localhost:8002
+   ALLOWED_ORIGINS=["http://localhost:3000", "http://127.0.0.1:3000"]
    ```
-2. **Khởi động Backend FastAPI:**
+2. Tạo `frontend/.env.local` (tham khảo `frontend/.env.example`):
+   ```env
+   NEXT_PUBLIC_API_URL=http://localhost:8000
+   NEXT_PUBLIC_WS_URL=ws://localhost:8000
+   NEXT_PUBLIC_AI_URL=http://localhost:8001
+   ```
+3. Khởi tạo bảng & dữ liệu mẫu PostgreSQL:
    ```powershell
-   cd backend
-   .\.venv\Scripts\Activate.ps1
-   uvicorn app.main:app --reload --port 8080
-   ```
-3. **Chạy script kiểm thử endpoints:**
-   ```bash
-   python scripts/test_all_endpoints.py
+   .\backend\.venv\Scripts\python.exe backend/app/database/init_db.py
+   .\backend\.venv\Scripts\python.exe backend/app/database/seed.py
    ```
 
-### 6.4 Khởi Động Hệ Thống Đầy Đủ Để Kiểm Thử GUI
+### 9.4 Khởi chạy hệ thống
 
-1. **Chạy Frontend Next.js:**
-   ```bash
-   cd frontend
-   npm install
-   npm run dev
-   ```
-2. **Mở trình duyệt truy cập:**
-   - **Giao diện Giám Sát & Dashboard:** [http://localhost:3000/dashboard](http://localhost:3000/dashboard)
-   - **Giao diện Kiểm Thử Nhận Diện (Live Webcam):** [http://localhost:3000/recognition](http://localhost:3000/recognition)
-   - **Quản lý Nhật Ký Ra Vào (Access Logs):** [http://localhost:3000/access-logs](http://localhost:3000/access-logs)
-   - **Quản lý Cảnh Báo An Ninh (Alerts):** [http://localhost:3000/alerts](http://localhost:3000/alerts)
-   - **Tài liệu API Swagger (FastAPI):** [http://localhost:8080/docs](http://localhost:8080/docs)
+**Cách 1 — Chạy nhanh toàn bộ 4 dịch vụ trên Windows:**
+```powershell
+.\start_system.bat
+```
+
+**Cách 2 — Chạy thủ công trên 4 cửa sổ terminal:**
+```powershell
+# Terminal 1 — Backend API (:8000)
+cd backend
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+# Terminal 2 — AI Service (:8001)
+cd ai-service
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8001 --reload
+
+# Terminal 3 — Device Service (:8002)
+cd device-service
+..\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8002 --reload
+
+# Terminal 4 — Frontend (:3000)
+cd frontend
+npm run dev
+```
+
+### 9.5 Tài khoản đăng nhập mặc định (sau khi seed)
+
+| Vai trò | Tài khoản (Email / Mã NV) | Mật khẩu |
+| :--- | :--- | :--- |
+| **Quản trị viên (ADMIN)** | `admin@facegate.ai` / `EMP-0001` | `Admin@123` |
+| **An ninh (SECURITY)** | `security@facegate.ai` / `SEC-0001` | `Password@123` |
+| **Nhân viên (STAFF)** | `an.nguyen@aiaccess.corp` / `EMP-2045` | `Password@123` |
 
 ---
 
-## 7. Cấu Trúc Thư Mục Dự Án
+## 10. Danh sách API Endpoints chính
 
+### 10.1 Backend API (`http://localhost:8000`)
+
+| Nhóm | Method | Endpoint | Mô tả |
+| :--- | :---: | :--- | :--- |
+| **Hệ thống** | `GET` | `/health`, `/metrics` | Kiểm tra sức khỏe & chỉ số Prometheus |
+| **Xác thực** | `POST` | `/api/v1/auth/login`, `/logout` | Đăng nhập JWT (HttpOnly Cookie + Bearer), thu hồi JTI |
+| **Nhân sự** | `GET/POST/PUT/DELETE` | `/api/v1/users` | CRUD nhân sự, phân quyền cửa, khóa/mở tài khoản |
+| **Sinh trắc học** | `GET` | `/api/v1/faces/pre-check` | Kiểm tra điều kiện nhân viên trước khi đăng ký |
+| | `POST` | `/api/v1/faces/verify-camera` | Kiểm tra độ phân giải & phần cứng camera |
+| | `POST` | `/api/v1/faces/enroll` | Đăng ký/cập nhật khuôn mặt đa góc (PAD + Duplicate check + HMAC) |
+| | `POST` | `/api/v1/faces/upgrade-embeddings` | Nâng cấp hồ sơ cũ sang Deep CNN L2 |
+| | `DELETE` | `/api/v1/faces/{employee_id}` | Xóa hồ sơ sinh trắc học (kèm AuditLog) |
+| **Nhận diện** | `POST` | `/api/v1/recognition/verify` | **Luồng xác thực 10 bước & quyết định mở cửa** |
+| | `GET` | `/api/v1/recognition/logs` | Luồng nhật ký nhận diện gần nhất |
+| **Cửa & Thiết bị** | `GET/POST/PUT/DELETE` | `/api/v1/doors`, `/{id}/unlock`, `/{id}/lock` | Quản lý & điều khiển đóng/mở cửa, mô phỏng cảm biến, khẩn cấp |
+| **Camera** | `GET/POST` | `/api/v1/cameras`, `/{id}/test`, `/streams/*` | Quản lý camera IP/RTSP & luồng nhận diện nền |
+| **Lịch sử & Cảnh báo** | `GET/PUT` | `/api/v1/access-logs`, `/api/v1/alerts` | Truy vấn/xuất CSV lịch sử, tiếp nhận & xử lý sự cố SLA |
+| **Báo cáo & Quản trị** | `GET` | `/api/v1/reports/*`, `/api/v1/sites/*`, `/api/v1/settings` | Báo cáo tổng hợp, chấm công HR, rủi ro an ninh, đa địa điểm |
+| **Realtime** | `WS` | `/ws/events` | Luồng sự kiện nhận diện, trạng thái cửa và cảnh báo |
+
+### 10.2 AI Service API (`http://localhost:8001` — yêu cầu `X-Internal-Service-Key`)
+
+| Method | Endpoint | Mô tả |
+| :---: | :--- | :--- |
+| `GET` | `/health` | Trạng thái mô hình (`sface_128d` / `arcface_512d`, liveness mode) |
+| `POST` | `/detection/detect` | Phát hiện khuôn mặt (`bbox`, 5 `kps`, `det_score`) |
+| `POST` | `/recognition/pipeline` | Pipeline đầy đủ: Detect → Quality → Passive/Temporal PAD → L2 Embedding |
+| `POST` | `/embedding/extract` | Trích xuất vector embedding chuẩn hóa L2 kèm kiểm tra liveness |
+
+### 10.3 Ví dụ Request / Response (`POST /api/v1/recognition/verify`)
+
+**Request:**
+```json
+{
+  "camera_id": "cam-01",
+  "door_id": "door-main",
+  "image_base64": "data:image/jpeg;base64,/9j/4AAQ...",
+  "frames_base64": ["data:image/jpeg;base64,...", "data:image/jpeg;base64,..."],
+  "multi_frame_count": 2,
+  "face_count": 1
+}
 ```
-FACEGATE_AI/
-├── backend/                              # Dịch vụ Backend FastAPI & SUT Core
-│   ├── app/
-│   │   ├── api/v1/                       # REST API Endpoints
-│   │   │   ├── recognition.py            # API kiểm thử xác thực ra vào & cảnh báo
-│   │   │   ├── users.py, doors.py...     # API quản lý người dùng, cửa, camera
-│   │   ├── core/
-│   │   │   ├── exceptions.py             # 20 lớp ngoại lệ kiểm thử chuyên biệt
-│   │   │   ├── config.py                 # Ngưỡng nhận diện (THRESHOLD = 0.6)
-│   │   ├── models/                       # SQLAlchemy Database Models (pgvector)
-│   │   ├── schemas/                      # Pydantic Schemas cho FRM01 - FRM08
-│   │   └── services/
-│   │       └── face_registration_service.py # Mã nguồn SUT (FRM01 đến FRM08)
-│   └── tests/                            # Bộ kiểm thử Pytest
-│       └── unit/
-│           ├── conftest.py               # Fixtures & Mocks (Camera, AI, Repo)
-│           └── test_face_registration.py # Bộ 60 Unit Tests FRM01 - FRM08
-├── frontend/                             # Giao diện kiểm thử trực quan Next.js
-│   └── src/app/
-│       ├── recognition/page.tsx          # Trang kiểm thử Live Webcam & AI Settings
-│       ├── dashboard/page.tsx            # Bảng điều khiển KPI & Live Events
-│       ├── access-logs/page.tsx          # Kiểm tra nhật ký ra vào
-│       └── alerts/page.tsx               # Kiểm tra cảnh báo người lạ
-├── scripts/
-│   ├── run_unit_tests.py                 # Script chạy tự động 60/60 ca kiểm thử
-│   ├── test_all_endpoints.py             # Script kiểm thử tích hợp 11 REST APIs
-│   ├── setup_postgres_db.py              # Script khởi tạo cơ sở dữ liệu kiểm thử
-│   └── verify_db.py                      # Script thẩm định dữ liệu CSDL
-├── docs/                                 # Tài liệu kỹ thuật chi tiết
-│   ├── CODING_STANDARDS.md               # Quy chuẩn lập trình & mã nguồn
-│   └── FUNCTIONAL_WORKFLOW.md            # Đặc tả quy trình chức năng hệ thống
-├── docker-compose.dev.yml                # Docker Compose cho Database & Redis
-└── README.md                             # Tài liệu tổng quan Đồ án (File hiện tại)
+
+**Response (`AUTHORIZED`):**
+```json
+{
+  "status": "AUTHORIZED",
+  "result": "GRANTED",
+  "confidence": 96.4,
+  "similarity": 0.7842,
+  "face_distance": 0.6569,
+  "user_id": "uuid-user",
+  "user_name": "Nguyễn Văn An",
+  "employee_id": "EMP-2045",
+  "department": "Khối Kỹ thuật & R&D",
+  "door_id": "door-main",
+  "door_name": "Cửa chính Lobby",
+  "camera_id": "cam-01",
+  "camera_name": "Cửa chính - Cam 01",
+  "door_unlocked": true,
+  "auto_lock_seconds": 5,
+  "liveness_passed": true,
+  "liveness_score": 0.912,
+  "spoof_reasons": [],
+  "quality_score": 0.96,
+  "quality_issues": [],
+  "message": "Xác thực thành công! Cấp quyền mở cửa Cửa chính Lobby.",
+  "log_id": "uuid-log",
+  "timestamp": "11:25:10"
+}
 ```
 
 ---
 
-## 8. Kết Luận & Đóng Góp Của Đề Tài
+## 11. Kiểm thử tự động
 
-1. **Về mặt Lý thuyết & Phương pháp luận:**
-   - Vận dụng thành công các nguyên lý kiểm thử phần mềm quốc tế (ISTQB) vào lĩnh vực Trí tuệ nhân tạo và Thị giác máy tính.
-   - Xây dựng ma trận ca kiểm thử chuẩn xác với đầy đủ các ca Normal, Abnormal, Boundary phân tích sâu đến từng lớp ngoại lệ.
-2. **Về mặt Kỹ thuật & Thực tiễn:**
-   - Hiện thực hóa trọn vẹn thuật toán nhận diện khuôn mặt kết hợp giữa **OpenCV** (thu nhận, tiền xử lý, lọc nhiễu khung hình) và **Face_Recognition / dlib** (trích xuất vector đặc trưng 128D, tính toán khoảng cách vector).
-   - Tối ưu hóa thời gian trễ E2E xuống mức **~145ms**, hoàn toàn đáp ứng yêu cầu vận hành cửa tự động trong các tòa nhà, văn phòng và cơ quan an ninh.
-   - Bộ công cụ kiểm thử tự động (60 ca kiểm thử đơn vị + kiểm thử API endpoints + kiểm thử Webcam thời gian thực) mang lại độ tin cậy và khả năng kiểm chứng 100%.
+### Chạy toàn bộ kiểm thử Backend (38 test cases: Bảo mật sinh trắc học, PAD, RBAC, Alerts SLA, Hardware/RTSP, Governance, Reports)
+
+```powershell
+.\backend\.venv\Scripts\python.exe -m unittest `
+  backend/tests/unit/test_face_access_control_security_upgrade.py `
+  backend/tests/unit/test_biometric_accuracy_and_speed.py `
+  backend/tests/unit/test_phase1_alerts_and_realtime.py `
+  backend/tests/unit/test_phase2_alert_engine.py `
+  backend/tests/unit/test_phase3_hardware_rtsp_ai.py `
+  backend/tests/unit/test_phase4_enterprise_governance.py `
+  backend/tests/unit/test_reports_upgrade.py `
+  backend/tests/unit/test_security_auth_rbac_p0.py -v
+```
+
+### Kiểm tra kiểu TypeScript Frontend
+
+```powershell
+cd frontend
+npx tsc --noEmit
+```
+
+---
+
+## 12. Định hướng phát triển
+
+- Tích hợp trọng số CNN chống giả mạo chuyên sâu (**MiniFASNetV2 / Silent-Face-Anti-Spoofing**) và cảm biến chiều sâu IR/3D cho các khu vực an ninh cao (`VAULT` / `HIGH_SECURITY`).
+- Kích hoạt chỉ mục **pgvector HNSW** kết hợp suy luận **GPU (ONNX Runtime CUDA / TensorRT)** để mở rộng quy mô lên hàng chục nghìn nhân sự với độ trễ dưới `100ms`.
+- Triển khai Edge AI node (Jetson Orin / Raspberry Pi) đồng bộ hóa danh sách embedding đã ký HMAC và hỗ trợ xác thực ngoại tuyến khi mất mạng.
 
 ---
 
 <div align="center">
 
-**ĐỒ ÁN TỐT NGHIỆP / CHUYÊN ĐỀ TRÍ TUỆ NHÂN TẠO & KIỂM THỬ PHẦN MỀM**  
-*Sinh viên: Trương Văn Long — MSSV: 20233089*  
-*Bản quyền © 2026 FaceGate AI Project. Mọi quyền được bảo lưu.*
+**© 2025 – 2026 FaceGate AI — Trương Văn Long (20233089)**
+
+*Đồ án Chuyên ngành Công nghệ Phần mềm — Đại học Công nghệ Đông Á (EAUT)*
 
 </div>

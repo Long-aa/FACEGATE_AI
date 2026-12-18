@@ -185,11 +185,14 @@ class RTSPStreamManager:
                 camera_id=camera_id,
                 door_id=door_id,
                 face_vector=ai_res.get("embedding") or None,
+                vector_algo=ai_res.get("model") or None,
                 image_base64=img_b64,
                 liveness_passed=ai_res.get("liveness_passed"),
                 liveness_score=ai_res.get("liveness_score"),
+                quality_score=ai_res.get("quality_score"),
+                quality_issues=ai_res.get("quality_issues"),
                 face_count=ai_res.get("face_count", 1),
-                multi_frame_count=3,
+                multi_frame_count=2,
             )
             await verify_recognition(payload=payload, current_user=service_user, db=db)
         except Exception as exc:

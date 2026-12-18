@@ -117,18 +117,28 @@ class AIServiceClient:
         self,
         image_base64: str,
         check_liveness: bool = True,
-        min_det_score: float = 0.5,
+        min_det_score: float = 0.55,
         request_timeout: Optional[float] = None,
+        frames_base64: Optional[List[str]] = None,
+        motion_metrics: Optional[Dict[str, Any]] = None,
+        active_liveness_verified: Optional[bool] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Full recognition pipeline: face detection -> liveness -> deep embedding."""
+        """Full recognition pipeline: face detection -> quality -> 3-state PAD -> deep embedding."""
+        payload: Dict[str, Any] = {
+            "image_base64": image_base64,
+            "check_liveness": check_liveness,
+            "min_det_score": min_det_score,
+        }
+        if frames_base64:
+            payload["frames_base64"] = frames_base64[:10]
+        if motion_metrics:
+            payload["motion_metrics"] = motion_metrics
+        if active_liveness_verified is not None:
+            payload["active_liveness_verified"] = active_liveness_verified
         try:
             res = await self._get_client().post(
                 f"{self.base_url}/recognition/pipeline",
-                json={
-                    "image_base64": image_base64,
-                    "check_liveness": check_liveness,
-                    "min_det_score": min_det_score,
-                },
+                json=payload,
                 headers=self._headers(),
                 timeout=request_timeout or self.timeout,
             )

@@ -20,10 +20,12 @@ export type PipelineState =
   | "IDLE"
   | "CAMERA_READY"
   | "FACE_DETECTED"
+  | "LIVENESS_CHECK"
   | "RECOGNIZING"
   | "MATCHED"
   | "UNKNOWN"
-  | "LIVENESS_CHECK"
+  | "LOW_CONFIDENCE"
+  | "SPOOF_DETECTED"
   | "AUTHORIZED"
   | "DENIED"
   | "DOOR_OPENING"
@@ -35,6 +37,16 @@ export type PipelineState =
   | "CAMERA_ERROR"
   | "MULTIPLE_FACES";
 
+export type ActiveChallengeType = "TURN_LEFT" | "TURN_RIGHT" | "LOOK_UP" | "LOOK_DOWN" | "BLINK";
+
+const ACTIVE_CHALLENGE_PROMPTS: Record<ActiveChallengeType, string> = {
+  TURN_LEFT: "Vui lòng quay nhẹ đầu sang TRÁI để xác minh người thật",
+  TURN_RIGHT: "Vui lòng quay nhẹ đầu sang PHẢI để xác minh người thật",
+  LOOK_UP: "Vui lòng ngước nhẹ cằm LÊN trên để xác minh người thật",
+  LOOK_DOWN: "Vui lòng cúi nhẹ đầu XUỐNG dưới để xác minh người thật",
+  BLINK: "Vui lòng chớp mắt tự nhiên 1–2 lần để xác minh người thật",
+};
+
 export interface FaceBoundingBox {
   x: number; // 0..1
   y: number; // 0..1
@@ -43,8 +55,21 @@ export interface FaceBoundingBox {
 }
 
 export interface VerificationResult {
-  result: "GRANTED" | "DENIED" | "UNKNOWN" | "UNAUTHORIZED" | "LIVENESS_FAILED" | "MULTIPLE_FACES";
+  status?: "AUTHORIZED" | "UNKNOWN" | "LOW_CONFIDENCE" | "SPOOF_DETECTED" | "INACTIVE_USER" | "ACCESS_DENIED";
+  result:
+    | "GRANTED"
+    | "AUTHORIZED"
+    | "DENIED"
+    | "ACCESS_DENIED"
+    | "UNKNOWN"
+    | "LOW_CONFIDENCE"
+    | "INACTIVE_USER"
+    | "UNAUTHORIZED"
+    | "SPOOF_DETECTED"
+    | "LIVENESS_FAILED"
+    | "MULTIPLE_FACES";
   confidence: number;
+  similarity?: number;
   userName: string;
   employeeId?: string;
   department?: string;
@@ -53,6 +78,10 @@ export interface VerificationResult {
   doorUnlocked: boolean;
   autoLockSeconds: number;
   livenessPassed: boolean;
+  livenessScore?: number;
+  padDecision?: "REAL" | "SPOOF" | "UNCERTAIN";
+  spoofReasons?: string[];
+  aiModel?: string;
   message: string;
   logId?: string;
   timestamp: string;
@@ -65,6 +94,8 @@ export interface FrameAnalysis {
   landmarks: NormalizedLandmark[] | null;
   livenessScore: number;
   livenessPassed: boolean;
+  padDecision?: "REAL" | "SPOOF" | "UNCERTAIN";
+  activeChallenge?: { type: ActiveChallengeType; prompt: string } | null;
   eyeBlinkDetected: boolean;
   yaw: number;
   pitch: number;
@@ -306,7 +337,7 @@ export class RecognitionPipelineController {
   private lastVideoTime = -1;
   private lastTimestampMs = 0;
 
-  // Multi-frame verification buffer (3-5 frames)
+  // Multi-frame verification & temporal smoothing buffers (10–20 frames)
   private predictionQueue: {
     userName: string;
     employeeId: string | null;
@@ -314,6 +345,10 @@ export class RecognitionPipelineController {
     result: string;
   }[] = [];
   private readonly REQUIRED_CONFIRMED_FRAMES = 2;
+  private consecutiveSpoofCount = 0;
+  private consecutiveUnknownCount = 0;
+  private consecutiveUncertainCount = 0;
+  private lastConfirmedStatusText = "Đang chờ nhận diện...";
 
   // Door and Cooldown state
   private state: PipelineState = "IDLE";
@@ -322,8 +357,25 @@ export class RecognitionPipelineController {
   private countdownTimer: NodeJS.Timeout | null = null;
   private lastVerificationResult: VerificationResult | null = null;
   private blinkCounter = 0;
+  private earHistory: number[] = [];
+  private marHistory: number[] = [];
+  private poseYawHistory: number[] = [];
+  private posePitchHistory: number[] = [];
+  private relativeMotionHistory: number[] = [];
+  private prevRelVec: { dx: number; dy: number } | null = null;
+  // Timestamped snapshots prevent comparing the current frame against itself!
+  private recentFrameSnapshots: { ts: number; dataUrl: string }[] = [];
+  private lastSnapshotBufTime = 0;
   private lastCallTime = 0;
   private isVerifying = false;
+
+  // Randomized Active Liveness Challenge state (triggered when PAD is UNCERTAIN)
+  private activeChallenge: ActiveChallengeType | null = null;
+  private activeChallengeStartedAt = 0;
+  private activeChallengePassed = false;
+  private activeChallengeBaselineYaw = 0;
+  private activeChallengeBaselinePitch = 0;
+  private lastChallengeType: ActiveChallengeType | null = null;
 
   // Alert and recognition session tracking:
   // 1. "Người không xác định": gửi cảnh báo về hệ thống 5s một lần (5000ms)
@@ -369,43 +421,86 @@ export class RecognitionPipelineController {
     return this.lastVerificationResult;
   }
 
+  private pickRandomChallenge(): ActiveChallengeType {
+    const all: ActiveChallengeType[] = ["TURN_LEFT", "TURN_RIGHT", "LOOK_UP", "LOOK_DOWN", "BLINK"];
+    const pool = all.filter((c) => c !== this.lastChallengeType);
+    const chosen = pool[Math.floor(Math.random() * pool.length)] || all[0];
+    this.lastChallengeType = chosen;
+    return chosen;
+  }
+
+  private resetFaceSession() {
+    this.predictionQueue = [];
+    this.consecutiveSpoofCount = 0;
+    this.consecutiveUnknownCount = 0;
+    this.consecutiveUncertainCount = 0;
+    this.earHistory = [];
+    this.marHistory = [];
+    this.poseYawHistory = [];
+    this.posePitchHistory = [];
+    this.relativeMotionHistory = [];
+    this.prevRelVec = null;
+    this.recentFrameSnapshots = [];
+    this.activeChallenge = null;
+    this.activeChallengePassed = false;
+    this.activeRecognizedUser = null;
+    this.hasAlertedRecognizedUser = false;
+    this.lastUnknownAlertTime = 0;
+  }
+
+  private computeHeadPoseDegrees(
+    landmarks: NormalizedLandmark[],
+    matrixData?: Float32Array | number[]
+  ): { yaw: number; pitch: number; roll: number } {
+    if (matrixData && matrixData.length === 16) {
+      const m02 = matrixData[8];
+      const m12 = matrixData[9];
+      const m22 = matrixData[10];
+      const m10 = matrixData[1];
+      const m11 = matrixData[5];
+      const pitch = Math.asin(-Math.max(-1, Math.min(1, m12))) * (180 / Math.PI);
+      const yaw = Math.atan2(m02, m22) * (180 / Math.PI);
+      const roll = Math.atan2(m10, m11) * (180 / Math.PI);
+      return { yaw, pitch, roll };
+    }
+    const leftEye = landmarks[33];
+    const rightEye = landmarks[263];
+    const nose = landmarks[1];
+    const chin = landmarks[152];
+    const forehead = landmarks[10];
+    if (!leftEye || !rightEye || !nose || !chin || !forehead) {
+      return { yaw: 0, pitch: 0, roll: 0 };
+    }
+    const eyeMidX = (leftEye.x + rightEye.x) * 0.5;
+    const eyeSpan = Math.max(0.02, Math.abs(rightEye.x - leftEye.x));
+    const yaw = ((nose.x - eyeMidX) / eyeSpan) * 45.0;
+    const vertSpan = Math.max(0.03, Math.abs(chin.y - forehead.y));
+    const midY = (forehead.y + chin.y) * 0.5;
+    const pitch = ((midY - nose.y) / vertSpan) * 40.0;
+    const roll = Math.atan2(rightEye.y - leftEye.y, rightEye.x - leftEye.x) * (180 / Math.PI);
+    return { yaw, pitch, roll };
+  }
+
   /**
-   * Captures a tight face-centered JPEG crop (plus padding for alignment landmarks) so
-   * AI Service YuNet + SFace inference runs quickly with higher facial detail.
+   * Captures a full-context unmirrored JPEG frame (up to 640px) so server-side AI Service
+   * YuNet detection, SFace alignment, and MiniFASNetV2/V1SE Anti-Spoofing (PAD) have complete visual context.
    */
-  private captureFrameSnapshot(bbox?: FaceBoundingBox | null): string | undefined {
+  private captureFrameSnapshot(): string | undefined {
     if (!this.videoEl || !this.videoEl.videoWidth || !this.videoEl.videoHeight) {
       return undefined;
     }
     try {
       const vW = this.videoEl.videoWidth;
       const vH = this.videoEl.videoHeight;
-      let sx = 0;
-      let sy = 0;
-      let sw = vW;
-      let sh = vH;
-      if (bbox) {
-        const padW = bbox.width * 0.45;
-        const padH = bbox.height * 0.45;
-        const nx1 = Math.max(0, bbox.x - padW);
-        const ny1 = Math.max(0, bbox.y - padH);
-        const nx2 = Math.min(1, bbox.x + bbox.width + padW);
-        const ny2 = Math.min(1, bbox.y + bbox.height + padH);
-        sx = Math.floor(nx1 * vW);
-        sy = Math.floor(ny1 * vH);
-        sw = Math.max(120, Math.floor((nx2 - nx1) * vW));
-        sh = Math.max(120, Math.floor((ny2 - ny1) * vH));
-      }
-
       const canvas = document.createElement("canvas");
-      const maxOut = 320;
-      const scale = Math.min(1, maxOut / Math.max(sw, sh));
-      canvas.width = Math.max(160, Math.round(sw * scale));
-      canvas.height = Math.max(160, Math.round(sh * scale));
+      const maxOut = 640;
+      const scale = Math.min(1, maxOut / Math.max(vW, vH));
+      canvas.width = Math.max(320, Math.round(vW * scale));
+      canvas.height = Math.max(240, Math.round(vH * scale));
       const ctx = canvas.getContext("2d");
       if (!ctx) return undefined;
-      ctx.drawImage(this.videoEl, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-      return canvas.toDataURL("image/jpeg", 0.82);
+      ctx.drawImage(this.videoEl, 0, 0, vW, vH, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL("image/jpeg", 0.88);
     } catch {
       return undefined;
     }
@@ -491,22 +586,23 @@ export class RecognitionPipelineController {
     const faceCount = results.faceLandmarks.length;
 
     if (faceCount === 0) {
-      this.predictionQueue = [];
+      this.resetFaceSession();
       this.state = "WAITING_FOR_FACE";
-      this.activeRecognizedUser = null;
-      this.hasAlertedRecognizedUser = false;
-      this.lastUnknownAlertTime = 0;
-      emptyAnalysis.statusText = "Vui lòng nhìn vào camera để nhận diện";
+      this.lastConfirmedStatusText = "Vui lòng nhìn vào camera để nhận diện";
+      emptyAnalysis.statusText = this.lastConfirmedStatusText;
       return emptyAnalysis;
     }
 
     if (faceCount > 1) {
       this.predictionQueue = [];
+      this.consecutiveSpoofCount = 0;
+      this.consecutiveUnknownCount = 0;
       this.state = "MULTIPLE_FACES";
       this.activeRecognizedUser = null;
       this.hasAlertedRecognizedUser = false;
       emptyAnalysis.faceCount = faceCount;
-      emptyAnalysis.statusText = "PHÁT HIỆN NHIỀU KHUÔN MẶT! Vui lòng chỉ 1 người vào khung hình.";
+      this.lastConfirmedStatusText = "PHÁT HIỆN NHIỀU KHUÔN MẶT! Vui lòng chỉ 1 người vào khung hình.";
+      emptyAnalysis.statusText = this.lastConfirmedStatusText;
       return emptyAnalysis;
     }
 
@@ -533,44 +629,140 @@ export class RecognitionPipelineController {
     };
     emptyAnalysis.boundingBox = bbox;
 
-    // 2. Liveness & Anti-spoofing checks
-    // Left eye: 33, 160, 158, 133, 153, 144
-    // Right eye: 362, 385, 387, 263, 373, 380
+    // 2. Multi-Frame Temporal & Active Liveness Telemetry (10–20 frames sliding window)
+    const matrixData = results.facialTransformationMatrixes?.[0]?.data;
+    const pose = this.computeHeadPoseDegrees(landmarks, matrixData);
+    emptyAnalysis.yaw = Number(pose.yaw.toFixed(1));
+    emptyAnalysis.pitch = Number(pose.pitch.toFixed(1));
+    emptyAnalysis.roll = Number(pose.roll.toFixed(1));
+
     const leftEar = computeEyeAspectRatio(landmarks, [33, 160, 158, 133, 153, 144]);
     const rightEar = computeEyeAspectRatio(landmarks, [362, 385, 387, 263, 373, 380]);
     const avgEar = (leftEar + rightEar) / 2.0;
 
     let blinkDetected = false;
-    if (avgEar < 0.20) {
+    if (avgEar < 0.21) {
       this.blinkCounter++;
       blinkDetected = true;
     }
     emptyAnalysis.eyeBlinkDetected = blinkDetected;
 
-    // Depth relief test
-    const depthRelief = compute3DDepthRelief(landmarks);
-    // Depth relief on real human face is > 0.018; flat phone screen or paper is < 0.008
-    const depthPass = depthRelief >= 0.012;
-    const livenessScore = Number((Math.min(1.0, (depthRelief / 0.025) * 0.7 + (avgEar > 0.15 ? 0.3 : 0.1))).toFixed(2));
-    const livenessPassed = depthPass && livenessScore >= 0.60;
+    // Mouth Aspect Ratio (expression micro-motion)
+    const upperLip = landmarks[13];
+    const lowerLip = landmarks[14];
+    const mouthLeft = landmarks[61];
+    const mouthRight = landmarks[291];
+    const mar =
+      upperLip && lowerLip && mouthLeft && mouthRight
+        ? dist3D(upperLip, lowerLip) / Math.max(0.01, dist3D(mouthLeft, mouthRight))
+        : 0.05;
 
-    emptyAnalysis.livenessScore = livenessScore;
-    emptyAnalysis.livenessPassed = livenessPassed;
-
-    if (!livenessPassed) {
-      this.state = "LIVENESS_CHECK";
-      emptyAnalysis.statusText = "CẢNH BÁO: Nghi vấn ảnh/video phẳng (Anti-spoofing FAIL)!";
-      return emptyAnalysis;
+    // Relative 3D parallax motion: nose tip relative to eye-midpoint (distinguishes 3D head vs rigid flat photo)
+    const nose = landmarks[1];
+    const eyeMidX = ((landmarks[33]?.x ?? 0.5) + (landmarks[263]?.x ?? 0.5)) * 0.5;
+    const eyeMidY = ((landmarks[33]?.y ?? 0.5) + (landmarks[263]?.y ?? 0.5)) * 0.5;
+    if (nose) {
+      const relVec = { dx: nose.x - eyeMidX, dy: nose.y - eyeMidY };
+      if (this.prevRelVec) {
+        const relDelta = Math.hypot(relVec.dx - this.prevRelVec.dx, relVec.dy - this.prevRelVec.dy);
+        this.relativeMotionHistory.push(relDelta);
+        if (this.relativeMotionHistory.length > 18) this.relativeMotionHistory.shift();
+      }
+      this.prevRelVec = relVec;
     }
 
-    // 3. Biometric Vector Extraction
-    const faceVector = extractGeometricFaceVector(landmarks);
+    this.earHistory.push(avgEar);
+    if (this.earHistory.length > 18) this.earHistory.shift();
+    this.marHistory.push(mar);
+    if (this.marHistory.length > 18) this.marHistory.shift();
+    this.poseYawHistory.push(pose.yaw);
+    if (this.poseYawHistory.length > 18) this.poseYawHistory.shift();
+    this.posePitchHistory.push(pose.pitch);
+    if (this.posePitchHistory.length > 18) this.posePitchHistory.shift();
 
-    // Rate-limiting check: hold recognized result for 4s before allowing re-verification of new person
+    // Evaluate active randomized liveness challenge if currently prompted
+    if (this.activeChallenge && !this.activeChallengePassed) {
+      const dYaw = pose.yaw - this.activeChallengeBaselineYaw;
+      const dPitch = pose.pitch - this.activeChallengeBaselinePitch;
+      let passed = false;
+      if (this.activeChallenge === "TURN_LEFT" && dYaw <= -9) passed = true;
+      else if (this.activeChallenge === "TURN_RIGHT" && dYaw >= 9) passed = true;
+      else if (this.activeChallenge === "LOOK_UP" && dPitch >= 7) passed = true;
+      else if (this.activeChallenge === "LOOK_DOWN" && dPitch <= -7) passed = true;
+      else if (this.activeChallenge === "BLINK" && blinkDetected) passed = true;
+
+      if (passed) {
+        this.activeChallengePassed = true;
+        this.consecutiveUncertainCount = 0;
+      } else if (now - this.activeChallengeStartedAt > 8000) {
+        // Rotate to a new random challenge if timed out
+        this.activeChallenge = this.pickRandomChallenge();
+        this.activeChallengeStartedAt = now;
+        this.activeChallengeBaselineYaw = pose.yaw;
+        this.activeChallengeBaselinePitch = pose.pitch;
+      }
+    }
+
+    if (this.activeChallenge && !this.activeChallengePassed) {
+      emptyAnalysis.activeChallenge = {
+        type: this.activeChallenge,
+        prompt: ACTIVE_CHALLENGE_PROMPTS[this.activeChallenge],
+      };
+    }
+
+    // Compute 10-20 frame motion telemetry
+    const frameSampleCount = this.poseYawHistory.length;
+    const yawSpan = frameSampleCount >= 2 ? Math.max(...this.poseYawHistory) - Math.min(...this.poseYawHistory) : 0;
+    const pitchSpan = frameSampleCount >= 2 ? Math.max(...this.posePitchHistory) - Math.min(...this.posePitchHistory) : 0;
+    const poseVariance = Number(Math.hypot(yawSpan, pitchSpan).toFixed(3));
+    const earSpread = this.earHistory.length >= 2 ? Number((Math.max(...this.earHistory) - Math.min(...this.earHistory)).toFixed(4)) : 0;
+    const marSpread = this.marHistory.length >= 2 ? Number((Math.max(...this.marHistory) - Math.min(...this.marHistory)).toFixed(4)) : 0;
+    const expressionVariance = Number((earSpread + marSpread).toFixed(4));
+    const relativeMotion =
+      this.relativeMotionHistory.length >= 2
+        ? Number((this.relativeMotionHistory.reduce((a, b) => a + b, 0) / this.relativeMotionHistory.length).toFixed(5))
+        : 0.002;
+
+    const motionMetrics = {
+      frame_count: frameSampleCount,
+      pose_variance: poseVariance,
+      ear_spread: earSpread,
+      expression_variance: expressionVariance,
+      relative_motion: relativeMotion,
+    };
+
+    // Buffer DISTINCT historical frames every 180ms (NEVER push on same ms as verify call!)
+    if (now - this.lastSnapshotBufTime >= 180 && !this.isVerifying) {
+      this.lastSnapshotBufTime = now;
+      const bufSnap = this.captureFrameSnapshot();
+      if (bufSnap) {
+        this.recentFrameSnapshots.push({ ts: now, dataUrl: bufSnap });
+        if (this.recentFrameSnapshots.length > 8) {
+          this.recentFrameSnapshots.shift();
+        }
+      }
+    }
+
+    // Soft client liveness score (Server MiniFASNetV2/V1SE + Temporal PAD is authoritative!)
+    const clientLivenessScore = Number(
+      Math.min(
+        0.98,
+        0.74 +
+          Math.min(0.10, poseVariance / 20.0) +
+          Math.min(0.08, expressionVariance * 2.0) +
+          (this.activeChallengePassed ? 0.12 : 0)
+      ).toFixed(2)
+    );
+    emptyAnalysis.livenessScore = clientLivenessScore;
+    emptyAnalysis.livenessPassed = true;
+
+    // 3. Call server-side Zero-Trust Pipeline (MiniFASNetV2/V1SE PAD + Deep CNN + Strict Threshold)
+    // Hold confirmed authorized/denied result briefly to prevent UI flicker
     if (this.hasAlertedRecognizedUser && this.activeRecognizedUser) {
       if (now - this.lastRecognizedAt < 4000) {
         emptyAnalysis.verificationResult = this.lastVerificationResult;
         emptyAnalysis.state = this.state;
+        emptyAnalysis.statusText = this.lastConfirmedStatusText;
         return emptyAnalysis;
       }
       this.hasAlertedRecognizedUser = false;
@@ -578,56 +770,154 @@ export class RecognitionPipelineController {
       this.predictionQueue = [];
     }
 
-    // 2. "người không xác định thì gửi cảnh báo về hệ thống 5s một lần"
-    // Keep real face tracking bounding box active while throttling API calls
-    if (this.state === "UNKNOWN" && now - this.lastUnknownAlertTime < 2500) {
+    if (this.state === "UNKNOWN" && now - this.lastUnknownAlertTime < 2200) {
       emptyAnalysis.verificationResult = this.lastVerificationResult;
       emptyAnalysis.state = "UNKNOWN";
-      emptyAnalysis.statusText = "✕ CẢNH BÁO: KHUÔN MẶT CHƯA ĐĂNG KÝ • CỬA TIẾP TỤC KHÓA (FAIL-SAFE)";
+      emptyAnalysis.statusText = this.lastConfirmedStatusText;
       return emptyAnalysis;
     }
 
-    // Call API at fast throttled intervals (every 180ms) to confirm in ~0.4-0.6s without overlapping requests
-    if (now - this.lastCallTime > 180 && !this.isVerifying) {
+    if (this.state === "SPOOF_DETECTED" && now - this.lastUnknownAlertTime < 2200) {
+      emptyAnalysis.verificationResult = this.lastVerificationResult;
+      emptyAnalysis.state = "SPOOF_DETECTED";
+      emptyAnalysis.livenessPassed = false;
+      emptyAnalysis.livenessScore = this.lastVerificationResult?.livenessScore ?? 0.1;
+      emptyAnalysis.statusText = this.lastConfirmedStatusText;
+      return emptyAnalysis;
+    }
+
+    // Keep smooth status text while waiting between throttled verify calls
+    if (this.state === "WAITING_FOR_FACE" || this.state === "CAMERA_READY" || this.state === "IDLE") {
+      this.state = "FACE_DETECTED";
+      this.lastConfirmedStatusText = "Đang phát hiện khuôn mặt...";
+    }
+    emptyAnalysis.state = this.state;
+    emptyAnalysis.statusText = this.activeChallenge && !this.activeChallengePassed
+      ? `Đang kiểm tra người thật • ${ACTIVE_CHALLENGE_PROMPTS[this.activeChallenge]}`
+      : this.lastConfirmedStatusText;
+
+    // Call API at throttled intervals (every 300ms) with STRICTLY OLDER distinct frames (>=120ms old)
+    if (now - this.lastCallTime > 300 && !this.isVerifying) {
       this.lastCallTime = now;
       this.isVerifying = true;
-      this.state = "RECOGNIZING";
+      if (this.state === "FACE_DETECTED") {
+        this.state = "LIVENESS_CHECK";
+        this.lastConfirmedStatusText = "Đang kiểm tra người thật...";
+      }
 
       try {
-        const imageBase64 = this.captureFrameSnapshot(bbox);
+        const imageBase64 = this.captureFrameSnapshot();
+        // Critical fix: ONLY include historical snapshots captured >= 120ms BEFORE `now`
+        // so the server NEVER compares the current frame against an identical copy of itself!
+        const extraFrames = this.recentFrameSnapshots
+          .filter((s) => now - s.ts >= 120)
+          .slice(-5)
+          .map((s) => s.dataUrl);
+        const pendingFrameCount = this.predictionQueue.length + 1;
+
         const verifyResp = await api.recognition.verify({
           camera_id: this.targetCameraId || undefined,
           door_id: this.targetDoorId || undefined,
           image_base64: imageBase64,
-          face_vector: faceVector,
-          vector_algo: GEOMETRIC_VECTOR_ALGO,
-          liveness_score: livenessScore,
-          liveness_passed: livenessPassed,
+          frames_base64: extraFrames.length > 0 ? extraFrames : undefined,
+          liveness_score: clientLivenessScore,
+          liveness_passed: true,
+          active_liveness_verified: this.activeChallengePassed || undefined,
+          active_challenge_type: this.activeChallengePassed && this.activeChallenge ? this.activeChallenge : undefined,
+          blink_detected: blinkDetected,
+          motion_metrics: motionMetrics,
           threshold: this.threshold,
+          multi_frame_count: pendingFrameCount,
           face_count: 1,
         });
 
-        if (verifyResp.result === "LIVENESS_FAILED") {
+        const canonicalStatus = (verifyResp.status || verifyResp.result || "UNKNOWN").toUpperCase();
+        const padDecision = (verifyResp.pad_decision || (verifyResp.liveness_passed ? "REAL" : "SPOOF")).toUpperCase() as
+          | "REAL"
+          | "SPOOF"
+          | "UNCERTAIN";
+        emptyAnalysis.padDecision = padDecision;
+
+        // 0. PAD UNCERTAIN (Insufficient / Conflicting evidence — NEVER flash SPOOF_DETECTED!)
+        if (padDecision === "UNCERTAIN" || verifyResp.result === "PAD_UNCERTAIN") {
+          this.consecutiveUncertainCount += 1;
+          this.consecutiveSpoofCount = 0;
+          this.consecutiveUnknownCount = 0;
+          this.predictionQueue = [];
           this.state = "LIVENESS_CHECK";
           emptyAnalysis.state = "LIVENESS_CHECK";
           emptyAnalysis.livenessPassed = false;
-          emptyAnalysis.statusText = "✕ CẢNH BÁO GIẢ MẠO: Phát hiện ảnh chụp / màn hình điện thoại! Cửa khóa an toàn.";
+          emptyAnalysis.livenessScore = verifyResp.liveness_score ?? 0.5;
+
+          // Trigger a random Active Liveness challenge after 2 consecutive UNCERTAIN frames
+          if (this.consecutiveUncertainCount >= 2 && !this.activeChallenge) {
+            this.activeChallenge = this.pickRandomChallenge();
+            this.activeChallengeStartedAt = now;
+            this.activeChallengePassed = false;
+            this.activeChallengeBaselineYaw = pose.yaw;
+            this.activeChallengeBaselinePitch = pose.pitch;
+          }
+
+          if (this.activeChallenge && !this.activeChallengePassed) {
+            emptyAnalysis.activeChallenge = {
+              type: this.activeChallenge,
+              prompt: ACTIVE_CHALLENGE_PROMPTS[this.activeChallenge],
+            };
+            this.lastConfirmedStatusText = `Đang kiểm tra người thật • ${ACTIVE_CHALLENGE_PROMPTS[this.activeChallenge]}`;
+          } else {
+            this.lastConfirmedStatusText = "Đang kiểm tra người thật • Vui lòng giữ mặt rõ sáng trước camera...";
+          }
+          emptyAnalysis.statusText = this.lastConfirmedStatusText;
+          return emptyAnalysis;
+        }
+
+        // 1. SPOOF_DETECTED (Require strong CNN spoof < 0.30 OR >= 2 consecutive SPOOF frames to prevent flicker)
+        if (canonicalStatus === "SPOOF_DETECTED" || verifyResp.result === "SPOOF_DETECTED" || verifyResp.result === "LIVENESS_FAILED") {
+          this.consecutiveSpoofCount += 1;
+          this.consecutiveUnknownCount = 0;
           this.predictionQueue = [];
           this.activeRecognizedUser = null;
           this.hasAlertedRecognizedUser = false;
 
+          const serverLiveScore = verifyResp.liveness_score ?? 0.0;
+          const isConfirmedSpoof = this.consecutiveSpoofCount >= 2 || serverLiveScore < 0.30;
+
+          if (!isConfirmedSpoof) {
+            // Single borderline frame: keep verifying smoothly instead of flickering red SPOOF banner
+            this.state = "LIVENESS_CHECK";
+            emptyAnalysis.state = "LIVENESS_CHECK";
+            emptyAnalysis.livenessPassed = false;
+            emptyAnalysis.livenessScore = serverLiveScore;
+            this.lastConfirmedStatusText = "Đang kiểm tra người thật • Vui lòng giữ ổn định trước camera...";
+            emptyAnalysis.statusText = this.lastConfirmedStatusText;
+            return emptyAnalysis;
+          }
+
+          this.state = "SPOOF_DETECTED";
+          emptyAnalysis.state = "SPOOF_DETECTED";
+          emptyAnalysis.livenessPassed = false;
+          emptyAnalysis.livenessScore = serverLiveScore;
+          this.lastConfirmedStatusText = "✕ PHÁT HIỆN GIẢ MẠO: Ảnh chụp / màn hình / video không hợp lệ • Cửa khóa an toàn";
+          emptyAnalysis.statusText = this.lastConfirmedStatusText;
+
           this.lastVerificationResult = {
-            result: "LIVENESS_FAILED",
+            status: "SPOOF_DETECTED",
+            result: "SPOOF_DETECTED",
             confidence: verifyResp.confidence,
-            userName: verifyResp.user_name || "Cảnh báo giả mạo",
-            employeeId: verifyResp.employee_id || undefined,
-            department: verifyResp.department || undefined,
+            similarity: verifyResp.similarity,
+            userName: verifyResp.user_name || "Cảnh báo giả mạo (Spoof Detected)",
+            employeeId: undefined,
+            department: "Cảnh báo bảo mật",
             doorName: verifyResp.door_name || "Cửa chính",
             cameraName: verifyResp.camera_name || "Camera",
             doorUnlocked: false,
             autoLockSeconds: verifyResp.auto_lock_seconds || 10,
             livenessPassed: false,
-            message: verifyResp.message || "Phát hiện nghi vấn giả mạo qua ảnh/màn hình điện thoại. Cửa tiếp tục khóa.",
+            livenessScore: serverLiveScore,
+            padDecision: "SPOOF",
+            spoofReasons: verifyResp.spoof_reasons || [],
+            aiModel: verifyResp.ai_model || undefined,
+            message: verifyResp.message || "Phát hiện nghi vấn giả mạo khuôn mặt. Cửa tiếp tục khóa.",
             logId: verifyResp.log_id || undefined,
             timestamp: verifyResp.timestamp || "",
           };
@@ -636,24 +926,44 @@ export class RecognitionPipelineController {
           const shouldSpoofAlert = now - this.lastUnknownAlertTime >= 4000 || this.lastUnknownAlertTime === 0;
           if (shouldSpoofAlert) {
             this.lastUnknownAlertTime = now;
+            soundEngine.play("P1");
             toast.error(
-              "Phát hiện nghi vấn sử dụng ảnh chụp / màn hình điện thoại! Cửa tiếp tục khóa an toàn.",
-              "CẢNH BÁO GIẢ MẠO (ANTI-SPOOFING)"
+              verifyResp.message || "Phát hiện giả mạo khuôn mặt qua ảnh chụp / màn hình / video! Cửa tiếp tục khóa.",
+              "PHÁT HIỆN GIẢ MẠO (SPOOF_DETECTED)"
             );
           }
           return emptyAnalysis;
         }
 
-        if (verifyResp.result === "UNKNOWN") {
-          // Immediately enter UNKNOWN state: Red bounding box & Warning Banner (Fail-Safe)
-          this.state = "UNKNOWN";
-          emptyAnalysis.state = "UNKNOWN";
-          emptyAnalysis.statusText = "✕ CẢNH BÁO: KHUÔN MẶT CHƯA ĐĂNG KÝ • CỬA TIẾP TỤC KHÓA (FAIL-SAFE)";
+        // PAD passed (REAL) -> reset spoof/uncertain counters
+        this.consecutiveSpoofCount = 0;
+        this.consecutiveUncertainCount = 0;
+        this.activeChallenge = null;
+        this.activeChallengePassed = false;
+
+        // 2. UNKNOWN (Unregistered face — require 2 consecutive UNKNOWN frames to prevent transient flicker)
+        if (canonicalStatus === "UNKNOWN" || verifyResp.result === "UNKNOWN") {
+          this.consecutiveUnknownCount += 1;
           this.predictionQueue = [];
 
+          if (this.consecutiveUnknownCount < 2) {
+            this.state = "RECOGNIZING";
+            emptyAnalysis.state = "RECOGNIZING";
+            this.lastConfirmedStatusText = "Đang xác thực danh tính...";
+            emptyAnalysis.statusText = this.lastConfirmedStatusText;
+            return emptyAnalysis;
+          }
+
+          this.state = "UNKNOWN";
+          emptyAnalysis.state = "UNKNOWN";
+          this.lastConfirmedStatusText = "✕ KHUÔN MẶT CHƯA ĐĂNG KÝ TRONG HỆ THỐNG • CỬA TIẾP TỤC KHÓA";
+          emptyAnalysis.statusText = this.lastConfirmedStatusText;
+
           this.lastVerificationResult = {
+            status: "UNKNOWN",
             result: "UNKNOWN",
             confidence: verifyResp.confidence,
+            similarity: verifyResp.similarity,
             userName: verifyResp.user_name || "Người chưa đăng ký (Unknown)",
             employeeId: undefined,
             department: "Khách vãng lai",
@@ -662,13 +972,15 @@ export class RecognitionPipelineController {
             doorUnlocked: false,
             autoLockSeconds: verifyResp.auto_lock_seconds || 10,
             livenessPassed: verifyResp.liveness_passed,
+            livenessScore: verifyResp.liveness_score,
+            padDecision: "REAL",
+            aiModel: verifyResp.ai_model || undefined,
             message: verifyResp.message || "Khuôn mặt chưa được đăng ký trong hệ thống. Cửa tiếp tục khóa (Fail-Safe).",
             logId: verifyResp.log_id || undefined,
             timestamp: verifyResp.timestamp || "",
           };
           emptyAnalysis.verificationResult = this.lastVerificationResult;
 
-          // User requirement: "người không xác định thì gửi cảnh báo về hệ thống 5s một lần"
           const shouldAlert = now - this.lastUnknownAlertTime >= 5000 || this.lastUnknownAlertTime === 0;
           if (shouldAlert) {
             this.lastUnknownAlertTime = now;
@@ -676,18 +988,86 @@ export class RecognitionPipelineController {
             this.hasAlertedRecognizedUser = false;
             soundEngine.play("P3");
             toast.warning(
-              "Phát hiện người chưa đăng ký khuôn mặt trong hệ thống! Cửa khóa an toàn (Fail-Safe).",
-              "CẢNH BÁO: NGƯỜI CHƯA ĐĂNG KÝ (UNKNOWN)"
+              "Khuôn mặt chưa được đăng ký trong hệ thống! Cửa khóa an toàn (Fail-Safe).",
+              "KHUÔN MẶT CHƯA ĐĂNG KÝ (UNKNOWN)"
             );
           }
           return emptyAnalysis;
         }
 
-        // Add registered face prediction to multi-frame sliding window
+        this.consecutiveUnknownCount = 0;
+
+        // 3. LOW_CONFIDENCE (Sub-threshold similarity, ambiguous Top1/Top2, or poor quality)
+        if (
+          (canonicalStatus === "LOW_CONFIDENCE" || verifyResp.result === "LOW_CONFIDENCE" || verifyResp.result === "MANUAL_VERIFY") &&
+          verifyResp.result !== "UNCONFIRMED_FRAME"
+        ) {
+          this.state = "LOW_CONFIDENCE";
+          emptyAnalysis.state = "LOW_CONFIDENCE";
+          this.lastConfirmedStatusText = `⚠ KHÔNG ĐỦ ĐỘ TIN CẬY: ${verifyResp.message || "Vui lòng nhìn thẳng đủ sáng trước camera"}`;
+          emptyAnalysis.statusText = this.lastConfirmedStatusText;
+          this.predictionQueue = [];
+
+          this.lastVerificationResult = {
+            status: "LOW_CONFIDENCE",
+            result: "LOW_CONFIDENCE",
+            confidence: verifyResp.confidence,
+            similarity: verifyResp.similarity,
+            userName: verifyResp.user_name || "Không đủ độ tin cậy",
+            employeeId: verifyResp.employee_id || undefined,
+            department: verifyResp.department || "Chưa xác thực",
+            doorName: verifyResp.door_name || "Cửa chính",
+            cameraName: verifyResp.camera_name || "Camera",
+            doorUnlocked: false,
+            autoLockSeconds: verifyResp.auto_lock_seconds || 10,
+            livenessPassed: verifyResp.liveness_passed,
+            livenessScore: verifyResp.liveness_score,
+            padDecision: "REAL",
+            aiModel: verifyResp.ai_model || undefined,
+            message: verifyResp.message || "Không đủ độ tin cậy để xác thực danh tính. Từ chối mở cửa.",
+            logId: verifyResp.log_id || undefined,
+            timestamp: verifyResp.timestamp || "",
+          };
+          emptyAnalysis.verificationResult = this.lastVerificationResult;
+          return emptyAnalysis;
+        }
+
+        // 4. INACTIVE_USER (Locked / Disabled / Waiting account)
+        if (canonicalStatus === "INACTIVE_USER" || verifyResp.result === "INACTIVE_USER") {
+          this.state = "DENIED";
+          emptyAnalysis.state = "DENIED";
+          this.lastConfirmedStatusText = `✕ TÀI KHOẢN BỊ KHÓA: ${verifyResp.user_name} • Từ chối mở cửa`;
+          emptyAnalysis.statusText = this.lastConfirmedStatusText;
+          this.predictionQueue = [];
+          this.lastVerificationResult = {
+            status: "INACTIVE_USER",
+            result: "INACTIVE_USER",
+            confidence: verifyResp.confidence,
+            similarity: verifyResp.similarity,
+            userName: verifyResp.user_name,
+            employeeId: verifyResp.employee_id || undefined,
+            department: verifyResp.department || undefined,
+            doorName: verifyResp.door_name || "Cửa chính",
+            cameraName: verifyResp.camera_name || "Camera",
+            doorUnlocked: false,
+            autoLockSeconds: verifyResp.auto_lock_seconds || 10,
+            livenessPassed: verifyResp.liveness_passed,
+            livenessScore: verifyResp.liveness_score,
+            padDecision: "REAL",
+            aiModel: verifyResp.ai_model || undefined,
+            message: verifyResp.message || "Tài khoản đang bị khóa hoặc vô hiệu hóa. Từ chối mở cửa.",
+            logId: verifyResp.log_id || undefined,
+            timestamp: verifyResp.timestamp || "",
+          };
+          emptyAnalysis.verificationResult = this.lastVerificationResult;
+          soundEngine.play("P2");
+          return emptyAnalysis;
+        }
+
+        // 5. Add verified candidate frame to multi-frame sliding window
         const incomingEmpId = verifyResp.employee_id || null;
         const lastQueued = this.predictionQueue[this.predictionQueue.length - 1];
         if (!incomingEmpId || (lastQueued && lastQueued.employeeId !== incomingEmpId)) {
-          // Reset sliding window immediately when identity changes to prevent jumping between users
           this.predictionQueue = [];
         }
 
@@ -704,85 +1084,82 @@ export class RecognitionPipelineController {
           this.predictionQueue.shift();
         }
 
-        // Check Multi-Frame Consistency (Requirement 4)
         const isQueueFull = this.predictionQueue.length >= this.REQUIRED_CONFIRMED_FRAMES;
-        const allSameResult = isQueueFull && this.predictionQueue.every((p) => p.result === verifyResp.result);
         const allSameUser =
           isQueueFull &&
           Boolean(incomingEmpId) &&
           this.predictionQueue.every((p) => p.employeeId === incomingEmpId);
 
-        if (isQueueFull && allSameResult && allSameUser) {
-          // Identity CONFIRMED across consecutive frames
-          const validResults: VerificationResult["result"][] = [
-            "GRANTED",
-            "DENIED",
-            "UNKNOWN",
-            "UNAUTHORIZED",
-            "LIVENESS_FAILED",
-            "MULTIPLE_FACES",
-          ];
-          const normalizedResult: VerificationResult["result"] = validResults.includes(
-            verifyResp.result as VerificationResult["result"]
-          )
-            ? (verifyResp.result as VerificationResult["result"])
-            : "DENIED";
+        if (isQueueFull && allSameUser && verifyResp.result !== "UNCONFIRMED_FRAME") {
+          const isAuthorized = (canonicalStatus === "AUTHORIZED" || verifyResp.result === "GRANTED") && verifyResp.door_unlocked;
+          const isAccessDenied = canonicalStatus === "ACCESS_DENIED" || verifyResp.result === "ACCESS_DENIED" || verifyResp.result === "UNAUTHORIZED";
+
           this.lastVerificationResult = {
-            result: normalizedResult,
+            status: isAuthorized ? "AUTHORIZED" : "ACCESS_DENIED",
+            result: isAuthorized ? "GRANTED" : isAccessDenied ? "ACCESS_DENIED" : "DENIED",
             confidence: verifyResp.confidence,
+            similarity: verifyResp.similarity,
             userName: verifyResp.user_name,
             employeeId: verifyResp.employee_id || undefined,
             department: verifyResp.department || undefined,
             doorName: verifyResp.door_name || "Cửa chính",
             cameraName: verifyResp.camera_name || "Camera",
-            doorUnlocked: verifyResp.door_unlocked,
+            doorUnlocked: isAuthorized,
             autoLockSeconds: verifyResp.auto_lock_seconds || 10,
             livenessPassed: verifyResp.liveness_passed,
+            livenessScore: verifyResp.liveness_score,
+            padDecision: "REAL",
+            aiModel: verifyResp.ai_model || undefined,
             message: verifyResp.message || "",
             logId: verifyResp.log_id || undefined,
             timestamp: verifyResp.timestamp || "",
           };
           emptyAnalysis.verificationResult = this.lastVerificationResult;
 
-          // Apply alert frequency rules:
-          if (verifyResp.employee_id && verifyResp.user_name && !verifyResp.user_name.includes("Unknown")) {
-            // "người đúng có hiện tên và chỉ gửi cảnh báo về hệ thống 1 lần"
+          if (verifyResp.employee_id && verifyResp.user_name) {
             this.activeRecognizedUser = verifyResp.employee_id;
             this.hasAlertedRecognizedUser = true;
             this.lastRecognizedAt = now;
           }
 
-          if (verifyResp.result === "GRANTED" && verifyResp.door_unlocked) {
-            // AUTHORIZED -> OPEN DOOR
+          if (isAuthorized) {
             this.state = "DOOR_OPEN";
-            emptyAnalysis.statusText = `✓ XÁC THỰC THÀNH CÔNG • ${verifyResp.user_name} • CỬA ĐÃ MỞ`;
+            this.lastConfirmedStatusText = `✓ ĐÃ NHẬN DIỆN THÀNH CÔNG • ${verifyResp.user_name} • CỬA ĐÃ MỞ`;
+            emptyAnalysis.state = "DOOR_OPEN";
+            emptyAnalysis.statusText = this.lastConfirmedStatusText;
             soundEngine.play("GRANTED");
             this.startAutoLockCountdown(verifyResp.auto_lock_seconds || 10, verifyResp.door_id || undefined);
             toast.success(
-              `Xác thực thành công: ${verifyResp.user_name} (${verifyResp.employee_id || "--"}). Cửa mở ${verifyResp.auto_lock_seconds || 10}s.`,
-              "TRUY CẬP ĐƯỢC CHẤP THUẬN"
+              `Đã nhận diện thành công: ${verifyResp.user_name} (${verifyResp.employee_id || "--"}). Cửa mở ${verifyResp.auto_lock_seconds || 10}s.`,
+              "ĐÃ NHẬN DIỆN THÀNH CÔNG • MỞ CỬA"
             );
-          } else if (verifyResp.result === "UNAUTHORIZED") {
+          } else if (isAccessDenied) {
             this.state = "DENIED";
-            emptyAnalysis.statusText = `✓ ĐÃ NHẬN DIỆN • ${verifyResp.user_name} • KHÔNG CÓ QUYỀN TRUY CẬP (DOOR LOCKED)`;
+            this.lastConfirmedStatusText = `✕ TỪ CHỐI TRUY CẬP • ${verifyResp.user_name} • KHÔNG CÓ QUYỀN MỞ CỬA`;
+            emptyAnalysis.state = "DENIED";
+            emptyAnalysis.statusText = this.lastConfirmedStatusText;
             soundEngine.play("P2");
             toast.error(
-              `Đã nhận diện: ${verifyResp.user_name} nhưng TỪ CHỐI TRUY CẬP: Không có quyền qua cửa này!`,
-              "TỪ CHỐI TRUY CẬP"
+              verifyResp.message || `Đã nhận diện: ${verifyResp.user_name} nhưng TỪ CHỐI TRUY CẬP!`,
+              "ACCESS DENIED"
             );
           } else {
             this.state = "DENIED";
-            const msgLower = (verifyResp.message || "").toLowerCase();
-            soundEngine.play(msgLower.includes("spoof") || msgLower.includes("giả mạo") ? "P1" : "DENIED");
-            emptyAnalysis.statusText = `✕ TỪ CHỐI TRUY CẬP (${verifyResp.message})`;
+            soundEngine.play("DENIED");
+            this.lastConfirmedStatusText = `✕ TỪ CHỐI TRUY CẬP (${verifyResp.message})`;
+            emptyAnalysis.state = "DENIED";
+            emptyAnalysis.statusText = this.lastConfirmedStatusText;
           }
         } else {
-          // Buffer still confirming consecutive frames for registered user
-          emptyAnalysis.statusText = `Đang xác thực danh tính (${verifyResp.user_name || "Nhân viên"}: ${this.predictionQueue.length}/${this.REQUIRED_CONFIRMED_FRAMES})...`;
+          this.state = "RECOGNIZING";
+          emptyAnalysis.state = "RECOGNIZING";
+          this.lastConfirmedStatusText = `Đang xác thực danh tính (${verifyResp.user_name || "Nhân viên"}: ${this.predictionQueue.length}/${this.REQUIRED_CONFIRMED_FRAMES})...`;
+          emptyAnalysis.statusText = this.lastConfirmedStatusText;
         }
       } catch (err: unknown) {
         console.error("Verification call error:", err);
-        emptyAnalysis.statusText = "LỖI KẾT NỐI MÁY CHỦ • CỬA TIẾP TỤC KHÓA (FAIL-SAFE)";
+        this.lastConfirmedStatusText = "LỖI KẾT NỐI MÁY CHỦ • CỬA TIẾP TỤC KHÓA (FAIL-SAFE)";
+        emptyAnalysis.statusText = this.lastConfirmedStatusText;
       } finally {
         this.isVerifying = false;
       }

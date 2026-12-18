@@ -247,7 +247,7 @@ def classify_incident(
     if code in ("FORCED_ENTRY", "DOOR_FORCED", "EMERGENCY_EVACUATE", "EMERGENCY_LOCKDOWN"):
         return ("P1", "CRITICAL", "PHYSICAL_SECURITY")
 
-    if code in ("SPOOF_ATTEMPT", "LIVENESS_FAILED"):
+    if code in ("SPOOF_ATTEMPT", "LIVENESS_FAILED", "SPOOF_DETECTED"):
         return ("P1", "CRITICAL", "BIOMETRIC_SPOOF")
 
     if code in ("CAMERA_OFFLINE", "AI_SERVICE_DOWN", "DEVICE_OFFLINE"):
@@ -256,7 +256,7 @@ def classify_incident(
     if code in ("DOOR_HELD_OPEN",):
         return ("P1" if is_sensitive_door else "P2", "CRITICAL" if is_sensitive_door else "WARNING", "PHYSICAL_SECURITY")
 
-    if code in ("UNAUTHORIZED",):
+    if code in ("UNAUTHORIZED", "ACCESS_DENIED"):
         return ("P1" if is_sensitive_door else "P2", "CRITICAL" if is_sensitive_door else "WARNING", "ACCESS_VIOLATION")
 
     if code in ("UNKNOWN", "MULTIPLE_FACES", "INACTIVE_USER"):

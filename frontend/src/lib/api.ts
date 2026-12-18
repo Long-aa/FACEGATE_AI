@@ -904,8 +904,13 @@ export interface ApiFacePreCheckResponse {
 }
 
 export interface ApiRecognitionVerifyResponse {
+  status?: "AUTHORIZED" | "UNKNOWN" | "LOW_CONFIDENCE" | "SPOOF_DETECTED" | "INACTIVE_USER" | "ACCESS_DENIED" | string;
   result: string;
   confidence: number;
+  similarity?: number;
+  face_distance?: number | null;
+  top1_top2_margin?: number | null;
+  user_id?: string | null;
   user_name: string;
   employee_id?: string | null;
   department?: string | null;
@@ -916,6 +921,14 @@ export interface ApiRecognitionVerifyResponse {
   door_unlocked: boolean;
   auto_lock_seconds: number;
   liveness_passed: boolean;
+  liveness_score?: number;
+  pad_decision?: "REAL" | "SPOOF" | "UNCERTAIN" | string;
+  spoof_reasons?: string[];
+  quality_score?: number | null;
+  quality_issues?: string[];
+  ai_model?: string | null;
+  model_version?: string | null;
+  temporal_confirmed_frames?: number;
   message?: string;
   log_id?: string;
   timestamp?: string;
@@ -1450,8 +1463,19 @@ export const api = {
       face_vector?: number[];
       vector_algo?: string;
       image_base64?: string;
+      frames_base64?: string[];
       liveness_score?: number;
       liveness_passed?: boolean;
+      active_liveness_verified?: boolean;
+      active_challenge_type?: string;
+      blink_detected?: boolean;
+      motion_metrics?: {
+        frame_count: number;
+        pose_variance: number;
+        ear_spread: number;
+        expression_variance: number;
+        relative_motion: number;
+      };
       threshold?: number;
       multi_frame_count?: number;
       face_count?: number;
@@ -1494,7 +1518,7 @@ export const api = {
       request<JsonPayload>(`/api/v1/faces/${employeeId}`),
     enroll: (data: {
       employee_id: string;
-      encoding_vector: number[];
+      encoding_vector?: number[];
       quality_score?: number;
       samples_count?: number;
       master_photo_url?: string;

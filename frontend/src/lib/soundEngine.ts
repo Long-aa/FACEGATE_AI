@@ -402,13 +402,13 @@ class FaceGateSoundEngine {
     const res = (result || "").toUpperCase();
     const msg = (message || "").toLowerCase();
     let profile: SoundProfile = "DENIED";
-    if (msg.includes("spoof") || msg.includes("giả mạo") || res === "SPOOF_ATTEMPT") {
+    if (msg.includes("spoof") || msg.includes("giả mạo") || res === "SPOOF_ATTEMPT" || res === "SPOOF_DETECTED" || res === "LIVENESS_FAILED") {
       profile = "P1";
-    } else if (res === "GRANTED") {
+    } else if (res === "GRANTED" || res === "AUTHORIZED") {
       profile = "GRANTED";
-    } else if (res === "UNAUTHORIZED") {
+    } else if (res === "UNAUTHORIZED" || res === "ACCESS_DENIED" || res === "INACTIVE_USER") {
       profile = "P2";
-    } else if (res === "UNKNOWN" || res === "MULTIPLE_FACES") {
+    } else if (res === "UNKNOWN" || res === "MULTIPLE_FACES" || res === "LOW_CONFIDENCE") {
       profile = "P3";
     }
     if (dedupKey) {

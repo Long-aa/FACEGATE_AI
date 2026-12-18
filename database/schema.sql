@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS face_profiles (
     employee_id VARCHAR(50) UNIQUE NOT NULL,
     encoding DOUBLE PRECISION[],
     face_encoding_json JSONB,
+    embedding DOUBLE PRECISION[],
     status VARCHAR(50) NOT NULL DEFAULT 'ACTIVE',
     quality_score FLOAT,
     samples_count INTEGER NOT NULL DEFAULT 1,

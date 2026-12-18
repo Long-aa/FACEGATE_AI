@@ -123,16 +123,20 @@ class PostgresFaceRepository(AbstractFaceRepository):
         try:
             user = (
                 self.db.query(User)
-                .filter(User.employee_id == employee_id)
+                .filter(User.employee_id == employee_id, User.is_deleted == False)
                 .first()
             )
-            user_id = user.id if user else None
+            if not user:
+                raise DatabaseConstraintException(f"Active user not found for employee_id={employee_id}")
+            user_id = user.id
 
             profile = (
                 self.db.query(FaceProfile)
-                .filter(FaceProfile.employee_id == employee_id)
+                .filter((FaceProfile.user_id == user_id) | (FaceProfile.employee_id == employee_id))
                 .first()
             )
+            if profile and profile.user_id and profile.user_id != user_id:
+                raise DatabaseConstraintException("FaceProfile ownership mismatch detected")
 
             status_val = (
                 metadata.status.value

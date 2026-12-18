@@ -182,10 +182,21 @@ def list_access_logs(
     # 5. Lọc Trạng thái
     if result and result != "all":
         r_up = result.strip().upper()
-        if r_up == "DENIED":
+        if r_up in ("GRANTED", "AUTHORIZED"):
+            query = query.filter(AccessLog.result.in_(["GRANTED", "AUTHORIZED"]))
+        elif r_up in ("DENIED", "ACCESS_DENIED"):
             query = query.filter(
-                AccessLog.result.in_(["DENIED", "LIVENESS_FAILED", "UNAUTHORIZED"])
+                AccessLog.result.in_([
+                    "DENIED",
+                    "ACCESS_DENIED",
+                    "LIVENESS_FAILED",
+                    "SPOOF_DETECTED",
+                    "UNAUTHORIZED",
+                    "INACTIVE_USER",
+                ])
             )
+        elif r_up == "SPOOF_DETECTED":
+            query = query.filter(AccessLog.result.in_(["SPOOF_DETECTED", "LIVENESS_FAILED", "SPOOF_ATTEMPT"]))
         elif r_up == "UNKNOWN":
             query = query.filter(
                 or_(
@@ -194,9 +205,9 @@ def list_access_logs(
                     AccessLog.user_name.ilike("%Người lạ%"),
                 )
             )
-        elif r_up in ("MANUAL_VERIFY", "MANUAL VERIFY"):
+        elif r_up in ("MANUAL_VERIFY", "MANUAL VERIFY", "LOW_CONFIDENCE"):
             query = query.filter(
-                AccessLog.result.in_(["MANUAL_VERIFY", "MANUAL VERIFY"])
+                AccessLog.result.in_(["MANUAL_VERIFY", "MANUAL VERIFY", "LOW_CONFIDENCE", "LOW CONF"])
             )
         else:
             query = query.filter(AccessLog.result == r_up)

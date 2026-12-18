@@ -622,8 +622,11 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
         master_photo_url: photoUrl,
       }).catch(() => {});
 
-      // 2. Step 5, 6, 7: Biometric encoding registration with duplicate face check
+      // 2. Step 5, 6, 7: Biometric encoding registration with duplicate face check & anti-spoofing
       const poseImgs = poseSnapsRef.current.filter(Boolean);
+      if (poseImgs.length === 0 && !photoUrl) {
+        throw new Error("Không thu nhận được ảnh khuôn mặt hợp lệ từ camera. Vui lòng quét lại!");
+      }
       await api.faces.enroll({
         employee_id: form.employeeId.trim(),
         encoding_vector: faceVector,

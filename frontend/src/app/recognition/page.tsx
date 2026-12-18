@@ -107,8 +107,8 @@ export default function RecognitionPage() {
   // Settings Modal state
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [threshold, setThreshold] = useState(0.60);
-  const [selectedModel, setSelectedModel] = useState("dlib_face_recognition_resnet_v1 (512D)");
-  const [selectedDetector, setSelectedDetector] = useState("OpenCV dlib 68-landmarks");
+  const [selectedModel, setSelectedModel] = useState("SFace 128D + MiniFASNetV2/V1SE PAD");
+  const [selectedDetector, setSelectedDetector] = useState("YuNet ONNX + MediaPipe 478D");
   const [livenessCheck, setLivenessCheck] = useState(true);
 
   // Door relay state & doors from DB
@@ -285,8 +285,15 @@ export default function RecognitionPage() {
         const res = await api.settings.get();
         const settings = res?.settings || {};
         if (settings) {
-          if (settings["detection_threshold"]) setThreshold(parseFloat(settings["detection_threshold"]));
-          if (settings["ai_model"]) setSelectedModel(settings["ai_model"]);
+          const rawThresh = settings["recognition_threshold"] ?? settings["detection_threshold"];
+          const parsedThresh =
+            typeof rawThresh === "object" && rawThresh !== null && "value" in rawThresh
+              ? Number((rawThresh as { value: unknown }).value)
+              : Number(rawThresh);
+          if (Number.isFinite(parsedThresh) && parsedThresh >= 0.4 && parsedThresh <= 0.99) {
+            setThreshold(parsedThresh);
+          }
+          if (settings["ai_model"]) setSelectedModel(String(settings["ai_model"]));
         }
       } catch {}
     } catch (err) {
@@ -617,31 +624,46 @@ export default function RecognitionPage() {
         camera_id: activeChannel?.id,
         door_id: activeDoor?.id,
         threshold,
-        liveness_passed: true,
-        liveness_score: 0.99,
-        is_uploaded_photo: true,
+        multi_frame_count: 2,
       });
 
+      const canonicalStatus = (res.status || res.result || "UNKNOWN").toUpperCase();
+      const isGranted = (canonicalStatus === "AUTHORIZED" || res.result === "GRANTED") && Boolean(res.door_unlocked);
       setLiveVerification({
-        result: res.result === "GRANTED" ? "GRANTED" : res.result === "DENIED" ? "DENIED" : "UNKNOWN",
+        status: canonicalStatus as VerificationResult["status"],
+        result: isGranted
+          ? "GRANTED"
+          : canonicalStatus === "SPOOF_DETECTED"
+            ? "SPOOF_DETECTED"
+            : canonicalStatus === "LOW_CONFIDENCE"
+              ? "LOW_CONFIDENCE"
+              : canonicalStatus === "INACTIVE_USER"
+                ? "INACTIVE_USER"
+                : canonicalStatus === "ACCESS_DENIED"
+                  ? "ACCESS_DENIED"
+                  : "UNKNOWN",
         userName: res.user_name || "Người lạ (Unknown)",
         employeeId: res.employee_id || "--",
         department: res.department || "Khách",
         confidence: Number(res.confidence || 0),
-        livenessPassed: res.liveness_passed ?? true,
+        similarity: res.similarity,
+        livenessPassed: res.liveness_passed ?? false,
+        spoofReasons: res.spoof_reasons || [],
         timestamp: new Date().toLocaleTimeString("vi-VN"),
         doorName: activeDoor?.name || "--",
         cameraName: activeChannel?.name || "--",
-        doorUnlocked: res.result === "GRANTED",
-        autoLockSeconds: 5,
+        doorUnlocked: isGranted,
+        autoLockSeconds: res.auto_lock_seconds || 5,
         message: res.message || "",
       });
 
-      soundEngine.playForRecognition(res.result, res.message);
-      if (res.result === "GRANTED") {
-        toast.success(`Nhận diện thành công: ${res.user_name} (${Number(res.confidence || 0).toFixed(1)}%)`, "MỞ CỬA");
+      soundEngine.playForRecognition(canonicalStatus, res.message);
+      if (isGranted) {
+        toast.success(`Nhận diện thành công: ${res.user_name} (${Number(res.confidence || 0).toFixed(1)}%)`, "AUTHORIZED • MỞ CỬA");
+      } else if (canonicalStatus === "SPOOF_DETECTED") {
+        toast.error(res.message || "Phát hiện giả mạo khuôn mặt! Từ chối mở cửa.", "SPOOF DETECTED");
       } else {
-        toast.warning(res.message || `Không khớp nhân viên (${res.result})`, "CẢNH BÁO NHẬN DIỆN");
+        toast.warning(res.message || `Từ chối truy cập (${canonicalStatus})`, `CẢNH BÁO: ${canonicalStatus}`);
       }
       await fetchData();
     } catch (err: unknown) {
@@ -749,9 +771,9 @@ export default function RecognitionPage() {
 
   // Dynamic Bounding Box Color
   const getBboxColor = () => {
-    if (pipelineState === "AUTHORIZED" || pipelineState === "DOOR_OPEN") return "#22C55E";
-    if (pipelineState === "UNKNOWN" || pipelineState === "DENIED") return "#EF4444";
-    if (pipelineState === "MULTIPLE_FACES" || pipelineState === "LIVENESS_CHECK") return "#F59E0B";
+    if (pipelineState === "AUTHORIZED" || pipelineState === "DOOR_OPEN" || pipelineState === "COUNTDOWN") return "#22C55E";
+    if (pipelineState === "SPOOF_DETECTED" || pipelineState === "UNKNOWN" || pipelineState === "DENIED") return "#EF4444";
+    if (pipelineState === "MULTIPLE_FACES" || pipelineState === "LOW_CONFIDENCE" || pipelineState === "LIVENESS_CHECK") return "#F59E0B";
     return "#38BDF8";
   };
   const bboxColor = getBboxColor();

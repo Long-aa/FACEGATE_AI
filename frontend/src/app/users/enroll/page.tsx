@@ -620,32 +620,19 @@ export default function EnrollPage() {
         faceVector = extractGeometricFaceVector(lastLandmarksRef.current);
       }
 
-      // Fallback: nếu không có landmarks thực thì sinh vector deterministic 128-D (không phải seed sin/cos)
-      if (faceVector.length !== 128 || faceVector.every(x => x === 0)) {
-        let hash = 0;
-        for (let i = 0; i < empId.length; i++) {
-          hash = ((hash << 5) - hash) + empId.charCodeAt(i);
-          hash |= 0;
-        }
-        const fallbackVec: number[] = [];
-        for (let i = 0; i < 128; i++) {
-          let t = (hash + (i * 0x6D2B79F5)) | 0;
-          t = Math.imul(t ^ (t >>> 15), t | 1);
-          t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-          const val = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-          fallbackVec.push(val * 2 - 1);
-        }
-        const norm = Math.sqrt(fallbackVec.reduce((s, x) => s + x * x, 0)) || 1;
-        faceVector = fallbackVec.map(x => Number((x / norm).toFixed(6)));
+      const poseImgs = posePhotosRef.current.filter(Boolean);
+      if (poseImgs.length === 0) {
+        toast.error("Không chụp được ảnh khuôn mặt hợp lệ từ camera. Vui lòng quét lại khuôn mặt thật!", "THIẾU DỮ LIỆU KHUÔN MẶT");
+        setSaved(false);
+        return;
       }
 
-      const poseImgs = posePhotosRef.current.filter(Boolean);
-      // 1. Lưu vector đa góc & deep CNN vào bảng face_profiles CSDL
+      // 1. Lưu vector đa góc & deep CNN vào bảng face_profiles CSDL (không bao giờ dùng vector giả)
       await api.faces.enroll({
         employee_id: empId,
-        encoding_vector: faceVector,
+        encoding_vector: faceVector.length === 128 && faceVector.some((x) => x !== 0) ? faceVector : undefined,
         pose_vectors: poseVectors.length > 0 ? poseVectors : undefined,
-        pose_images_base64: poseImgs.length > 0 ? poseImgs : undefined,
+        pose_images_base64: poseImgs,
         vector_algo: GEOMETRIC_VECTOR_ALGO,
         quality_score: quality.total > 0 ? Number((quality.total / 100).toFixed(2)) : 0.98,
         samples_count: 30,

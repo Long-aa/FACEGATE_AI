@@ -1,7 +1,15 @@
 """
 Face profile and embedding model for FaceGate AI.
+Provides:
+- Strict L2 normalization of stored biometric embeddings (primary centroid & multi-angle poses)
+- Cryptographic HMAC-SHA256 integrity binding to (user_id, employee_id, algo, embeddings)
+- Tamper / cross-user swap detection via verify_integrity()
 """
 from datetime import datetime
+import hashlib
+import hmac
+import json
+import math
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import (
@@ -23,16 +31,45 @@ except (ImportError, ModuleNotFoundError):
     from sqlalchemy.types import UserDefinedType
 
     class Vector(UserDefinedType):  # type: ignore
-        """Fallback UserDefinedType when pgvector package is not installed."""
+        """Fallback UserDefinedType when pgvector package/extension is not installed."""
+        cache_ok = True
+
         def __init__(self, dim: Optional[int] = None):
             self.dim = dim
 
         def get_col_spec(self, **kw: Any) -> str:
-            return f"vector({self.dim})" if self.dim else "vector"
+            return "DOUBLE PRECISION[]"
 
     PGVECTOR_AVAILABLE = False
 
+from app.core.config import settings
+from app.core.utils import l2_normalize, validate_embedding_vector
 from app.database.session import Base
+
+
+def _compute_embedding_hmac(
+    *,
+    user_id: Optional[str],
+    employee_id: Optional[str],
+    algo: str,
+    primary: List[float],
+    poses: List[List[float]],
+) -> str:
+    """Compute HMAC-SHA256 binding a biometric profile strictly to its owner and vectors."""
+    canonical = json.dumps(
+        {
+            "uid": user_id or "",
+            "eid": employee_id or "",
+            "algo": algo,
+            "dim": len(primary),
+            "primary": [round(float(x), 6) for x in primary],
+            "poses": [[round(float(x), 6) for x in p] for p in poses],
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    secret = (settings.SECRET_KEY or "facegate-integrity-key").encode("utf-8")
+    return hmac.new(secret, canonical, hashlib.sha256).hexdigest()
 
 
 class FaceProfile(Base):
@@ -47,7 +84,7 @@ class FaceProfile(Base):
         index=True,
     )
     employee_id: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
-    
+
     # Store embedding vector in native PostgreSQL float array and JSONB
     encoding: Mapped[Any] = mapped_column(ARRAY(Float), nullable=True)
     face_encoding_json: Mapped[Any] = mapped_column(JSONB, nullable=True)
@@ -86,6 +123,17 @@ class FaceProfile(Base):
             return "arcface_512d"
         return "legacy_128d"
 
+    def get_model_version(self) -> str:
+        """Return explicit model version metadata for audit & cross-model safety."""
+        if isinstance(self.face_encoding_json, dict) and self.face_encoding_json.get("model_version"):
+            return str(self.face_encoding_json["model_version"])
+        algo = self.get_algorithm()
+        if algo == "arcface_512d":
+            return "insightface_buffalo_l_w600k_r50"
+        if algo == "sface_128d":
+            return "opencv_yunet2023_sface2021"
+        return algo
+
     def get_encoding_vector(self) -> Optional[List[float]]:
         """Return the primary vector as a Python list of floats."""
         if self.encoding is not None:
@@ -111,8 +159,11 @@ class FaceProfile(Base):
         return [primary] if primary else []
 
     def get_geom_vector(self) -> Tuple[Optional[List[float]], List[List[float]], Optional[str]]:
-        """Return secondary MediaPipe geometry vector, poses, and algo tag if stored alongside deep CNN vector."""
+        """Return secondary geometry vector only if explicitly stored on non-deep legacy profiles."""
         if isinstance(self.face_encoding_json, dict):
+            # Security invariant: deep CNN profiles must NEVER fall back to weak client geometric landmarks
+            if self.face_encoding_json.get("algo") in ("sface_128d", "arcface_512d"):
+                return None, [], None
             gp = self.face_encoding_json.get("geom_primary")
             gposes = self.face_encoding_json.get("geom_poses")
             galgo = self.face_encoding_json.get("geom_algo")
@@ -124,49 +175,142 @@ class FaceProfile(Base):
         return None, [], None
 
     def has_vector(self) -> bool:
-        """Return True if profile has valid encoding vector."""
+        """Return True if profile has valid finite non-zero encoding vector."""
         vec = self.get_encoding_vector()
-        return bool(vec and len(vec) > 0)
+        ok, _ = validate_embedding_vector(vec)
+        return ok
+
+    def verify_integrity(
+        self,
+        expected_user_id: Optional[str] = None,
+        expected_employee_id: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Verify biometric vector integrity, L2 normalization validity, and owner binding.
+        Detects corrupted vectors, modified embeddings, or cross-user DB tampering.
+        """
+        vec = self.get_encoding_vector()
+        ok, reason = validate_embedding_vector(vec)
+        if not ok or vec is None:
+            return False, f"INVALID_VECTOR:{reason}"
+
+        algo = self.get_algorithm()
+        if algo in ("sface_128d", "arcface_512d"):
+            expected_dim = 512 if algo == "arcface_512d" else 128
+            if len(vec) != expected_dim:
+                return False, f"VECTOR_DIM_MISMATCH:{len(vec)}!={expected_dim}"
+            norm = math.sqrt(sum(x * x for x in vec))
+            if not (0.95 <= norm <= 1.05):
+                return False, f"VECTOR_NOT_L2_NORMALIZED:{norm:.4f}"
+
+        if expected_user_id and self.user_id and self.user_id != expected_user_id:
+            return False, "OWNER_USER_ID_MISMATCH"
+        if expected_employee_id and self.employee_id != expected_employee_id:
+            return False, "OWNER_EMPLOYEE_ID_MISMATCH"
+
+        if isinstance(self.face_encoding_json, dict):
+            stored_uid = self.face_encoding_json.get("owner_user_id")
+            stored_eid = self.face_encoding_json.get("owner_employee_id")
+            if stored_uid and self.user_id and stored_uid != self.user_id:
+                return False, "JSON_OWNER_USER_MISMATCH"
+            if stored_eid and stored_eid != self.employee_id:
+                return False, "JSON_OWNER_EMP_MISMATCH"
+
+            stored_hash = self.face_encoding_json.get("integrity_hash")
+            if stored_hash:
+                poses = self.get_pose_vectors()
+                expected_hash = _compute_embedding_hmac(
+                    user_id=stored_uid or self.user_id,
+                    employee_id=stored_eid or self.employee_id,
+                    algo=algo,
+                    primary=vec,
+                    poses=poses,
+                )
+                if not hmac.compare_digest(str(stored_hash), expected_hash):
+                    return False, "INTEGRITY_HASH_TAMPERED"
+
+        return True, "OK"
 
     def set_encoding_vector(
         self,
         vec: List[float],
         pose_vectors: Optional[List[List[float]]] = None,
         algo: Optional[str] = None,
+        model_version: Optional[str] = None,
         geom_vector: Optional[List[float]] = None,
         geom_poses: Optional[List[List[float]]] = None,
         geom_algo: Optional[str] = None,
     ):
-        """Set the primary vector, multi-angle pose gallery, and optional parallel geometry vectors."""
-        clean_vec = [float(x) for x in vec]
-        self.encoding = clean_vec
-        resolved_algo = algo or ("arcface_512d" if len(clean_vec) >= 256 else "legacy_128d")
-        clean_poses = (
-            [[float(x) for x in p] for p in pose_vectors if p]
-            if (pose_vectors and len(pose_vectors) > 0)
-            else [clean_vec]
-        )
-        if algo or (pose_vectors and len(pose_vectors) > 0) or geom_vector:
-            payload_json: Dict[str, Any] = {
-                "primary": clean_vec,
-                "poses": clean_poses,
-                "dim": len(clean_vec),
-                "poses_count": len(clean_poses),
-                "algo": resolved_algo,
-                "version": 2,
-            }
-            if geom_vector:
-                clean_g = [float(x) for x in geom_vector]
-                payload_json["geom_primary"] = clean_g
-                payload_json["geom_poses"] = (
-                    [[float(x) for x in p] for p in geom_poses if p]
-                    if (geom_poses and len(geom_poses) > 0)
-                    else [clean_g]
-                )
-                payload_json["geom_algo"] = geom_algo or "geom_v2_128d"
-            self.face_encoding_json = payload_json
+        """
+        Set the primary vector and multi-angle pose gallery with strict L2 normalization
+        and cryptographic HMAC-SHA256 integrity hash bound to this profile's owner.
+        """
+        resolved_algo = algo or ("arcface_512d" if len(vec) >= 256 else "legacy_128d")
+        should_normalize = resolved_algo in ("sface_128d", "arcface_512d", "geom_v2_128d")
+
+        if should_normalize:
+            clean_vec = l2_normalize(vec)
         else:
-            self.face_encoding_json = clean_vec
+            ok, reason = validate_embedding_vector(vec)
+            if not ok:
+                raise ValueError(f"Invalid face embedding vector: {reason}")
+            clean_vec = [round(float(x), 6) for x in vec]
+
+        self.encoding = clean_vec
+
+        if pose_vectors and len(pose_vectors) > 0:
+            clean_poses = [
+                l2_normalize(p) if should_normalize else [round(float(x), 6) for x in p]
+                for p in pose_vectors
+                if p and len(p) == len(clean_vec)
+            ]
+            if not clean_poses:
+                clean_poses = [clean_vec]
+        else:
+            clean_poses = [clean_vec]
+
+        integrity_hash = _compute_embedding_hmac(
+            user_id=self.user_id,
+            employee_id=self.employee_id,
+            algo=resolved_algo,
+            primary=clean_vec,
+            poses=clean_poses,
+        )
+
+        resolved_model_version = model_version or (
+            "insightface_buffalo_l_w600k_r50" if resolved_algo == "arcface_512d"
+            else "opencv_yunet2023_sface2021" if resolved_algo == "sface_128d"
+            else resolved_algo
+        )
+
+        payload_json: Dict[str, Any] = {
+            "primary": clean_vec,
+            "poses": clean_poses,
+            "dim": len(clean_vec),
+            "poses_count": len(clean_poses),
+            "algo": resolved_algo,
+            "algorithm": resolved_algo,
+            "model_version": resolved_model_version,
+            "normalized": should_normalize,
+            "owner_user_id": self.user_id,
+            "owner_employee_id": self.employee_id,
+            "integrity_hash": integrity_hash,
+            "version": 3,
+        }
+
+        # Never attach weak geometric fallback vectors onto deep CNN profiles
+        if geom_vector and resolved_algo not in ("sface_128d", "arcface_512d"):
+            clean_g = l2_normalize(geom_vector)
+            payload_json["geom_primary"] = clean_g
+            payload_json["geom_poses"] = (
+                [l2_normalize(p) for p in geom_poses if p]
+                if (geom_poses and len(geom_poses) > 0)
+                else [clean_g]
+            )
+            payload_json["geom_algo"] = geom_algo or "geom_v2_128d"
+
+        self.face_encoding_json = payload_json
+
         if len(clean_vec) == 512:
             self.embedding = clean_vec
         else:
@@ -182,9 +326,9 @@ class FaceProfile(Base):
         return None
 
     def set_embedding_512(self, vec: List[float]):
-        """Set 512D ArcFace embedding vector for pgvector."""
+        """Set L2-normalized 512D ArcFace embedding vector for pgvector."""
         if vec and len(vec) == 512:
-            self.embedding = [float(x) for x in vec]
+            self.embedding = l2_normalize(vec)
 
     def __repr__(self) -> str:
         return f"<FaceProfile(employee_id='{self.employee_id}', status='{self.status}')>"
