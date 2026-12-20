@@ -1,11 +1,11 @@
 "use client";
 
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import Link from "next/link";
 import { Sidebar } from "@/components/navigation/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
-import { api } from "@/lib/api";
-import { getSession, normalizeRole } from "@/lib/auth";
+import { api, ApiUserItem } from "@/lib/api";
+import { getSession, normalizeRole, updateSessionUser } from "@/lib/auth";
 import {
   headPoseDetector,
   HeadPoseStep,
@@ -35,11 +35,43 @@ interface EmployeeProfile {
   avatar_url?: string;
 }
 
+type EmployeeListFilter = "UNENROLLED" | "ALL" | "ENROLLED" | "LOCKED";
+
+function normalizeSearchText(value: string | null | undefined): string {
+  return (value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .toLowerCase()
+    .trim();
+}
+
+function getInitials(name: string | null | undefined): string {
+  const parts = (name || "").trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "NV";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
 export default function FaceRegistrationPage() {
-  // Input state
+  // Input & verification state
   const [employeeId, setEmployeeId] = useState<string>("");
   const [isStaffOnly, setIsStaffOnly] = useState<boolean>(false);
+  const [isAdminUser, setIsAdminUser] = useState<boolean>(false);
   const [verifiedEmployee, setVerifiedEmployee] = useState<EmployeeProfile | null>(null);
+  const [allowOverwrite, setAllowOverwrite] = useState<boolean>(false);
+  const [showManualInput, setShowManualInput] = useState<boolean>(false);
+  const [confirmDeleteOldFace, setConfirmDeleteOldFace] = useState<boolean>(false);
+  const [isDeletingOldFace, setIsDeletingOldFace] = useState<boolean>(false);
+
+  // Employee directory picker state (eliminates manual ID memorization/typing)
+  const [employees, setEmployees] = useState<ApiUserItem[]>([]);
+  const [isLoadingEmployees, setIsLoadingEmployees] = useState<boolean>(false);
+  const [employeesError, setEmployeesError] = useState<string | null>(null);
+  const [employeeSearch, setEmployeeSearch] = useState<string>("");
+  const [departmentFilter, setDepartmentFilter] = useState<string>("ALL");
+  const [listFilter, setListFilter] = useState<EmployeeListFilter>("UNENROLLED");
 
   // Stepper Status: Step 1 (Xác thực nhân viên), Step 2 (Kiểm tra camera), Step 3 (Ghi nhận khuôn mặt)
   const [step1Status, setStep1Status] = useState<"pending" | "completed" | "error">("pending");
@@ -67,16 +99,15 @@ export default function FaceRegistrationPage() {
   const [cameraResolution, setCameraResolution] = useState<string>("Chưa kết nối");
   const [isCameraActive, setIsCameraActive] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
-
-  // Camera Diagnostic Mode (Cho phép kiểm tra đầy đủ các ca ngoại lệ phần cứng IT02-06 đến IT02-10)
-  const [cameraTestMode, setCameraTestMode] = useState<string>("NORMAL");
+  const [cameraTestMode] = useState<string>("NORMAL");
 
   // Captured photo preview
   const [, setCapturedPhotoUrl] = useState<string | null>(null);
 
-  // Error & Success Banner State
+  // Banner States (Error, Info, Success)
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [errorGuidance, setErrorGuidance] = useState<string | null>(null);
+  const [infoMessage, setInfoMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   // Video and Canvas refs
@@ -110,7 +141,6 @@ export default function FaceRegistrationPage() {
 
       const activeIdx = overrideIndex !== undefined ? overrideIndex : cameraIndex;
 
-      // ── IT02-06: Chỉ số camera không hợp lệ ──
       if (activeIdx < 0 || testMode === "TEST_INVALID_INDEX") {
         const msg = "Chỉ số camera không hợp lệ";
         setCameraError(msg);
@@ -121,23 +151,21 @@ export default function FaceRegistrationPage() {
         return;
       }
 
-      // ── IT02-08: Không có quyền truy cập camera (Test Case giả định quyền bị từ chối) ──
       if (testMode === "TEST_PERMISSION_DENIED") {
         const msg = "Không có quyền truy cập camera";
         setCameraError(msg);
         setErrorMessage(msg);
-        setErrorGuidance("Vui lòng cho phép quyền truy cập camera trong cài đặt trình duyệt (biểu tượng ổ khóa trên thanh địa chỉ) hoặc cài đặt Quyền riêng tư của Hệ điều hành.");
+        setErrorGuidance("Vui lòng cho phép quyền truy cập camera trong cài đặt trình duyệt.");
         setStep2Status("error");
         toast.error(msg, "TỪ CHỐI QUYỀN (IT02-08)");
         return;
       }
 
-      // ── IT02-07: Camera không được mở (Thiết bị bị chiếm dụng hoặc không khả dụng) ──
       if (testMode === "TEST_CANNOT_OPEN") {
         const msg = "Không thể mở camera";
         setCameraError(msg);
         setErrorMessage(msg);
-        setErrorGuidance("Camera bị ngắt kết nối hoặc đang được ứng dụng khác sử dụng. Vui lòng tắt các ứng dụng khác đang chiếm camera và bấm 'Kiểm tra lại camera'.");
+        setErrorGuidance("Camera bị ngắt kết nối hoặc đang được ứng dụng khác sử dụng.");
         setStep2Status("error");
         toast.error(msg, "LỖI MỞ THIẾT BỊ (IT02-07)");
         return;
@@ -159,7 +187,6 @@ export default function FaceRegistrationPage() {
         try {
           stream = await navigator.mediaDevices.getUserMedia(constraints);
         } catch {
-          // Fallback to basic constraint if strict or ideal resolution times out
           stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
         }
         streamRef.current = stream;
@@ -169,20 +196,18 @@ export default function FaceRegistrationPage() {
           await videoRef.current.play().catch(() => { });
         }
 
-        // Kiểm tra độ phân giải thực tế của camera stream
         const track = stream.getVideoTracks()[0];
         const settings = track.getSettings();
         const curW = settings.width || 1280;
         const curH = settings.height || 720;
 
-        // ── IT02-10: Độ phân giải camera không hợp lệ ──
         if (curW < 640 || curH < 480 || testMode === "TEST_LOW_RES") {
           stopCameraTracks();
           const msg = "Độ phân giải hình ảnh camera không hợp lệ";
           setCameraResolution(`${curW} × ${curH} (Không đạt chuẩn)`);
           setCameraError(msg);
           setErrorMessage(msg);
-          setErrorGuidance(`Camera đang trả về độ phân giải ${curW}×${curH}, thấp hơn mức yêu cầu tối thiểu (640×480). Vui lòng chọn camera có độ phân giải cao hơn.`);
+          setErrorGuidance(`Camera đang trả về độ phân giải ${curW}×${curH}, thấp hơn mức yêu cầu tối thiểu (640×480).`);
           setStep2Status("error");
           toast.error(msg, "ĐỘ PHÂN GIẢI THẤP (IT02-10)");
           return;
@@ -196,7 +221,6 @@ export default function FaceRegistrationPage() {
         stopCameraTracks();
         const errName = err instanceof Error ? err.name : "";
 
-        // IT02-08: Không có quyền truy cập camera
         if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
           const msg = "Không có quyền truy cập camera";
           setCameraError(msg);
@@ -207,7 +231,6 @@ export default function FaceRegistrationPage() {
           return;
         }
 
-        // IT02-07: Camera không được mở
         const msg = "Không thể mở camera";
         setCameraError(msg);
         setErrorMessage(msg);
@@ -219,7 +242,7 @@ export default function FaceRegistrationPage() {
     [cameraIndex, stopCameraTracks]
   );
 
-  // Initialize camera and enumerate devices on mount
+  // Initialize camera device list on mount
   useEffect(() => {
     if (typeof navigator !== "undefined" && navigator.mediaDevices?.enumerateDevices) {
       navigator.mediaDevices
@@ -239,49 +262,151 @@ export default function FaceRegistrationPage() {
     };
   }, [stopCameraTracks]);
 
-  // Handle employeeId text input changes:
-  // "Không hiển thị dữ liệu nhân viên cũ khi mã nhân viên mới chưa được xác thực thành công"
+  // Load full employee directory for instant 1-click selection (non-STAFF)
+  const loadEmployees = useCallback(async () => {
+    setIsLoadingEmployees(true);
+    setEmployeesError(null);
+    try {
+      const firstPage = await api.users.list({ page: 1, limit: 100 });
+      let allItems: ApiUserItem[] = firstPage.items || [];
+      const totalPages = firstPage.total_pages || 1;
+      if (totalPages > 1) {
+        const restPages = await Promise.all(
+          Array.from({ length: totalPages - 1 }, (_, i) => api.users.list({ page: i + 2, limit: 100 }))
+        );
+        for (const res of restPages) {
+          if (res.items?.length) allItems = allItems.concat(res.items);
+        }
+      }
+      setEmployees(allItems);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Không tải được danh sách nhân viên";
+      setEmployeesError(msg);
+    } finally {
+      setIsLoadingEmployees(false);
+    }
+  }, []);
+
+  const departments = useMemo(() => {
+    const set = new Set<string>();
+    for (const emp of employees) {
+      const dept = (emp.department || "").trim();
+      if (dept) set.add(dept);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "vi"));
+  }, [employees]);
+
+  const listCounts = useMemo(() => {
+    let unenrolled = 0;
+    let enrolled = 0;
+    let locked = 0;
+    for (const emp of employees) {
+      const st = (emp.status || "").toUpperCase();
+      const isLocked = st === "LOCKED" || st === "BLOCKED" || st === "INACTIVE";
+      if (isLocked) {
+        locked += 1;
+      } else if (emp.has_face_profile) {
+        enrolled += 1;
+      } else {
+        unenrolled += 1;
+      }
+    }
+    return { total: employees.length, unenrolled, enrolled, locked };
+  }, [employees]);
+
+  const filteredEmployees = useMemo(() => {
+    const q = normalizeSearchText(employeeSearch);
+    const items = employees.filter((emp) => {
+      const st = (emp.status || "").toUpperCase();
+      const isLocked = st === "LOCKED" || st === "BLOCKED" || st === "INACTIVE";
+      const hasFace = Boolean(emp.has_face_profile);
+
+      if (listFilter === "UNENROLLED" && (isLocked || hasFace)) return false;
+      if (listFilter === "ENROLLED" && (isLocked || !hasFace)) return false;
+      if (listFilter === "LOCKED" && !isLocked) return false;
+
+      if (departmentFilter !== "ALL" && (emp.department || "").trim() !== departmentFilter) {
+        return false;
+      }
+
+      if (!q) return true;
+      const haystack = normalizeSearchText(
+        `${emp.full_name} ${emp.employee_id} ${emp.department || ""} ${emp.position || ""} ${emp.email || ""}`
+      );
+      return haystack.includes(q);
+    });
+
+    // Prioritize WAITING / unenrolled ACTIVE users first, then alphabetical
+    return items.sort((a, b) => {
+      const score = (u: ApiUserItem) => {
+        const st = (u.status || "").toUpperCase();
+        if (st === "LOCKED" || st === "BLOCKED" || st === "INACTIVE") return 3;
+        if (u.has_face_profile) return 2;
+        if (st === "WAITING" || st === "PENDING") return 0;
+        return 1;
+      };
+      const diff = score(a) - score(b);
+      if (diff !== 0) return diff;
+      return (a.full_name || "").localeCompare(b.full_name || "", "vi");
+    });
+  }, [employees, employeeSearch, departmentFilter, listFilter]);
+
   const handleInputChange = (val: string) => {
     setEmployeeId(val);
-    if (verifiedEmployee) {
+    setAllowOverwrite(false);
+    setConfirmDeleteOldFace(false);
+    if (verifiedEmployee || errorMessage || infoMessage || successMessage) {
       setVerifiedEmployee(null);
       setStep1Status("pending");
       setStep3Status("pending");
       setErrorMessage(null);
       setErrorGuidance(null);
+      setInfoMessage(null);
       setSuccessMessage(null);
     }
   };
 
   // ───────────────────────────────────────────────────────────────────────────
-  // Business Logic: "Kiểm tra thông tin" Button Click
-  // Aligned 100% with IT02-01 -> IT02-05 via Database Backend API
+  // Verify Employee Eligibility via Backend API (1-Click List or Manual Entry)
   // ───────────────────────────────────────────────────────────────────────────
   const handleVerifyEmployee = async (overrideId?: string) => {
     setErrorMessage(null);
     setErrorGuidance(null);
+    setInfoMessage(null);
     setSuccessMessage(null);
+    setAllowOverwrite(false);
+    setConfirmDeleteOldFace(false);
+    setStep3Status("pending");
+    setPoseScanState("idle");
+    setActivePoseIdx(0);
+    setPoseScores([0, 0, 0, 0, 0]);
+    setHeadPoseAnalysis(null);
+    frontalVectorRef.current = null;
+    frontalPhotoRef.current = null;
+    posePhotosRef.current = [];
+    poseFrameVectorsRef.current = [[], [], [], [], []];
     setIsVerifying(true);
 
-    const targetId = typeof overrideId === "string" ? overrideId : employeeId;
+    const rawId = typeof overrideId === "string" ? overrideId : employeeId;
+    const cleanId = rawId.trim().toUpperCase();
+    if (cleanId) {
+      setEmployeeId(cleanId);
+    }
 
-    // ── IT02-01: Không nhập mã nhân viên (None, "", "   ") ──
-    if (!targetId || targetId.trim() === "") {
+    if (!cleanId) {
       setIsVerifying(false);
       setStep1Status("error");
       setVerifiedEmployee(null);
       stopCameraTracks();
       const msg = "Mã nhân viên không được để trống";
       setErrorMessage(msg);
-      setErrorGuidance("Vui lòng nhập mã định danh nhân viên theo cú pháp EMP-xxxx trước khi thực hiện xác thực.");
+      setErrorGuidance("Vui lòng chọn một nhân viên từ danh sách hoặc nhập mã hợp lệ (VD: EMP-2045).");
       toast.error(msg, "LỖI XÁC THỰC (IT02-01)");
       return;
     }
 
-    const cleanId = targetId.trim();
-
-    // ── IT02-02: Nhập mã nhân viên sai định dạng (VD: "ABC-1@", "12345", ...) ──
-    const standardRegex = /^EMP-[A-Za-z0-9\-_]{2,26}$/;
+    // Đồng bộ regex với Backend: ^[A-Za-z]{2,10}-[A-Za-z0-9-_]{2,26}$ (EMP-..., SEC-..., MGR-..., DEV-...)
+    const standardRegex = /^[A-Za-z]{2,10}-[A-Za-z0-9\-_]{2,26}$/;
     if (!standardRegex.test(cleanId) || cleanId.includes("@")) {
       setIsVerifying(false);
       setStep1Status("error");
@@ -289,12 +414,11 @@ export default function FaceRegistrationPage() {
       stopCameraTracks();
       const msg = "Định dạng mã nhân viên không hợp lệ";
       setErrorMessage(msg);
-      setErrorGuidance("Mã nhân viên phải bắt đầu bằng 'EMP-' và chỉ chứa chữ cái, số, dấu gạch nối (Ví dụ: EMP-2045). Không được chứa ký tự đặc biệt như '@'.");
+      setErrorGuidance("Mã nhân viên phải gồm tiền tố chữ cái và dấu gạch nối (VD: EMP-2045, SEC-0001, MGR-0001), không chứa ký tự đặc biệt như '@'.");
       toast.error(msg, "LỖI ĐỊNH DẠNG (IT02-02)");
       return;
     }
 
-    // ── Call Real Backend API querying PostgreSQL directly ──
     try {
       const res = await api.faces.preCheck(cleanId);
 
@@ -304,7 +428,7 @@ export default function FaceRegistrationPage() {
         setVerifiedEmployee(null);
         stopCameraTracks();
         setErrorMessage(res.message || "Không tìm thấy nhân viên");
-        setErrorGuidance(`Mã nhân viên '${cleanId}' không tồn tại trong cơ sở dữ liệu FaceGate. Vui lòng kiểm tra lại danh sách nhân sự tại trang Nhân sự.`);
+        setErrorGuidance(`Mã nhân viên '${cleanId}' không tồn tại trong cơ sở dữ liệu FaceGate. Vui lòng chọn từ danh sách nhân sự.`);
         toast.error(res.message || "Không tìm thấy nhân viên", "CSDL KHÔNG TỒN TẠI (IT02-03)");
         setIsVerifying(false);
         return;
@@ -313,7 +437,6 @@ export default function FaceRegistrationPage() {
       // IT02-05: Nhân viên ngừng hoạt động (INACTIVE) hoặc bị khóa (BLOCKED / LOCKED)
       if (!res.valid && res.reason === "ACCOUNT_LOCKED") {
         setStep1Status("error");
-        // Hiển thị thông tin thực tế từ DB để người dùng xác nhận nhưng từ chối đăng ký và khóa camera
         setVerifiedEmployee({
           id: res.id,
           employee_id: res.employee_id || cleanId,
@@ -330,16 +453,16 @@ export default function FaceRegistrationPage() {
         });
         stopCameraTracks();
         setErrorMessage(res.message || "Nhân viên đang ở trạng thái ngừng hoạt động/bị khóa");
-        setErrorGuidance(`Nhân viên '${res.user_name || res.full_name}' đang ở trạng thái '${res.status}'. Tài khoản bị vô hiệu hóa không được phép đăng ký dữ liệu sinh trắc học.`);
+        setErrorGuidance(`Nhân viên '${res.user_name || res.full_name}' đang ở trạng thái '${res.status}'. Tài khoản bị vô hiệu hóa không được phép đăng ký sinh trắc học.`);
         toast.error(res.message || "Nhân viên đang ở trạng thái ngừng hoạt động/bị khóa", "TỪ CHỐI ĐĂNG KÝ (IT02-05)");
         setIsVerifying(false);
         return;
       }
 
-      // IT02-04: Nhân viên đã đăng ký khuôn mặt trước đó
+      // IT02-04: Nhân viên đã có dữ liệu khuôn mặt -> hiển thị thông báo trung tính + nút thao tác nhanh cho Admin
       if (!res.valid && (res.reason === "ALREADY_ENROLLED" || res.already_enrolled)) {
-        setStep1Status("error");
-        setVerifiedEmployee({
+        setStep1Status("pending");
+        const enrolledEmp: EmployeeProfile = {
           id: res.id,
           employee_id: res.employee_id || cleanId,
           user_name: res.user_name || res.full_name || "",
@@ -352,16 +475,32 @@ export default function FaceRegistrationPage() {
           status: (res.status as EmployeeProfile["status"]) || "ACTIVE",
           face_enrolled: true,
           avatar_url: res.avatar_url,
-        });
+        };
+        setVerifiedEmployee(enrolledEmp);
         stopCameraTracks();
-        setErrorMessage(res.message || "Nhân viên đã đăng ký khuôn mặt trước đó");
-        setErrorGuidance(`Nhân viên '${res.user_name || res.full_name}' đã có hồ sơ khuôn mặt hiệu lực trong CSDL. Hệ thống không tự động ghi đè dữ liệu khuôn mặt cũ để đảm bảo tính an toàn.`);
-        toast.error(res.message || "Nhân viên đã đăng ký khuôn mặt trước đó", "ĐÃ TỒN TẠI KHUÔN MẶT (IT02-04)");
+        const sessionNow = getSession();
+        const roleNow = sessionNow ? normalizeRole(sessionNow.user.role) : "";
+        const canAdminManage = isAdminUser || Boolean(sessionNow && (roleNow === "ADMIN" || sessionNow.user.permissions?.includes("*")));
+        if (roleNow === "STAFF") {
+          setStep1Status("completed");
+          setStep3Status("completed");
+          setSuccessMessage(
+            `Face ID của bạn (${enrolledEmp.user_name} • ${enrolledEmp.employee_id}) đã được đăng ký và đang hoạt động. Nếu cần cập nhật lại khuôn mặt, vui lòng liên hệ Quản trị viên.`
+          );
+        } else {
+          setInfoMessage(
+            `Nhân viên "${enrolledEmp.user_name}" (${enrolledEmp.employee_id}) đã có hồ sơ khuôn mặt trong CSDL. ${
+              canAdminManage
+                ? "Bạn có thể chọn 'Đăng ký lại (Ghi đè)' hoặc 'Xóa Face ID cũ' ngay trên thẻ nhân viên bên dưới."
+                : "Liên hệ Quản trị viên nếu cần cập nhật lại khuôn mặt."
+            }`
+          );
+          toast.info(`${enrolledEmp.user_name} đã có Face ID`, "ĐÃ ĐĂNG KÝ TRƯỚC ĐÓ");
+        }
         setIsVerifying(false);
         return;
       }
 
-      // Other rejected reasons
       if (!res.valid) {
         setStep1Status("error");
         setVerifiedEmployee(null);
@@ -390,7 +529,7 @@ export default function FaceRegistrationPage() {
 
       setVerifiedEmployee(validEmp);
       setStep1Status("completed");
-      setSuccessMessage(`Đã xác thực nhân viên "${validEmp.user_name}" (${validEmp.employee_id}) thành công từ CSDL. Sẵn sàng thu nạp khuôn mặt.`);
+      setSuccessMessage(`Đã xác thực "${validEmp.user_name}" (${validEmp.employee_id}). Sẵn sàng thu nạp khuôn mặt 5 góc.`);
       toast.success(`Xác thực nhân viên ${validEmp.user_name} thành công!`, "HỢP LỆ");
 
       // Khởi động luồng Camera sau khi xác thực thành công
@@ -407,31 +546,120 @@ export default function FaceRegistrationPage() {
     }
   };
 
-  // Tự động điền và xác thực mã nhân viên nếu tài khoản là STAFF
+  // Khởi tạo quyền tài khoản, danh sách nhân viên và query param (?employee_id=...)
   useEffect(() => {
     const session = getSession();
-    if (session && normalizeRole(session.user.role) === "STAFF" && session.user.employee_id) {
-      const empId = session.user.employee_id;
-      let active = true;
-      Promise.resolve().then(() => {
-        if (!active) return;
+    const role = session ? normalizeRole(session.user.role) : "";
+    const isAdmin = Boolean(session && (role === "ADMIN" || session.user.permissions?.includes("*")));
+    let active = true;
+
+    Promise.resolve().then(() => {
+      if (!active) return;
+      setIsAdminUser(isAdmin);
+
+      if (session && role === "STAFF" && session.user.employee_id) {
+        const empId = session.user.employee_id;
         setIsStaffOnly(true);
+        setShowManualInput(true);
         setEmployeeId(empId);
         void handleVerifyEmployee(empId);
-      });
-      return () => {
-        active = false;
-      };
-    }
-    return undefined;
+        return;
+      }
+
+      void loadEmployees();
+
+      if (typeof window !== "undefined") {
+        const params = new URLSearchParams(window.location.search);
+        const preselectId = params.get("employee_id")?.trim();
+        if (preselectId) {
+          setEmployeeId(preselectId);
+          void handleVerifyEmployee(preselectId);
+        }
+      }
+    });
+
+    return () => {
+      active = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // ───────────────────────────────────────────────────────────────────────────
-  // Business Logic: "Chụp và đăng ký khuôn mặt" Button Click
-  // Validates conditions, captures avatar, saves to DB, stores pendingUser,
-  // and redirects to /users/enroll (Face Enrollment flow identical to user registration)
-  // ───────────────────────────────────────────────────────────────────────────
+  const handleEnableOverwrite = () => {
+    if (!verifiedEmployee) return;
+    setAllowOverwrite(true);
+    setConfirmDeleteOldFace(false);
+    setStep1Status("completed");
+    setErrorMessage(null);
+    setErrorGuidance(null);
+    setInfoMessage(null);
+    setSuccessMessage(
+      `Đã bật chế độ đăng ký lại (ghi đè) cho "${verifiedEmployee.user_name}" (${verifiedEmployee.employee_id}). Sẵn sàng quét 5 góc mới.`
+    );
+    toast.info(`Đã mở khóa chế độ ghi đè khuôn mặt cho ${verifiedEmployee.user_name}`, "ĐĂNG KÝ LẠI");
+    startCamera(selectedDeviceId, cameraIndex, cameraTestMode);
+  };
+
+  const handleDeleteOldFace = async () => {
+    if (!verifiedEmployee) return;
+    if (!confirmDeleteOldFace) {
+      setConfirmDeleteOldFace(true);
+      return;
+    }
+
+    setIsDeletingOldFace(true);
+    try {
+      await api.faces.delete(verifiedEmployee.employee_id);
+      setConfirmDeleteOldFace(false);
+      setAllowOverwrite(false);
+      setVerifiedEmployee((prev) => (prev ? { ...prev, face_enrolled: false } : prev));
+      setEmployees((prev) =>
+        prev.map((item) =>
+          item.employee_id === verifiedEmployee.employee_id
+            ? { ...item, has_face_profile: false, face_status: "missing" }
+            : item
+        )
+      );
+      setStep1Status("completed");
+      setInfoMessage(null);
+      setErrorMessage(null);
+      setErrorGuidance(null);
+      setSuccessMessage(
+        `Đã xóa hồ sơ khuôn mặt cũ của "${verifiedEmployee.user_name}" (${verifiedEmployee.employee_id}). Camera đã sẵn sàng để đăng ký mới.`
+      );
+      toast.success(`Đã xóa Face ID cũ của ${verifiedEmployee.user_name}`, "ĐÃ XÓA FACE ID");
+      startCamera(selectedDeviceId, cameraIndex, cameraTestMode);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Không thể xóa dữ liệu khuôn mặt cũ";
+      setErrorMessage(msg);
+      toast.error(msg, "LỖI XÓA FACE ID");
+    } finally {
+      setIsDeletingOldFace(false);
+    }
+  };
+
+  const handleResetForNextEmployee = () => {
+    stopCameraTracks();
+    setEmployeeId("");
+    setVerifiedEmployee(null);
+    setAllowOverwrite(false);
+    setConfirmDeleteOldFace(false);
+    setStep1Status("pending");
+    setStep2Status("pending");
+    setStep3Status("pending");
+    setPoseScanState("idle");
+    setActivePoseIdx(0);
+    setPoseScores([0, 0, 0, 0, 0]);
+    setHeadPoseAnalysis(null);
+    setErrorMessage(null);
+    setErrorGuidance(null);
+    setInfoMessage(null);
+    setSuccessMessage(null);
+    frontalVectorRef.current = null;
+    frontalPhotoRef.current = null;
+    posePhotosRef.current = [];
+    poseFrameVectorsRef.current = [[], [], [], [], []];
+  };
+
   // Lưu hồ sơ khuôn mặt 5 góc vào CSDL sau khi hoàn tất 5 tư thế
   const complete5AngleEnrollment = useCallback(async () => {
     if (!verifiedEmployee) return;
@@ -475,11 +703,28 @@ export default function FaceRegistrationPage() {
         vector_algo: GEOMETRIC_VECTOR_ALGO,
         samples_count: Math.max(5, poseImgs.length),
         quality_score: 0.98,
+        overwrite: allowOverwrite,
       });
 
       setStep3Status("completed");
+      setAllowOverwrite(false);
+      setInfoMessage(null);
+      if (isStaffOnly) {
+        updateSessionUser({ status: "ACTIVE", has_face_registration: true });
+      }
       setVerifiedEmployee((prev) => (prev ? { ...prev, face_enrolled: true, status: "ACTIVE" } : prev));
-      setSuccessMessage(`Đã đăng ký thành công khuôn mặt 5 góc cho "${verifiedEmployee.user_name}" (${verifiedEmployee.employee_id})!`);
+      setEmployees((prev) =>
+        prev.map((item) =>
+          item.employee_id === verifiedEmployee.employee_id
+            ? { ...item, has_face_profile: true, face_status: "ok", status: "ACTIVE" }
+            : item
+        )
+      );
+      setSuccessMessage(
+        isStaffOnly
+          ? `Đã hoàn tất đăng ký khuôn mặt 5 góc! Tài khoản "${verifiedEmployee.user_name}" (${verifiedEmployee.employee_id}) đã được kích hoạt (ACTIVE) để chấm công & mở cửa.`
+          : `Đã đăng ký thành công khuôn mặt 5 góc cho "${verifiedEmployee.user_name}" (${verifiedEmployee.employee_id})!`
+      );
       soundEngine.play("GRANTED");
       toast.success(`Đăng ký khuôn mặt 5 góc thành công cho ${verifiedEmployee.user_name}!`, "HOÀN TẤT FACE ID");
       stopCameraTracks();
@@ -492,7 +737,7 @@ export default function FaceRegistrationPage() {
     } finally {
       setIsEnrolling(false);
     }
-  }, [verifiedEmployee, stopCameraTracks]);
+  }, [verifiedEmployee, allowOverwrite, isStaffOnly, stopCameraTracks]);
 
   // Vòng lặp nhận diện MediaPipe 5 góc mặt
   useEffect(() => {
@@ -524,7 +769,6 @@ export default function FaceRegistrationPage() {
           }
 
           if (frame.poseStatus === "PASSED") {
-            // Chụp ảnh đại diện chuẩn (không lật gương) cho từng góc mặt (0..4) để trích xuất đa góc Deep CNN
             const c = canvasRef.current || document.createElement("canvas");
             c.width = video.videoWidth || 640;
             c.height = video.videoHeight || 480;
@@ -569,15 +813,16 @@ export default function FaceRegistrationPage() {
   const handleCaptureAndEnroll = async () => {
     setErrorMessage(null);
     setErrorGuidance(null);
+    setInfoMessage(null);
     setSuccessMessage(null);
 
     if (!verifiedEmployee || step1Status !== "completed") {
-      setErrorMessage("Vui lòng nhập mã và bấm 'Kiểm tra thông tin' trước khi đăng ký!");
-      toast.warning("Chưa xác thực thông tin nhân viên!", "YÊU CẦU THÔNG TIN");
+      setErrorMessage("Vui lòng chọn nhân viên từ danh sách hoặc nhập mã hợp lệ trước khi đăng ký!");
+      toast.warning("Chưa chọn hoặc xác thực nhân viên!", "YÊU CẦU THÔNG TIN");
       return;
     }
 
-    if (verifiedEmployee.face_enrolled) {
+    if (verifiedEmployee.face_enrolled && !allowOverwrite) {
       setErrorMessage("Nhân viên đã đăng ký khuôn mặt trước đó");
       toast.error("Nhân viên đã đăng ký khuôn mặt trước đó", "KHÔNG THỂ ĐĂNG KÝ");
       return;
@@ -614,7 +859,6 @@ export default function FaceRegistrationPage() {
       return;
     }
 
-    // Bắt đầu phiên quét 5 góc mặt
     frontalVectorRef.current = null;
     frontalPhotoRef.current = null;
     setPoseScores([0, 0, 0, 0, 0]);
@@ -625,50 +869,22 @@ export default function FaceRegistrationPage() {
     toast.info("Bắt đầu thu nạp 5 góc mặt. Vui lòng nhìn thẳng vào camera!", "QUÉT 5 GÓC MẶT");
   };
 
-  // Re-check Camera Button Handler
   const handleRecheckCamera = () => {
     toast.info("Đang kiểm tra và khởi động lại thiết bị camera...", "KIỂM TRA CAMERA");
     startCamera(selectedDeviceId, cameraIndex, cameraTestMode);
   };
 
-  // Switch Camera Test Scenario (Hỗ trợ kiểm thử thực tế IT02-06 đến IT02-10)
-  const handleTestModeChange = (newMode: string) => {
-    setCameraTestMode(newMode);
-    setErrorMessage(null);
-    setErrorGuidance(null);
-
-    if (newMode === "TEST_INVALID_INDEX") {
-      startCamera(selectedDeviceId, -1, newMode);
-    } else if (newMode === "TEST_PERMISSION_DENIED") {
-      startCamera(selectedDeviceId, cameraIndex, newMode);
-    } else if (newMode === "TEST_CANNOT_OPEN") {
-      startCamera(selectedDeviceId, cameraIndex, newMode);
-    } else if (newMode === "TEST_LOW_RES") {
-      startCamera(selectedDeviceId, cameraIndex, newMode);
-    } else {
-      // Normal
-      startCamera(selectedDeviceId, cameraIndex, "NORMAL");
-    }
-  };
-
   return (
     <div style={{ display: "flex", height: "100vh", background: "var(--bg-primary)", color: "var(--text-primary)", overflow: "hidden" }}>
-      {/* Standard System Sidebar */}
       <Sidebar />
 
-      {/* Main Content Area with Standard System TopBar */}
       <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden", background: "var(--bg-primary)" }}>
-        {/* Standard System TopBar */}
         <TopBar />
 
-        {/* Hidden Canvas for Frame Capture */}
         <canvas ref={canvasRef} style={{ display: "none" }} />
 
-        {/* Scrollable Main Body in Dark Theme */}
         <main style={{ flex: 1, overflowY: "auto", padding: "28px 36px 40px", display: "flex", flexDirection: "column", gap: 22 }}>
-          {/* ───────────────────────────────────────────────────────────────── */}
-          {/* Synchronized System Page Header (FaceGate AI Standard)             */}
-          {/* ───────────────────────────────────────────────────────────────── */}
+          {/* Page Header */}
           <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", flexWrap: "wrap", gap: 16 }}>
             <div>
               <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
@@ -698,18 +914,17 @@ export default function FaceRegistrationPage() {
                     color: "var(--accent-teal)",
                   }}
                 >
-                  PostgreSQL 512-D
+                  Deep CNN + PAD
                 </span>
               </div>
               <h1 style={{ fontSize: 26, fontWeight: 800, color: "var(--text-primary)", letterSpacing: "-0.5px", margin: 0 }}>
                 Đăng ký khuôn mặt
               </h1>
               <p style={{ color: "var(--text-secondary)", marginTop: 6, fontSize: 13.5, margin: "6px 0 0" }}>
-                Xác thực nhân viên từ CSDL, kiểm tra camera an toàn và thu nạp vector đặc trưng 512 chiều theo chuẩn IT02-01 đến IT02-10.
+                Chọn nhanh nhân viên từ danh sách (hoặc tìm theo tên/mã/phòng ban), kiểm tra camera và thu nạp sinh trắc học 5 góc mặt.
               </p>
             </div>
 
-            {/* Quick Actions & Live Core Status Pill */}
             <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               <div
                 style={{
@@ -763,9 +978,7 @@ export default function FaceRegistrationPage() {
             </div>
           </div>
 
-          {/* ───────────────────────────────────────────────────────────────── */}
-          {/* 3-Step Flow Stepper in Unified Dark Theme                          */}
-          {/* ───────────────────────────────────────────────────────────────── */}
+          {/* 3-Step Flow Stepper */}
           <div
             style={{
               background: "linear-gradient(180deg, rgba(17, 24, 39, 0.95) 0%, rgba(13, 19, 33, 0.95) 100%)",
@@ -778,7 +991,6 @@ export default function FaceRegistrationPage() {
               boxShadow: "0 8px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.05)",
             }}
           >
-            {/* Step 1 */}
             <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
               <div
                 style={{
@@ -803,7 +1015,7 @@ export default function FaceRegistrationPage() {
                 1
               </div>
               <div>
-                <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-primary)" }}>Xác thực nhân viên</div>
+                <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-primary)" }}>Chọn &amp; xác thực nhân viên</div>
                 <div
                   style={{
                     fontSize: 11.5,
@@ -812,12 +1024,11 @@ export default function FaceRegistrationPage() {
                     marginTop: 2,
                   }}
                 >
-                  {step1Status === "completed" ? "✔ CSDL hợp lệ" : step1Status === "error" ? "✗ Lỗi xác thực" : "⏳ Chờ xác thực"}
+                  {step1Status === "completed" ? "✔ Đã chọn & hợp lệ" : step1Status === "error" ? "✗ Chưa hợp lệ" : "⏳ Chọn từ danh sách"}
                 </div>
               </div>
             </div>
 
-            {/* Divider 1 */}
             <div
               style={{
                 flex: 1,
@@ -827,7 +1038,6 @@ export default function FaceRegistrationPage() {
               }}
             />
 
-            {/* Step 2 */}
             <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
               <div
                 style={{
@@ -866,7 +1076,6 @@ export default function FaceRegistrationPage() {
               </div>
             </div>
 
-            {/* Divider 2 */}
             <div
               style={{
                 flex: 1,
@@ -876,7 +1085,6 @@ export default function FaceRegistrationPage() {
               }}
             />
 
-            {/* Step 3 */}
             <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
               <div
                 style={{
@@ -912,9 +1120,7 @@ export default function FaceRegistrationPage() {
             </div>
           </div>
 
-          {/* ───────────────────────────────────────────────────────────────── */}
-          {/* Error Banner when validation fails                                 */}
-          {/* ───────────────────────────────────────────────────────────────── */}
+          {/* Error Banner */}
           {errorMessage && (
             <div
               style={{
@@ -951,9 +1157,36 @@ export default function FaceRegistrationPage() {
             </div>
           )}
 
-          {/* ───────────────────────────────────────────────────────────────── */}
-          {/* Success Banner                                                    */}
-          {/* ───────────────────────────────────────────────────────────────── */}
+          {/* Neutral Info Banner (e.g., ALREADY_ENROLLED) */}
+          {infoMessage && (
+            <div
+              style={{
+                background: "rgba(245, 158, 11, 0.1)",
+                border: "1px solid rgba(245, 158, 11, 0.35)",
+                borderRadius: 12,
+                padding: "14px 18px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                color: "#FDE68A",
+                animation: "fadeInUp 0.3s ease-out",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                <span style={{ fontSize: 18 }}>ℹ️</span>
+                <span style={{ fontSize: 13.5, fontWeight: 500, lineHeight: 1.45 }}>{infoMessage}</span>
+              </div>
+              <button
+                onClick={() => setInfoMessage(null)}
+                style={{ background: "none", border: "none", color: "#FDE68A", cursor: "pointer", fontWeight: 700, fontSize: 14 }}
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
+          {/* Success Banner */}
           {successMessage && (
             <div
               style={{
@@ -964,28 +1197,67 @@ export default function FaceRegistrationPage() {
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
                 color: "#00D4AA",
                 animation: "fadeInUp 0.3s ease-out",
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 240 }}>
                 <span style={{ fontSize: 20 }}>✓</span>
                 <span style={{ fontSize: 13.5, fontWeight: 600 }}>{successMessage}</span>
               </div>
-              <button
-                onClick={() => setSuccessMessage(null)}
-                style={{ background: "none", border: "none", color: "#00D4AA", cursor: "pointer", fontWeight: 700, fontSize: 14 }}
-              >
-                ✕
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                {step3Status === "completed" && isStaffOnly && (
+                  <Link
+                    href="/my-attendance"
+                    style={{
+                      padding: "6px 12px",
+                      borderRadius: 8,
+                      background: "rgba(0, 212, 170, 0.2)",
+                      border: "1px solid rgba(0, 212, 170, 0.45)",
+                      color: "#FFFFFF",
+                      fontSize: 12,
+                      fontWeight: 700,
+                      textDecoration: "none",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    🗓️ Xem Chấm công của tôi
+                  </Link>
+                )}
+                {step3Status === "completed" && !isStaffOnly && (
+                  <button
+                    type="button"
+                    onClick={handleResetForNextEmployee}
+                    style={{
+                      padding: "6px 12px",
+                      borderRadius: 8,
+                      background: "rgba(0, 212, 170, 0.2)",
+                      border: "1px solid rgba(0, 212, 170, 0.45)",
+                      color: "#FFFFFF",
+                      fontSize: 12,
+                      fontWeight: 700,
+                      cursor: "pointer",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    + Đăng ký người tiếp theo
+                  </button>
+                )}
+                <button
+                  onClick={() => setSuccessMessage(null)}
+                  style={{ background: "none", border: "none", color: "#00D4AA", cursor: "pointer", fontWeight: 700, fontSize: 14 }}
+                >
+                  ✕
+                </button>
+              </div>
             </div>
           )}
 
-          {/* ───────────────────────────────────────────────────────────────── */}
-          {/* Main 2-Column Grid (FaceGate AI Unified Dark Theme)                */}
-          {/* ───────────────────────────────────────────────────────────────── */}
-          <div style={{ display: "grid", gridTemplateColumns: "1.1fr 1.35fr", gap: 24, alignItems: "start" }}>
-            {/* ── LEFT COLUMN: Thông tin nhân viên & CSDL ── */}
+          {/* Main 2-Column Grid */}
+          <div style={{ display: "grid", gridTemplateColumns: "1.12fr 1.32fr", gap: 24, alignItems: "start" }}>
+            {/* ── LEFT COLUMN: Chọn nhân sự & Xác thực ── */}
             <div
               style={{
                 background: "linear-gradient(180deg, rgba(17, 24, 39, 0.95) 0%, rgba(13, 19, 33, 0.95) 100%)",
@@ -994,343 +1266,802 @@ export default function FaceRegistrationPage() {
                 padding: "24px",
                 display: "flex",
                 flexDirection: "column",
-                gap: 20,
+                gap: 18,
                 boxShadow: "0 8px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.05)",
               }}
             >
               {/* Header */}
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 16, fontWeight: 700, color: "var(--text-primary)" }}>
                   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#00D4AA" strokeWidth="2.2">
                     <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
                     <circle cx="12" cy="7" r="4" />
                   </svg>
-                  <span>Xác thực nhân sự </span>
+                  <span>Chọn &amp; xác thực nhân sự</span>
                 </div>
-                <span style={{ fontSize: 11, padding: "2px 8px", borderRadius: 4, background: "rgba(0, 212, 170, 0.1)", color: "#00D4AA", fontWeight: 600 }}>
-                  Truy vấn Backend
-                </span>
-              </div>
-
-              {/* Input Mã nhân viên + Nút Kiểm tra thông tin */}
-              <div>
-                <label style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)", display: "block", marginBottom: 6 }}>
-                  Mã nhân viên <span style={{ color: "#EF4444" }}>*</span>
-                </label>
-                <div style={{ display: "flex", gap: 10 }}>
-                  <input
-                    value={employeeId}
-                    readOnly={isStaffOnly}
-                    onChange={(e) => {
-                      if (!isStaffOnly) handleInputChange(e.target.value);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !isVerifying) {
-                        handleVerifyEmployee();
-                      }
-                    }}
-                    placeholder="VD: EMP-2045 hoặc EMP-2210..."
-                    style={{
-                      flex: 1,
-                      padding: "11px 14px",
-                      background: isStaffOnly ? "rgba(9, 13, 22, 0.55)" : "rgba(9, 13, 22, 0.9)",
-                      border: "1px solid rgba(255, 255, 255, 0.12)",
-                      borderRadius: 8,
-                      fontSize: 13.5,
-                      fontWeight: 600,
-                      color: isStaffOnly ? "#94A3B8" : "#FFFFFF",
-                      cursor: isStaffOnly ? "not-allowed" : "text",
-                      outline: "none",
-                      transition: "border-color 0.2s, box-shadow 0.2s",
-                    }}
-                    onFocus={(e) => {
-                      e.target.style.borderColor = "#00D4AA";
-                      e.target.style.boxShadow = "0 0 12px rgba(0, 212, 170, 0.25)";
-                    }}
-                    onBlur={(e) => {
-                      e.target.style.borderColor = "rgba(255, 255, 255, 0.12)";
-                      e.target.style.boxShadow = "none";
-                    }}
-                  />
-                  <button
-                    type="button"
-                    disabled={isVerifying}
-                    onClick={() => handleVerifyEmployee()}
-                    style={{
-                      background: isVerifying ? "rgba(255,255,255,0.1)" : "linear-gradient(135deg, #00D4AA 0%, #0072FF 100%)",
-                      color: "#FFFFFF",
-                      border: "none",
-                      borderRadius: 8,
-                      padding: "10px 18px",
-                      fontSize: 13,
-                      fontWeight: 700,
-                      cursor: isVerifying ? "not-allowed" : "pointer",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 8,
-                      whiteSpace: "nowrap",
-                      boxShadow: "0 4px 18px rgba(0, 212, 170, 0.4)",
-                      transition: "all 0.2s",
-                    }}
-                  >
-                    {isVerifying ? (
-                      <>
-                        <span style={{ display: "inline-block", width: 14, height: 14, borderWidth: 2, borderStyle: "solid", borderTopColor: "transparent", borderRightColor: "#FFF", borderBottomColor: "#FFF", borderLeftColor: "#FFF", borderRadius: "50%", animation: "spin 1s linear infinite" }} />
-                        <span>Đang kiểm tra...</span>
-                      </>
-                    ) : (
-                      <>
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                          <circle cx="11" cy="11" r="8" />
-                          <line x1="21" y1="21" x2="16.65" y2="16.65" />
-                        </svg>
-                        <span>Kiểm tra thông tin</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-
-                {/* Quick Test Chips to verify CSDL cases directly (ẩn với STAFF) */}
-                {!isStaffOnly && (
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 12 }}>
-                    <span style={{ fontSize: 11, color: "var(--text-muted)", alignSelf: "center" }}>Mẫu thử CSDL:</span>
-                    {[
-                      { id: "EMP-2045", label: "EMP-2045 (Hợp lệ)" },
-                      { id: "EMP-2210", label: "EMP-2210 (Mới - Chưa có Face)" },
-                      { id: "EMP-0001", label: "EMP-0001 (Đã có Face)" },
-                      { id: "EMP-2105", label: "EMP-2105 (Bị khóa)" },
-                      { id: "EMP-1988", label: "EMP-1988 (Ngừng HĐ)" },
-                      { id: "EMP-9999", label: "EMP-9999 (Ko tồn tại)" },
-                      { id: "ABC-1@", label: "ABC-1@ (Sai cú pháp)" },
-                    ].map((chip) => (
-                      <button
-                        key={chip.id}
-                        type="button"
-                        onClick={() => handleInputChange(chip.id)}
-                        style={{
-                          padding: "3px 8px",
-                          fontSize: 11,
-                          borderRadius: 6,
-                          border: employeeId === chip.id ? "1px solid rgba(0, 212, 170, 0.5)" : "1px solid rgba(255, 255, 255, 0.08)",
-                          background: employeeId === chip.id ? "rgba(0, 212, 170, 0.15)" : "rgba(255, 255, 255, 0.03)",
-                          color: employeeId === chip.id ? "#00D4AA" : "var(--text-secondary)",
-                          cursor: "pointer",
-                          fontWeight: employeeId === chip.id ? 700 : 500,
-                          transition: "all 0.15s",
-                        }}
-                      >
-                        {chip.label}
-                      </button>
-                    ))}
+                {!isStaffOnly ? (
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span style={{ fontSize: 11, padding: "3px 9px", borderRadius: 999, background: "rgba(0, 212, 170, 0.12)", color: "#00D4AA", fontWeight: 700 }}>
+                      {listCounts.unenrolled} chưa có Face / {listCounts.total} nhân sự
+                    </span>
                     <button
                       type="button"
-                      onClick={() => handleInputChange("")}
+                      onClick={() => void loadEmployees()}
+                      disabled={isLoadingEmployees}
+                      title="Làm mới danh sách nhân sự"
                       style={{
-                        padding: "3px 8px",
-                        fontSize: 11,
+                        padding: "4px 9px",
                         borderRadius: 6,
-                        border: "1px solid rgba(239, 68, 68, 0.3)",
-                        background: "rgba(239, 68, 68, 0.1)",
-                        color: "#EF4444",
-                        cursor: "pointer",
+                        background: "rgba(255, 255, 255, 0.05)",
+                        border: "1px solid rgba(255, 255, 255, 0.12)",
+                        color: "var(--text-secondary)",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        cursor: isLoadingEmployees ? "wait" : "pointer",
                       }}
                     >
-                      Rỗng
+                      {isLoadingEmployees ? "Đang tải..." : "↻ Làm mới"}
                     </button>
                   </div>
+                ) : (
+                  <span style={{ fontSize: 11, padding: "2px 8px", borderRadius: 4, background: "rgba(0, 212, 170, 0.1)", color: "#00D4AA", fontWeight: 600 }}>
+                    Tài khoản cá nhân
+                  </span>
                 )}
               </div>
 
-              {/* Employee Preview Card (Dark Theme) */}
-              {verifiedEmployee && (
+              {/* Directory Picker (Primary flow for Admin/Operator) */}
+              {!isStaffOnly && (
                 <div
                   style={{
-                    background: "rgba(9, 13, 22, 0.85)",
-                    border: `1px solid ${verifiedEmployee.status === "INACTIVE" ||
-                        verifiedEmployee.status === "BLOCKED" ||
-                        verifiedEmployee.status === "LOCKED" ||
-                        verifiedEmployee.face_enrolled
-                        ? "rgba(239, 68, 68, 0.35)"
-                        : "rgba(0, 212, 170, 0.35)"
-                      }`,
+                    background: "rgba(9, 13, 22, 0.65)",
+                    border: "1px solid rgba(255, 255, 255, 0.08)",
                     borderRadius: 12,
-                    padding: "16px 20px",
+                    padding: 14,
                     display: "flex",
-                    alignItems: "center",
-                    gap: 18,
-                    boxShadow: "0 4px 20px rgba(0, 0, 0, 0.35)",
+                    flexDirection: "column",
+                    gap: 10,
                   }}
                 >
+                  {/* Search + Department Filter */}
+                  <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: 8 }}>
+                    <div style={{ position: "relative" }}>
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        style={{ position: "absolute", left: 11, top: "50%", transform: "translateY(-50%)", color: "var(--text-muted)", pointerEvents: "none" }}
+                      >
+                        <circle cx="11" cy="11" r="8" />
+                        <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                      </svg>
+                      <input
+                        type="text"
+                        value={employeeSearch}
+                        onChange={(e) => setEmployeeSearch(e.target.value)}
+                        placeholder="Tìm tên, mã NV, phòng ban..."
+                        style={{
+                          width: "100%",
+                          padding: "8px 28px 8px 32px",
+                          background: "rgba(17, 24, 39, 0.9)",
+                          border: "1px solid rgba(255, 255, 255, 0.12)",
+                          borderRadius: 8,
+                          fontSize: 12.5,
+                          color: "#FFFFFF",
+                          outline: "none",
+                        }}
+                      />
+                      {employeeSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setEmployeeSearch("")}
+                          aria-label="Xóa tìm kiếm"
+                          style={{
+                            position: "absolute",
+                            right: 8,
+                            top: "50%",
+                            transform: "translateY(-50%)",
+                            background: "none",
+                            border: "none",
+                            color: "var(--text-muted)",
+                            cursor: "pointer",
+                            fontSize: 12,
+                            fontWeight: 700,
+                          }}
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+
+                    <select
+                      value={departmentFilter}
+                      onChange={(e) => setDepartmentFilter(e.target.value)}
+                      style={{
+                        width: "100%",
+                        padding: "8px 10px",
+                        background: "rgba(17, 24, 39, 0.9)",
+                        border: "1px solid rgba(255, 255, 255, 0.12)",
+                        borderRadius: 8,
+                        fontSize: 12.5,
+                        color: "#FFFFFF",
+                        outline: "none",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <option value="ALL" style={{ background: "#0D1321" }}>
+                        Tất cả phòng ban
+                      </option>
+                      {departments.map((dept) => (
+                        <option key={dept} value={dept} style={{ background: "#0D1321" }}>
+                          {dept}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Filter Tabs */}
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {(
+                      [
+                        { key: "UNENROLLED", label: `Chưa có Face (${listCounts.unenrolled})` },
+                        { key: "ALL", label: `Tất cả (${listCounts.total})` },
+                        { key: "ENROLLED", label: `Đã có Face (${listCounts.enrolled})` },
+                        { key: "LOCKED", label: `Khóa / Ngừng (${listCounts.locked})` },
+                      ] as const
+                    ).map((tab) => {
+                      const active = listFilter === tab.key;
+                      return (
+                        <button
+                          key={tab.key}
+                          type="button"
+                          onClick={() => setListFilter(tab.key)}
+                          style={{
+                            padding: "4px 10px",
+                            borderRadius: 999,
+                            fontSize: 11.5,
+                            fontWeight: active ? 700 : 500,
+                            cursor: "pointer",
+                            border: active ? "1px solid rgba(0, 212, 170, 0.55)" : "1px solid rgba(255, 255, 255, 0.08)",
+                            background: active ? "rgba(0, 212, 170, 0.16)" : "rgba(255, 255, 255, 0.03)",
+                            color: active ? "#00D4AA" : "var(--text-secondary)",
+                            transition: "all 0.15s",
+                          }}
+                        >
+                          {tab.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Scrollable Employee List */}
                   <div
                     style={{
-                      width: 52,
-                      height: 52,
-                      borderRadius: "50%",
-                      background:
-                        verifiedEmployee.status !== "ACTIVE" || verifiedEmployee.face_enrolled
-                          ? "rgba(239, 68, 68, 0.15)"
-                          : "rgba(0, 212, 170, 0.15)",
-                      border: `1px solid ${verifiedEmployee.status !== "ACTIVE" || verifiedEmployee.face_enrolled
-                        ? "rgba(239, 68, 68, 0.4)"
-                        : "rgba(0, 212, 170, 0.4)"
-                        }`,
-                      color: verifiedEmployee.status !== "ACTIVE" || verifiedEmployee.face_enrolled ? "#EF4444" : "#00D4AA",
+                      maxHeight: 265,
+                      overflowY: "auto",
                       display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      flexShrink: 0,
+                      flexDirection: "column",
+                      gap: 6,
+                      paddingRight: 2,
                     }}
                   >
-                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
-                      <circle cx="12" cy="7" r="4" />
-                    </svg>
-                  </div>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                      <div style={{ fontSize: 16, fontWeight: 700, color: "#FFFFFF" }}>{verifiedEmployee.user_name}</div>
-                      <span style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "monospace" }}>
-                        {verifiedEmployee.employee_id}
-                      </span>
-                    </div>
-
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px 12px", marginTop: 8, fontSize: 12 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--text-muted)" }}>
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <rect x="4" y="2" width="16" height="20" rx="2" />
-                          <line x1="9" y1="22" x2="9" y2="4" />
-                        </svg>
-                        <span>Phòng ban:</span>
+                    {isLoadingEmployees && employees.length === 0 ? (
+                      <div style={{ padding: "24px 12px", textAlign: "center", fontSize: 12.5, color: "var(--text-muted)" }}>
+                        Đang tải danh sách nhân viên từ CSDL...
                       </div>
-                      <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>{verifiedEmployee.department}</div>
-
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--text-muted)" }}>
-                        <span
+                    ) : employeesError ? (
+                      <div style={{ padding: "16px 12px", textAlign: "center", fontSize: 12.5, color: "#F87171" }}>
+                        {employeesError}{" "}
+                        <button
+                          type="button"
+                          onClick={() => void loadEmployees()}
                           style={{
-                            width: 6,
-                            height: 6,
-                            borderRadius: "50%",
-                            background: verifiedEmployee.status === "ACTIVE" ? "#10B981" : "#EF4444",
+                            marginLeft: 8,
+                            padding: "3px 8px",
+                            borderRadius: 6,
+                            background: "rgba(239, 68, 68, 0.15)",
+                            border: "1px solid rgba(239, 68, 68, 0.35)",
+                            color: "#FCA5A5",
+                            cursor: "pointer",
+                            fontSize: 11.5,
+                          }}
+                        >
+                          Thử lại
+                        </button>
+                      </div>
+                    ) : filteredEmployees.length === 0 ? (
+                      <div style={{ padding: "22px 12px", textAlign: "center", fontSize: 12.5, color: "var(--text-muted)", display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
+                        <span>
+                          {listFilter === "UNENROLLED" && !employeeSearch && departmentFilter === "ALL"
+                            ? "Tất cả nhân viên đang hoạt động đều đã đăng ký khuôn mặt."
+                            : "Không tìm thấy nhân viên phù hợp với bộ lọc hiện tại."}
+                        </span>
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+                          {(employeeSearch || departmentFilter !== "ALL" || listFilter !== "ALL") && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEmployeeSearch("");
+                                setDepartmentFilter("ALL");
+                                setListFilter("ALL");
+                              }}
+                              style={{
+                                padding: "4px 10px",
+                                borderRadius: 6,
+                                background: "rgba(255, 255, 255, 0.06)",
+                                border: "1px solid rgba(255, 255, 255, 0.14)",
+                                color: "#CBD5E1",
+                                fontSize: 11.5,
+                                cursor: "pointer",
+                              }}
+                            >
+                              Xem tất cả nhân sự
+                            </button>
+                          )}
+                          <Link
+                            href="/users"
+                            style={{
+                              padding: "4px 10px",
+                              borderRadius: 6,
+                              background: "rgba(0, 212, 170, 0.12)",
+                              border: "1px solid rgba(0, 212, 170, 0.35)",
+                              color: "#00D4AA",
+                              fontSize: 11.5,
+                              fontWeight: 600,
+                              textDecoration: "none",
+                            }}
+                          >
+                            + Thêm nhân sự mới
+                          </Link>
+                        </div>
+                      </div>
+                    ) : (
+                      filteredEmployees.map((emp) => {
+                        const isSelected = employeeId.trim().toUpperCase() === (emp.employee_id || "").trim().toUpperCase();
+                        const st = (emp.status || "").toUpperCase();
+                        const isLocked = st === "LOCKED" || st === "BLOCKED" || st === "INACTIVE";
+                        const hasFace = Boolean(emp.has_face_profile);
+
+                        return (
+                          <button
+                            key={emp.id || emp.employee_id}
+                            type="button"
+                            disabled={isVerifying}
+                            onClick={() => void handleVerifyEmployee(emp.employee_id)}
+                            style={{
+                              width: "100%",
+                              textAlign: "left",
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 12,
+                              padding: "9px 12px",
+                              borderRadius: 10,
+                              cursor: isVerifying ? "wait" : "pointer",
+                              border: isSelected
+                                ? "1px solid rgba(0, 212, 170, 0.65)"
+                                : "1px solid rgba(255, 255, 255, 0.06)",
+                              background: isSelected
+                                ? "rgba(0, 212, 170, 0.14)"
+                                : "rgba(17, 24, 39, 0.72)",
+                              transition: "all 0.15s",
+                            }}
+                          >
+                            {emp.avatar_url ? (
+                              <img
+                                src={emp.avatar_url}
+                                alt={emp.full_name}
+                                style={{
+                                  width: 36,
+                                  height: 36,
+                                  borderRadius: "50%",
+                                  objectFit: "cover",
+                                  flexShrink: 0,
+                                  border: "1px solid rgba(255, 255, 255, 0.15)",
+                                }}
+                              />
+                            ) : (
+                              <div
+                                style={{
+                                  width: 36,
+                                  height: 36,
+                                  borderRadius: "50%",
+                                  flexShrink: 0,
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  fontSize: 12,
+                                  fontWeight: 700,
+                                  background: isLocked
+                                    ? "rgba(239, 68, 68, 0.15)"
+                                    : hasFace
+                                      ? "rgba(16, 185, 129, 0.15)"
+                                      : "rgba(0, 212, 170, 0.16)",
+                                  color: isLocked ? "#F87171" : hasFace ? "#34D399" : "#00D4AA",
+                                  border: `1px solid ${
+                                    isLocked
+                                      ? "rgba(239, 68, 68, 0.3)"
+                                      : hasFace
+                                        ? "rgba(16, 185, 129, 0.3)"
+                                        : "rgba(0, 212, 170, 0.3)"
+                                  }`,
+                                }}
+                              >
+                                {getInitials(emp.full_name)}
+                              </div>
+                            )}
+
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                <span
+                                  style={{
+                                    fontSize: 13,
+                                    fontWeight: 700,
+                                    color: "#FFFFFF",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {emp.full_name}
+                                </span>
+                                <span
+                                  style={{
+                                    fontSize: 11,
+                                    fontFamily: "monospace",
+                                    padding: "1px 6px",
+                                    borderRadius: 4,
+                                    background: "rgba(255, 255, 255, 0.06)",
+                                    color: "#CBD5E1",
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {emp.employee_id}
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 11.5,
+                                  color: "var(--text-muted)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                  marginTop: 2,
+                                }}
+                              >
+                                {emp.department || "Chưa phân phòng ban"}
+                                {emp.position ? ` • ${emp.position}` : ""}
+                              </div>
+                            </div>
+
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                padding: "3px 8px",
+                                borderRadius: 6,
+                                flexShrink: 0,
+                                background: isLocked
+                                  ? "rgba(239, 68, 68, 0.14)"
+                                  : hasFace
+                                    ? "rgba(16, 185, 129, 0.14)"
+                                    : st === "WAITING" || st === "PENDING"
+                                      ? "rgba(245, 158, 11, 0.15)"
+                                      : "rgba(0, 212, 170, 0.14)",
+                                color: isLocked
+                                  ? "#F87171"
+                                  : hasFace
+                                    ? "#34D399"
+                                    : st === "WAITING" || st === "PENDING"
+                                      ? "#FBBF24"
+                                      : "#00D4AA",
+                                border: `1px solid ${
+                                  isLocked
+                                    ? "rgba(239, 68, 68, 0.3)"
+                                    : hasFace
+                                      ? "rgba(16, 185, 129, 0.3)"
+                                      : st === "WAITING" || st === "PENDING"
+                                        ? "rgba(245, 158, 11, 0.3)"
+                                        : "rgba(0, 212, 170, 0.35)"
+                                }`,
+                              }}
+                            >
+                              {isLocked ? "Khóa / Ngừng" : hasFace ? "Đã có Face" : "Chưa có Face"}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {/* Compact Collapsible Manual Input Toggle */}
+                  <div style={{ borderTop: "1px solid rgba(255, 255, 255, 0.06)", paddingTop: 8 }}>
+                    <button
+                      type="button"
+                      onClick={() => setShowManualInput((prev) => !prev)}
+                      style={{
+                        background: "none",
+                        border: "none",
+                        padding: 0,
+                        color: "var(--text-secondary)",
+                        fontSize: 12,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <span>{showManualInput ? "▾" : "▸"}</span>
+                      <span>Hoặc nhập mã nhân viên thủ công</span>
+                    </button>
+
+                    {showManualInput && (
+                      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                        <input
+                          value={employeeId}
+                          onChange={(e) => handleInputChange(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !isVerifying) {
+                              void handleVerifyEmployee();
+                            }
+                          }}
+                          placeholder="VD: EMP-2045, SEC-0001, MGR-0001..."
+                          style={{
+                            flex: 1,
+                            padding: "8px 12px",
+                            background: "rgba(17, 24, 39, 0.95)",
+                            border: "1px solid rgba(255, 255, 255, 0.14)",
+                            borderRadius: 8,
+                            fontSize: 13,
+                            fontWeight: 600,
+                            color: "#FFFFFF",
+                            outline: "none",
                           }}
                         />
-                        <span>Trạng thái:</span>
-                      </div>
-                      <div>
-                        <span
+                        <button
+                          type="button"
+                          disabled={isVerifying}
+                          onClick={() => void handleVerifyEmployee()}
                           style={{
-                            fontSize: 11,
-                            fontWeight: 600,
-                            padding: "2px 8px",
-                            borderRadius: 4,
-                            background:
-                              verifiedEmployee.status === "ACTIVE"
-                                ? "rgba(16, 185, 129, 0.15)"
-                                : verifiedEmployee.status === "WAITING" || verifiedEmployee.status === "PENDING"
-                                  ? "rgba(245, 158, 11, 0.15)"
-                                  : "rgba(239, 68, 68, 0.15)",
-                            color:
-                              verifiedEmployee.status === "ACTIVE"
-                                ? "#34D399"
-                                : verifiedEmployee.status === "WAITING" || verifiedEmployee.status === "PENDING"
-                                  ? "#FBBF24"
-                                  : "#F87171",
-                            border: `1px solid ${verifiedEmployee.status === "ACTIVE"
-                                ? "rgba(16, 185, 129, 0.3)"
-                                : verifiedEmployee.status === "WAITING" || verifiedEmployee.status === "PENDING"
-                                  ? "rgba(245, 158, 11, 0.3)"
-                                  : "rgba(239, 68, 68, 0.3)"
-                              }`,
+                            background: isVerifying ? "rgba(255,255,255,0.1)" : "linear-gradient(135deg, #00D4AA 0%, #0072FF 100%)",
+                            color: "#FFFFFF",
+                            border: "none",
+                            borderRadius: 8,
+                            padding: "8px 14px",
+                            fontSize: 12.5,
+                            fontWeight: 700,
+                            cursor: isVerifying ? "not-allowed" : "pointer",
+                            whiteSpace: "nowrap",
                           }}
                         >
-                          {verifiedEmployee.status === "ACTIVE"
-                            ? "Đang hoạt động"
-                            : verifiedEmployee.status === "WAITING" || verifiedEmployee.status === "PENDING"
-                              ? "Chờ nạp khuôn mặt"
-                              : "Ngừng hoạt động / Khóa"}
-                        </span>
+                          {isVerifying ? "Đang kiểm tra..." : "Kiểm tra"}
+                        </button>
                       </div>
-
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--text-muted)" }}>
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <circle cx="12" cy="12" r="3" />
-                          <path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2" />
-                        </svg>
-                        <span>Dữ liệu khuôn mặt:</span>
-                      </div>
-                      <div>
-                        <span
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 600,
-                            padding: "2px 8px",
-                            borderRadius: 4,
-                            background: verifiedEmployee.face_enrolled ? "rgba(239, 68, 68, 0.15)" : "rgba(0, 212, 170, 0.15)",
-                            color: verifiedEmployee.face_enrolled ? "#F87171" : "#00D4AA",
-                            border: `1px solid ${verifiedEmployee.face_enrolled ? "rgba(239, 68, 68, 0.3)" : "rgba(0, 212, 170, 0.3)"
-                              }`,
-                          }}
-                        >
-                          {verifiedEmployee.face_enrolled ? "Đã có dữ liệu (Không thể tạo mới)" : "Chưa đăng ký (Sẵn sàng)"}
-                        </span>
-                      </div>
-                    </div>
+                    )}
                   </div>
                 </div>
               )}
 
-              {/* Hardware Selection & Diagnostic Controls */}
-              <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                {/* Camera Hardware Picker */}
+              {/* Read-only Employee ID Box for Self-Service STAFF */}
+              {isStaffOnly && (
                 <div>
                   <label style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)", display: "block", marginBottom: 6 }}>
-                    Thiết bị camera vật lý
+                    Mã nhân viên của bạn <span style={{ color: "#EF4444" }}>*</span>
                   </label>
-                  <div style={{ position: "relative" }}>
-                    <select
-                      value={selectedDeviceId}
-                      onChange={(e) => {
-                        setSelectedDeviceId(e.target.value);
-                        startCamera(e.target.value, cameraIndex, cameraTestMode);
-                      }}
-                      style={{
-                        width: "100%",
-                        padding: "10px 14px 10px 38px",
-                        background: "rgba(9, 13, 22, 0.9)",
-                        border: "1px solid rgba(255, 255, 255, 0.12)",
-                        borderRadius: 8,
-                        fontSize: 13,
-                        color: "#FFFFFF",
-                        outline: "none",
-                        appearance: "none",
-                        cursor: "pointer",
-                      }}
-                    >
-                      {availableDevices.length > 0 ? (
-                        availableDevices.map((d, idx) => (
-                          <option key={d.deviceId || idx} value={d.deviceId} style={{ background: "#0D1321", color: "#FFFFFF" }}>
-                            {d.label || `Camera ${idx} – Webcam tích hợp`}
-                          </option>
-                        ))
+                  <input
+                    value={employeeId}
+                    readOnly
+                    style={{
+                      width: "100%",
+                      padding: "10px 14px",
+                      background: "rgba(9, 13, 22, 0.55)",
+                      border: "1px solid rgba(255, 255, 255, 0.12)",
+                      borderRadius: 8,
+                      fontSize: 13.5,
+                      fontWeight: 600,
+                      color: "#94A3B8",
+                      cursor: "not-allowed",
+                      outline: "none",
+                    }}
+                  />
+                </div>
+              )}
+
+              {/* Selected Employee Preview Card */}
+              {verifiedEmployee && (() => {
+                const isLockedAcc =
+                  verifiedEmployee.status === "INACTIVE" ||
+                  verifiedEmployee.status === "BLOCKED" ||
+                  verifiedEmployee.status === "LOCKED";
+                const isAlreadyEnrolledBlocked = verifiedEmployee.face_enrolled && !allowOverwrite;
+                const borderColor = isLockedAcc
+                  ? "rgba(239, 68, 68, 0.4)"
+                  : isAlreadyEnrolledBlocked
+                    ? "rgba(245, 158, 11, 0.4)"
+                    : "rgba(0, 212, 170, 0.4)";
+
+                return (
+                  <div
+                    style={{
+                      background: "rgba(9, 13, 22, 0.85)",
+                      border: `1px solid ${borderColor}`,
+                      borderRadius: 12,
+                      padding: "16px 18px",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 14,
+                      boxShadow: "0 4px 20px rgba(0, 0, 0, 0.35)",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
+                      {verifiedEmployee.avatar_url ? (
+                        <img
+                          src={verifiedEmployee.avatar_url}
+                          alt={verifiedEmployee.user_name}
+                          style={{
+                            width: 52,
+                            height: 52,
+                            borderRadius: "50%",
+                            objectFit: "cover",
+                            flexShrink: 0,
+                            border: `2px solid ${borderColor}`,
+                          }}
+                        />
                       ) : (
-                        <option value="" style={{ background: "#0D1321", color: "#FFFFFF" }}>
-                          Camera 0 – Webcam mặc định
-                        </option>
+                        <div
+                          style={{
+                            width: 52,
+                            height: 52,
+                            borderRadius: "50%",
+                            background: isLockedAcc
+                              ? "rgba(239, 68, 68, 0.15)"
+                              : isAlreadyEnrolledBlocked
+                                ? "rgba(245, 158, 11, 0.15)"
+                                : "rgba(0, 212, 170, 0.15)",
+                            border: `1px solid ${borderColor}`,
+                            color: isLockedAcc ? "#EF4444" : isAlreadyEnrolledBlocked ? "#FBBF24" : "#00D4AA",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            fontSize: 16,
+                            fontWeight: 800,
+                            flexShrink: 0,
+                          }}
+                        >
+                          {getInitials(verifiedEmployee.user_name)}
+                        </div>
                       )}
-                    </select>
-                    <div style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", color: "#00D4AA", pointerEvents: "none" }}>
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <rect x="2" y="7" width="15" height="10" rx="2" />
-                        <polyline points="17 11 21 7 21 17 17 13" />
-                      </svg>
+
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <div style={{ fontSize: 16, fontWeight: 700, color: "#FFFFFF" }}>{verifiedEmployee.user_name}</div>
+                          <span style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "monospace" }}>
+                            {verifiedEmployee.employee_id}
+                          </span>
+                        </div>
+
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px 12px", marginTop: 8, fontSize: 12 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--text-muted)" }}>
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                              <rect x="4" y="2" width="16" height="20" rx="2" />
+                              <line x1="9" y1="22" x2="9" y2="4" />
+                            </svg>
+                            <span>Phòng ban:</span>
+                          </div>
+                          <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>{verifiedEmployee.department}</div>
+
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--text-muted)" }}>
+                            <span
+                              style={{
+                                width: 6,
+                                height: 6,
+                                borderRadius: "50%",
+                                background: isLockedAcc ? "#EF4444" : verifiedEmployee.status === "ACTIVE" ? "#10B981" : "#F59E0B",
+                              }}
+                            />
+                            <span>Trạng thái:</span>
+                          </div>
+                          <div>
+                            <span
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 600,
+                                padding: "2px 8px",
+                                borderRadius: 4,
+                                background:
+                                  verifiedEmployee.status === "ACTIVE"
+                                    ? "rgba(16, 185, 129, 0.15)"
+                                    : verifiedEmployee.status === "WAITING" || verifiedEmployee.status === "PENDING"
+                                      ? "rgba(245, 158, 11, 0.15)"
+                                      : "rgba(239, 68, 68, 0.15)",
+                                color:
+                                  verifiedEmployee.status === "ACTIVE"
+                                    ? "#34D399"
+                                    : verifiedEmployee.status === "WAITING" || verifiedEmployee.status === "PENDING"
+                                      ? "#FBBF24"
+                                      : "#F87171",
+                                border: `1px solid ${
+                                  verifiedEmployee.status === "ACTIVE"
+                                    ? "rgba(16, 185, 129, 0.3)"
+                                    : verifiedEmployee.status === "WAITING" || verifiedEmployee.status === "PENDING"
+                                      ? "rgba(245, 158, 11, 0.3)"
+                                      : "rgba(239, 68, 68, 0.3)"
+                                }`,
+                              }}
+                            >
+                              {verifiedEmployee.status === "ACTIVE"
+                                ? "Đang hoạt động"
+                                : verifiedEmployee.status === "WAITING" || verifiedEmployee.status === "PENDING"
+                                  ? "Chờ nạp khuôn mặt"
+                                  : "Ngừng hoạt động / Khóa"}
+                            </span>
+                          </div>
+
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--text-muted)" }}>
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                              <circle cx="12" cy="12" r="3" />
+                              <path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2" />
+                            </svg>
+                            <span>Dữ liệu khuôn mặt:</span>
+                          </div>
+                          <div>
+                            <span
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 600,
+                                padding: "2px 8px",
+                                borderRadius: 4,
+                                background:
+                                  verifiedEmployee.face_enrolled && !allowOverwrite
+                                    ? "rgba(245, 158, 11, 0.15)"
+                                    : allowOverwrite
+                                      ? "rgba(59, 130, 246, 0.16)"
+                                      : "rgba(0, 212, 170, 0.15)",
+                                color:
+                                  verifiedEmployee.face_enrolled && !allowOverwrite
+                                    ? "#FBBF24"
+                                    : allowOverwrite
+                                      ? "#60A5FA"
+                                      : "#00D4AA",
+                                border: `1px solid ${
+                                  verifiedEmployee.face_enrolled && !allowOverwrite
+                                    ? "rgba(245, 158, 11, 0.35)"
+                                    : allowOverwrite
+                                      ? "rgba(59, 130, 246, 0.4)"
+                                      : "rgba(0, 212, 170, 0.3)"
+                                }`,
+                              }}
+                            >
+                              {verifiedEmployee.face_enrolled
+                                ? allowOverwrite
+                                  ? "Chế độ ghi đè (Sẵn sàng quét lại)"
+                                  : "Đã có dữ liệu Face ID"
+                                : "Chưa đăng ký (Sẵn sàng)"}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
                     </div>
-                    <div style={{ position: "absolute", right: 14, top: "50%", transform: "translateY(-50%)", color: "var(--text-muted)", pointerEvents: "none" }}>
-                      ▾
-                    </div>
+
+                    {/* Quick Action Bar for Admin (Re-enroll / Delete old Face ID) & Next Employee */}
+                    {!isStaffOnly && (
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", gap: 8, borderTop: "1px solid rgba(255, 255, 255, 0.06)", paddingTop: 10 }}>
+                        {verifiedEmployee.face_enrolled && !isLockedAcc && isAdminUser && !allowOverwrite && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={handleEnableOverwrite}
+                              style={{
+                                padding: "6px 12px",
+                                borderRadius: 7,
+                                background: "rgba(245, 158, 11, 0.14)",
+                                border: "1px solid rgba(245, 158, 11, 0.4)",
+                                color: "#FBBF24",
+                                fontSize: 12,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                              }}
+                            >
+                              ↻ Đăng ký lại (Ghi đè)
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isDeletingOldFace}
+                              onClick={() => void handleDeleteOldFace()}
+                              style={{
+                                padding: "6px 12px",
+                                borderRadius: 7,
+                                background: confirmDeleteOldFace ? "rgba(239, 68, 68, 0.28)" : "rgba(239, 68, 68, 0.12)",
+                                border: "1px solid rgba(239, 68, 68, 0.45)",
+                                color: "#FCA5A5",
+                                fontSize: 12,
+                                fontWeight: 700,
+                                cursor: isDeletingOldFace ? "wait" : "pointer",
+                              }}
+                            >
+                              {isDeletingOldFace
+                                ? "Đang xóa..."
+                                : confirmDeleteOldFace
+                                  ? "Xác nhận xóa Face ID?"
+                                  : "🗑 Xóa Face ID cũ"}
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleResetForNextEmployee}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: 7,
+                            background: "rgba(255, 255, 255, 0.05)",
+                            border: "1px solid rgba(255, 255, 255, 0.12)",
+                            color: "var(--text-secondary)",
+                            fontSize: 12,
+                            fontWeight: 600,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Bỏ chọn
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Camera Hardware Picker */}
+              <div>
+                <label style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)", display: "block", marginBottom: 6 }}>
+                  Thiết bị camera vật lý
+                </label>
+                <div style={{ position: "relative" }}>
+                  <select
+                    value={selectedDeviceId}
+                    onChange={(e) => {
+                      setSelectedDeviceId(e.target.value);
+                      startCamera(e.target.value, cameraIndex, cameraTestMode);
+                    }}
+                    style={{
+                      width: "100%",
+                      padding: "10px 14px 10px 38px",
+                      background: "rgba(9, 13, 22, 0.9)",
+                      border: "1px solid rgba(255, 255, 255, 0.12)",
+                      borderRadius: 8,
+                      fontSize: 13,
+                      color: "#FFFFFF",
+                      outline: "none",
+                      appearance: "none",
+                      cursor: "pointer",
+                    }}
+                  >
+                    {availableDevices.length > 0 ? (
+                      availableDevices.map((d, idx) => (
+                        <option key={d.deviceId || idx} value={d.deviceId} style={{ background: "#0D1321", color: "#FFFFFF" }}>
+                          {d.label || `Camera ${idx} – Webcam tích hợp`}
+                        </option>
+                      ))
+                    ) : (
+                      <option value="" style={{ background: "#0D1321", color: "#FFFFFF" }}>
+                        Camera 0 – Webcam mặc định
+                      </option>
+                    )}
+                  </select>
+                  <div style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", color: "#00D4AA", pointerEvents: "none" }}>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <rect x="2" y="7" width="15" height="10" rx="2" />
+                      <polyline points="17 11 21 7 21 17 17 13" />
+                    </svg>
+                  </div>
+                  <div style={{ position: "absolute", right: 14, top: "50%", transform: "translateY(-50%)", color: "var(--text-muted)", pointerEvents: "none" }}>
+                    ▾
                   </div>
                 </div>
               </div>
 
-              {/* Status specs (Dark Theme) */}
+              {/* Camera Specs */}
               <div
                 style={{
                   background: "rgba(9, 13, 22, 0.65)",
@@ -1362,7 +2093,7 @@ export default function FaceRegistrationPage() {
                         border: `1px solid ${isCameraActive ? "rgba(16, 185, 129, 0.3)" : "rgba(239, 68, 68, 0.3)"}`,
                       }}
                     >
-                      {isCameraActive ? "Đã cấp quyền" : "Chưa cấp / Từ chối"}
+                      {isCameraActive ? "Đã cấp quyền" : "Chưa cấp / Chưa bật"}
                     </span>
                   </div>
                 </div>
@@ -1396,7 +2127,6 @@ export default function FaceRegistrationPage() {
                 boxShadow: "0 8px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.05)",
               }}
             >
-              {/* Header */}
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 16, fontWeight: 700, color: "var(--text-primary)" }}>
                   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#00D4AA" strokeWidth="2.2">
@@ -1421,7 +2151,6 @@ export default function FaceRegistrationPage() {
                 </div>
               </div>
 
-              {/* Viewport Box */}
               <div
                 style={{
                   position: "relative",
@@ -1450,7 +2179,6 @@ export default function FaceRegistrationPage() {
                   }}
                 />
 
-                {/* Target Brackets (Green corner brackets) */}
                 {isCameraActive && (
                   <div
                     style={{
@@ -1470,17 +2198,16 @@ export default function FaceRegistrationPage() {
                 {!isCameraActive && (
                   <div style={{ color: "#94A3B8", textAlign: "center", padding: 20 }}>
                     <div style={{ fontSize: 36 }}>📷</div>
-                    <div style={{ fontSize: 13.5, marginTop: 8, color: "#EF4444", fontWeight: 600 }}>
+                    <div style={{ fontSize: 13.5, marginTop: 8, color: cameraError ? "#EF4444" : "#CBD5E1", fontWeight: 600 }}>
                       {cameraError || "Camera chưa được kích hoạt"}
                     </div>
                     <div style={{ fontSize: 12, marginTop: 4, color: "var(--text-muted)" }}>
-                      Nhập mã nhân viên hợp lệ hoặc bấm &lsquo;Kiểm tra lại camera&rsquo; để kích hoạt luồng.
+                      Chọn một nhân viên hợp lệ ở cột bên trái để tự động bật camera.
                     </div>
                   </div>
                 )}
               </div>
 
-              {/* Lightbulb Tip */}
               <div
                 style={{
                   display: "flex",
@@ -1672,7 +2399,7 @@ export default function FaceRegistrationPage() {
                     poseScanState === "scanning" ||
                     !isCameraActive ||
                     !verifiedEmployee ||
-                    verifiedEmployee.face_enrolled ||
+                    (verifiedEmployee.face_enrolled && !allowOverwrite) ||
                     isLockedStatus;
                   return (
                     <button
@@ -1751,9 +2478,7 @@ export default function FaceRegistrationPage() {
             </div>
           </div>
 
-          {/* ───────────────────────────────────────────────────────────────── */}
-          {/* Bottom Warning Alert Bar (FaceGate AI Unified Dark Amber Theme)    */}
-          {/* ───────────────────────────────────────────────────────────────── */}
+          {/* Bottom Info Bar */}
           <div
             style={{
               background: "rgba(245, 158, 11, 0.08)",

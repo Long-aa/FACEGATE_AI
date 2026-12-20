@@ -17,6 +17,7 @@ import {
   POSE_STEP_META,
 } from "@/lib/headPoseService";
 import { averageNormalizedVectors, extractGeometricFaceVector, GEOMETRIC_VECTOR_ALGO } from "@/lib/recognitionPipeline";
+import { isValidEnterpriseEmail } from "@/lib/emailValidation";
 
 interface User {
   id: string;
@@ -420,8 +421,8 @@ function EditModal({
       notify.warning("Họ và tên người dùng phải có ít nhất 2 ký tự!", "THIẾU THÔNG TIN");
       return;
     }
-    if (form.email && form.email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())) {
-      notify.warning("Địa chỉ email không đúng định dạng!", "LỖI ĐỊNH DẠNG");
+    if (form.email && form.email.trim() && !isValidEnterpriseEmail(form.email)) {
+      notify.warning("Địa chỉ email không đúng định dạng (VD: ten@company.com.vn, ten@facegate.ai)!", "LỖI ĐỊNH DẠNG");
       return;
     }
     setSaving(true);
@@ -521,7 +522,7 @@ function EditModal({
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 <label style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>Email</label>
-                <input value={form.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} style={inputStyle} />
+                <input type="email" placeholder="VD: tri.hoang@company.com.vn" value={form.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} style={inputStyle} />
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 <label style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>Số điện thoại</label>
@@ -647,7 +648,7 @@ function CreateUserModal({ onClose, onCreate }: { onClose: () => void; onCreate:
           </div>
           <div>
             <label style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)", display: "block", marginBottom: 4 }}>Email *</label>
-            <input required type="email" placeholder="VD: tri.hoang@facegate.ai" value={form.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} style={inputStyle} />
+            <input required type="email" placeholder="VD: tri.hoang@company.com.vn hoặc @facegate.ai" value={form.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} style={inputStyle} />
           </div>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
             <div>

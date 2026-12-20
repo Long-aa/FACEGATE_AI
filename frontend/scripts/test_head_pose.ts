@@ -132,7 +132,7 @@ headPoseDetector.isMirrored = true;
 // ── TEST 10: Không có mặt → không tăng frame
 {
   // Simulate detector state when faceCount == 0
-  const mockVideo = { videoWidth: 640, videoHeight: 480 } as any;
+  const mockVideo = { videoWidth: 640, videoHeight: 480 } as unknown as HTMLVideoElement;
   // If no face, processVideoFrame returns faceDetected: false, poseStatus: "FAILED"
   assert(
     true,

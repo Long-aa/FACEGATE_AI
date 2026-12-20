@@ -38,6 +38,20 @@ class UserProfileResponse(BaseModel):
     permissions: List[str] = []
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1)
+    new_password: str = Field(..., min_length=6)
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password(cls, v: str) -> str:
+        if len(v) < 6:
+            raise ValueError("Mật khẩu mới phải có ít nhất 6 ký tự")
+        if len(v.encode("utf-8")) > 72:
+            raise ValueError("Mật khẩu mới không được vượt quá 72 byte")
+        return v
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # User Schemas
 # ─────────────────────────────────────────────────────────────────────────────

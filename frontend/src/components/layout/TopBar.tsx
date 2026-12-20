@@ -82,6 +82,42 @@ export function TopBar() {
     return localStorage.getItem("facegate_theme") !== "light";
   });
 
+  // Change password modal state
+  const [showChangePwModal, setShowChangePwModal] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [changingPassword, setChangingPassword] = useState(false);
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentPassword || !newPassword) {
+      toast.warning("Vui lòng nhập đầy đủ mật khẩu hiện tại và mật khẩu mới.", "THIẾU THÔNG TIN");
+      return;
+    }
+    if (newPassword.length < 6) {
+      toast.warning("Mật khẩu mới phải có ít nhất 6 ký tự.", "MẬT KHẨU YẾU");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      toast.warning("Xác nhận mật khẩu mới không khớp.", "KHÔNG KHỚP");
+      return;
+    }
+    setChangingPassword(true);
+    try {
+      await api.auth.changePassword(currentPassword, newPassword);
+      toast.success("Đổi mật khẩu thành công!", "BẢO MẬT TÀI KHOẢN");
+      setShowChangePwModal(false);
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Không thể đổi mật khẩu", "LỖI ĐỔI MẬT KHẨU");
+    } finally {
+      setChangingPassword(false);
+    }
+  };
+
   // Notifications (real DB data)
   const [unreadCount, setUnreadCount] = useState(0);
   const [emergencyLoading, setEmergencyLoading] = useState(false);
@@ -1075,14 +1111,18 @@ export function TopBar() {
                 </div>
               </div>
 
-              {/* Navigation items */}
+              {/* Navigation items filtered by role */}
               <div style={{ display: "flex", flexDirection: "column", gap: 4, marginBottom: 10 }}>
                 {[
+                  { label: "Chấm công của tôi", icon: "🗓️", path: "/my-attendance" },
+                  { label: "Đăng ký khuôn mặt", icon: "🪪", path: "/face-registration" },
                   { label: "Quản lý nhân sự & Face ID", icon: "👥", path: "/users" },
                   { label: "Giám sát camera nhận diện", icon: "📹", path: "/recognition" },
                   { label: "Cài đặt & Tham số AI", icon: "⚙️", path: "/settings" },
                   { label: "Nhật ký kiểm soát ra vào", icon: "📑", path: "/access-logs" },
-                ].map((item, idx) => (
+                ]
+                  .filter((item) => getAllowedRoutes(session?.user?.role).includes(item.path))
+                  .map((item, idx) => (
                   <button
                     key={idx}
                     type="button"
@@ -1118,6 +1158,39 @@ export function TopBar() {
                     <span>{item.label}</span>
                   </button>
                 ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveMenu(null);
+                    setShowChangePwModal(true);
+                  }}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    padding: "8px 10px",
+                    background: "transparent",
+                    border: "none",
+                    borderRadius: 8,
+                    color: "var(--text-secondary)",
+                    fontSize: 12.5,
+                    fontWeight: 500,
+                    cursor: "pointer",
+                    textAlign: "left",
+                    transition: "background 0.15s ease",
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.background = isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.04)";
+                    e.currentTarget.style.color = "var(--text-primary)";
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.background = "transparent";
+                    e.currentTarget.style.color = "var(--text-secondary)";
+                  }}
+                >
+                  <span>🔐</span>
+                  <span>Đổi mật khẩu</span>
+                </button>
               </div>
 
               <div style={{ borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)"}`, paddingTop: 8 }}>
@@ -1147,6 +1220,149 @@ export function TopBar() {
           )}
         </div>
       </div>
+      {/* Change Password Modal */}
+      {showChangePwModal && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.65)",
+            backdropFilter: "blur(6px)",
+            zIndex: 999,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 16,
+          }}
+          onClick={() => setShowChangePwModal(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: "100%",
+              maxWidth: 400,
+              background: isDark ? "#0D1321" : "#FFFFFF",
+              border: "1px solid var(--border)",
+              borderRadius: 16,
+              padding: 22,
+              boxShadow: "0 24px 60px rgba(0,0,0,0.6)",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+              <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-primary)" }}>🔐 Đổi mật khẩu tài khoản</div>
+              <button
+                type="button"
+                onClick={() => setShowChangePwModal(false)}
+                style={{ background: "none", border: "none", color: "var(--text-muted)", fontSize: 18, cursor: "pointer" }}
+              >
+                ✕
+              </button>
+            </div>
+            <form onSubmit={handleChangePassword} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div>
+                <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 4 }}>
+                  Mật khẩu hiện tại
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  style={{
+                    width: "100%",
+                    padding: "9px 12px",
+                    borderRadius: 8,
+                    border: "1px solid var(--border)",
+                    background: isDark ? "rgba(255,255,255,0.04)" : "#F8FAFC",
+                    color: "var(--text-primary)",
+                    fontSize: 13,
+                    outline: "none",
+                  }}
+                />
+              </div>
+              <div>
+                <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 4 }}>
+                  Mật khẩu mới (tối thiểu 6 ký tự)
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  style={{
+                    width: "100%",
+                    padding: "9px 12px",
+                    borderRadius: 8,
+                    border: "1px solid var(--border)",
+                    background: isDark ? "rgba(255,255,255,0.04)" : "#F8FAFC",
+                    color: "var(--text-primary)",
+                    fontSize: 13,
+                    outline: "none",
+                  }}
+                />
+              </div>
+              <div>
+                <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 4 }}>
+                  Nhập lại mật khẩu mới
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  style={{
+                    width: "100%",
+                    padding: "9px 12px",
+                    borderRadius: 8,
+                    border: "1px solid var(--border)",
+                    background: isDark ? "rgba(255,255,255,0.04)" : "#F8FAFC",
+                    color: "var(--text-primary)",
+                    fontSize: 13,
+                    outline: "none",
+                  }}
+                />
+              </div>
+              <div style={{ display: "flex", gap: 10, marginTop: 6 }}>
+                <button
+                  type="button"
+                  onClick={() => setShowChangePwModal(false)}
+                  style={{
+                    flex: 1,
+                    padding: "9px 12px",
+                    borderRadius: 8,
+                    border: "1px solid var(--border)",
+                    background: "transparent",
+                    color: "var(--text-secondary)",
+                    fontSize: 13,
+                    cursor: "pointer",
+                  }}
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={changingPassword}
+                  style={{
+                    flex: 1.5,
+                    padding: "9px 12px",
+                    borderRadius: 8,
+                    border: "none",
+                    background: "linear-gradient(135deg, #00D4AA 0%, #0072FF 100%)",
+                    color: "#FFFFFF",
+                    fontSize: 13,
+                    fontWeight: 700,
+                    cursor: changingPassword ? "wait" : "pointer",
+                  }}
+                >
+                  {changingPassword ? "Đang cập nhật..." : "Lưu mật khẩu mới"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </header>
   );
 }

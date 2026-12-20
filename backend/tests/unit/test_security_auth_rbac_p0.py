@@ -375,6 +375,98 @@ class SecurityAuthRbacP0Tests(unittest.TestCase):
         bad_date = self.client.get("/api/v1/access-logs?date_from=not-a-date", headers=h_admin)
         self.assertEqual(bad_date.status_code, 400)
 
+    def test_waiting_self_onboarding_and_change_password(self) -> None:
+        pw_hash = get_password_hash("Temp@1234")
+        waiting_user = User(
+            id="sec-wait-1",
+            employee_id="EMP-0099",
+            email="waiting@company.com.vn",
+            full_name="Nhan Vien Cho Face",
+            department="IT",
+            role="STAFF",
+            status="WAITING",
+            hashed_password=pw_hash,
+            is_deleted=False,
+        )
+        self.db.add(waiting_user)
+        self.db.commit()
+
+        # 1. WAITING user can log in to web portal
+        login_res = self.client.post(
+            "/api/v1/auth/login",
+            json={"username_or_email": "waiting@company.com.vn", "password": "Temp@1234"},
+        )
+        self.assertEqual(login_res.status_code, 200, login_res.text)
+        body = login_res.json()
+        self.assertEqual(body["user"]["status"], "WAITING")
+        self.assertFalse(body["user"]["has_face_registration"])
+        h_wait = {"Authorization": f"Bearer {body['access_token']}"}
+        self.client.cookies.clear()
+
+        # 2. WAITING user can view /auth/me, own pre-check, and change password,
+        #    but is blocked from recognition/admin/other-employee endpoints
+        self.assertEqual(self.client.get("/api/v1/auth/me", headers=h_wait).status_code, 200)
+        self.assertEqual(
+            self.client.get("/api/v1/faces/pre-check?employee_id=EMP-0099", headers=h_wait).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/recognition/verify",
+                json={"door_id": self.door_1.id, "face_vector": [0.1] * 128},
+                headers=h_wait,
+            ).status_code,
+            403,
+        )
+        self.assertEqual(self.client.get("/api/v1/users", headers=h_wait).status_code, 403)
+
+        # 3. Change password works and old password stops working
+        bad_cp = self.client.post(
+            "/api/v1/auth/change-password",
+            json={"current_password": "Wrong@123", "new_password": "NewPass@99"},
+            headers=h_wait,
+        )
+        self.assertEqual(bad_cp.status_code, 400)
+        ok_cp = self.client.post(
+            "/api/v1/auth/change-password",
+            json={"current_password": "Temp@1234", "new_password": "NewPass@99"},
+            headers=h_wait,
+        )
+        self.assertEqual(ok_cp.status_code, 200, ok_cp.text)
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/auth/login",
+                json={"username_or_email": "waiting@company.com.vn", "password": "Temp@1234"},
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/auth/login",
+                json={"username_or_email": "waiting@company.com.vn", "password": "NewPass@99"},
+            ).status_code,
+            200,
+        )
+
+        # 4. Self-enrolling face transitions WAITING -> ACTIVE (non-overlapping orthogonal vector)
+        ortho_vec = [0.0] * 128
+        ortho_vec[127] = 1.0
+        enroll_res = self.client.post(
+            "/api/v1/faces/enroll",
+            json={
+                "employee_id": "EMP-0099",
+                "encoding_vector": ortho_vec,
+                "vector_algo": "geom_v2_128d",
+                "quality_score": 0.95,
+            },
+            headers=h_wait,
+        )
+        self.assertEqual(enroll_res.status_code, 200, enroll_res.text)
+        me_after = self.client.get("/api/v1/auth/me", headers=h_wait)
+        self.assertEqual(me_after.status_code, 200)
+        self.assertEqual(me_after.json()["status"], "ACTIVE")
+        self.assertTrue(me_after.json()["has_face_registration"])
+
 
 if __name__ == "__main__":
     unittest.main()

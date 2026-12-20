@@ -12,7 +12,7 @@ from typing import Any, List, Optional
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -51,6 +51,35 @@ DEFAULT_PAGE_SIZE: int = 5
 MAX_PAGE_SIZE: int = 100
 ROOT_ADMIN_EMPLOYEE_ID: str = "EMP-0001"
 VALID_USER_STATUSES: tuple[str, ...] = ("ACTIVE", "WAITING", "DRAFT", "LOCKED", "INACTIVE", "BLOCKED")
+ENTERPRISE_EMAIL_REGEX = re.compile(
+    r"^[A-Za-z0-9._%+\-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}$"
+)
+
+
+def _validate_and_normalize_email(
+    raw_email: Optional[str],
+    db: Session,
+    *,
+    exclude_user_id: Optional[str] = None,
+) -> Optional[str]:
+    """Validate corporate/standard email format (including multi-level domains) and ensure uniqueness."""
+    cleaned = raw_email.strip().lower() if raw_email and raw_email.strip() else None
+    if not cleaned:
+        return None
+    if not ENTERPRISE_EMAIL_REGEX.match(cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Email '{cleaned}' không đúng định dạng (VD: ten@company.com.vn, ten@facegate.ai).",
+        )
+    dup_query = db.query(User).filter(func.lower(User.email) == cleaned)
+    if exclude_user_id:
+        dup_query = dup_query.filter(User.id != exclude_user_id, User.is_deleted == False)
+    if dup_query.first():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Email '{cleaned}' đã được sử dụng.",
+        )
+    return cleaned
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -266,20 +295,8 @@ async def create_user(
             detail="Họ và tên người dùng phải có ít nhất 2 ký tự.",
         )
 
-    # 2. Validation: Email format and uniqueness check
-    cleaned_email = payload.email.strip() if payload.email and payload.email.strip() else None
-    if cleaned_email:
-        email_pattern = r"^[\w\.\+\-]+@[\w\-]+\.[a-zA-Z]{2,}$"
-        if not re.match(email_pattern, cleaned_email):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Email '{cleaned_email}' không đúng định dạng.",
-            )
-        if db.query(User).filter(User.email == cleaned_email).first():
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Email '{cleaned_email}' đã được sử dụng.",
-            )
+    # 2. Validation: Enterprise email format and uniqueness check
+    cleaned_email = _validate_and_normalize_email(payload.email, db)
 
     # 3. Validation: Auto-generate or check Employee ID
     if payload.employee_id and payload.employee_id.strip():
@@ -477,15 +494,7 @@ async def update_user(
         user.full_name = cleaned_name
 
     if "email" in payload.model_fields_set:
-        email = payload.email.strip() if payload.email and payload.email.strip() else None
-        if email:
-            email_pattern = r"^[\w\.\+\-]+@[\w\-]+\.[a-zA-Z]{2,}$"
-            if not re.match(email_pattern, email):
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Email '{email}' không đúng định dạng.")
-            dup = db.query(User).filter(User.email == email, User.id != user.id, User.is_deleted == False).first()
-            if dup:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Email '{email}' đã được sử dụng.")
-        user.email = email
+        user.email = _validate_and_normalize_email(payload.email, db, exclude_user_id=user.id)
 
     if "phone" in payload.model_fields_set:
         user.phone = payload.phone.strip() if payload.phone and payload.phone.strip() else None

@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useMemo, useCallback, useSyncExternalStore } from "react";
+import Link from "next/link";
 import { Sidebar } from "@/components/navigation/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
 import { api } from "@/lib/api";
@@ -264,6 +265,44 @@ export default function MyAttendancePage() {
       <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden" }}>
         <TopBar />
         <main style={{ flex: 1, overflowY: "auto", padding: "24px 28px" }}>
+          {user && (user.status === "WAITING" || user.has_face_registration === false) && (
+            <div
+              style={{
+                marginBottom: 18,
+                padding: "14px 18px",
+                borderRadius: 12,
+                background: "rgba(245, 158, 11, 0.1)",
+                border: "1px solid rgba(245, 158, 11, 0.35)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 10, color: "#FDE68A", fontSize: 13 }}>
+                <span style={{ fontSize: 18 }}>🪪</span>
+                <span>
+                  Tài khoản của bạn đang ở trạng thái <strong>Chờ nạp Face ID</strong>. Vui lòng hoàn tất đăng ký khuôn mặt 5 góc để kích hoạt quyền chấm công và mở cửa.
+                </span>
+              </div>
+              <Link
+                href="/face-registration"
+                style={{
+                  padding: "7px 14px",
+                  borderRadius: 8,
+                  background: "linear-gradient(135deg, #00D4AA 0%, #0072FF 100%)",
+                  color: "#FFFFFF",
+                  fontSize: 12.5,
+                  fontWeight: 700,
+                  textDecoration: "none",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                Đăng ký khuôn mặt ngay →
+              </Link>
+            </div>
+          )}
           {/* Header & Bộ lọc tháng / ngày */}
           <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 16, marginBottom: 22 }}>
             <div>

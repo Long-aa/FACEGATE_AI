@@ -13,6 +13,11 @@ import {
   POSE_STEP_META,
 } from "@/lib/headPoseService";
 import { averageNormalizedVectors, extractGeometricFaceVector, GEOMETRIC_VECTOR_ALGO } from "@/lib/recognitionPipeline";
+import {
+  SUGGESTED_EMAIL_DOMAINS,
+  applyEmailDomainSuggestion,
+  isValidEnterpriseEmail,
+} from "@/lib/emailValidation";
 
 interface CreateUserFlowModalProps {
   onClose: () => void;
@@ -31,6 +36,7 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
     phone: "",
     department: "Khối Kỹ thuật & R&D",
     position: "",
+    initialPassword: "Password@123",
     rfidCode: "",
     pinCode: "",
     accessLevel: "rd", // "office" | "rd" | "admin"
@@ -435,8 +441,8 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
       toast.warning("Vui lòng nhập email doanh nghiệp!", "THIẾU THÔNG TIN");
       return;
     }
-    if (!/^[\w\.\+\-]+@[\w\-]+\.[a-zA-Z]{2,}$/.test(form.email.trim())) {
-      toast.warning("Email doanh nghiệp không đúng định dạng!", "EMAIL KHÔNG HỢP LỆ");
+    if (!isValidEnterpriseEmail(form.email)) {
+      toast.warning("Email doanh nghiệp không đúng định dạng (VD: ten@company.com.vn, ten@facegate.ai)!", "EMAIL KHÔNG HỢP LỆ");
       return;
     }
     // Kiểm tra SĐT khớp backend regex: ^\+?[0-9\s\.\-]{8,20}$
@@ -445,6 +451,11 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
         "Số điện thoại không hợp lệ. Vui lòng nhập ít nhất 8 chữ số (VD: 0988234567 hoặc +84988234567)!",
         "SĐT KHÔNG HỢP LỆ"
       );
+      return;
+    }
+
+    if (!form.initialPassword || form.initialPassword.length < 6) {
+      toast.warning("Mật khẩu khởi tạo phải có ít nhất 6 ký tự!", "MẬT KHẨU KHÔNG HỢP LỆ");
       return;
     }
 
@@ -464,11 +475,14 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
         card_number: form.rfidCode || undefined,
         access_areas: selectedDoorNames,
         avatar_url: avatarPreview || undefined,
-        password: "Password@123",
+        password: form.initialPassword,
       });
 
       stopCamera();
-      toast.success(`Đã lưu hồ sơ nhân sự "${form.name}" vào CSDL! Trạng thái: Chờ nạp Face (WAITING)`, "LƯU TRỮ THÀNH CÔNG");
+      toast.success(
+        `Đã lưu hồ sơ nhân sự "${form.name}" (WAITING). Nhân viên có thể đăng nhập bằng email & mật khẩu đã cấp để tự quét Face ID.`,
+        "LƯU TRỮ THÀNH CÔNG"
+      );
       onSuccess(`Đã lưu hồ sơ nhân sự "${form.name}" vào CSDL! Trạng thái: Chờ nạp Face (WAITING)`);
       onClose();
     } catch (err: unknown) {
@@ -501,8 +515,8 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
       toast.warning("Vui lòng nhập 'Email doanh nghiệp' trước khi tiếp tục!", "YÊU CẦU THÔNG TIN");
       return;
     }
-    if (!/^[\w\.\+\-]+@[\w\-]+\.[a-zA-Z]{2,}$/.test(form.email.trim())) {
-      toast.warning("Email doanh nghiệp không đúng định dạng!", "EMAIL KHÔNG HỢP LỆ");
+    if (!isValidEnterpriseEmail(form.email)) {
+      toast.warning("Email doanh nghiệp không đúng định dạng (VD: ten@company.com.vn, ten@facegate.ai)!", "EMAIL KHÔNG HỢP LỆ");
       return;
     }
     // Kiểm tra SĐT khớp backend regex: ^\+?[0-9\s\.\-]{8,20}$
@@ -511,6 +525,10 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
         "Số điện thoại không hợp lệ. Vui lòng nhập ít nhất 8 chữ số (VD: 0988234567 hoặc +84988234567)!",
         "SĐT KHÔNG HỢP LỆ"
       );
+      return;
+    }
+    if (!form.initialPassword || form.initialPassword.length < 6) {
+      toast.warning("Mật khẩu khởi tạo phải có ít nhất 6 ký tự!", "MẬT KHẨU KHÔNG HỢP LỆ");
       return;
     }
     if (!isCameraActive || !mediaStreamRef.current) {
@@ -595,7 +613,7 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
           card_number: form.rfidCode || undefined,
           access_areas: selectedDoorNames,
           avatar_url: photoUrl,
-          password: "Password@123",
+          password: form.initialPassword || "Password@123",
         });
       } catch (createErr: unknown) {
         // If user already exists (e.g. was previously saved), update their access areas & avatar
@@ -1112,16 +1130,46 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
                 {/* Email */}
                 <div>
                   <label style={{ fontSize: 12, fontWeight: 600, color: "#E2E8F0", display: "block", marginBottom: 6 }}>
-                    Email doanh nghiệp *
+                    Email doanh nghiệp / liên hệ *
                   </label>
                   <input
                     required
                     type="email"
                     value={form.email}
                     onChange={(e) => setForm({ ...form, email: e.target.value })}
-                    placeholder="an.nguyen@aiaccess.corp"
+                    placeholder="VD: an.nguyen@company.com.vn hoặc @facegate.ai"
                     style={inputBaseStyle}
                   />
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 5, marginTop: 6, alignItems: "center" }}>
+                    <span style={{ fontSize: 10.5, color: "#94A3B8" }}>Đuôi gợi ý:</span>
+                    {SUGGESTED_EMAIL_DOMAINS.map((domain) => (
+                      <button
+                        key={domain}
+                        type="button"
+                        onClick={() =>
+                          setForm((prev) => ({
+                            ...prev,
+                            email: applyEmailDomainSuggestion(prev.email, prev.name, domain),
+                          }))
+                        }
+                        style={{
+                          padding: "2px 7px",
+                          fontSize: 10.5,
+                          borderRadius: 5,
+                          border: form.email.toLowerCase().endsWith(`@${domain}`)
+                            ? "1px solid rgba(0, 212, 170, 0.55)"
+                            : "1px solid rgba(255, 255, 255, 0.1)",
+                          background: form.email.toLowerCase().endsWith(`@${domain}`)
+                            ? "rgba(0, 212, 170, 0.15)"
+                            : "rgba(255, 255, 255, 0.04)",
+                          color: form.email.toLowerCase().endsWith(`@${domain}`) ? "#00D4AA" : "#CBD5E1",
+                          cursor: "pointer",
+                        }}
+                      >
+                        @{domain}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 {/* Số điện thoại */}
@@ -1173,6 +1221,45 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
                     <option value="Nhân viên vận hành an ninh">Nhân viên vận hành an ninh</option>
                     <option value="Chuyên viên nghiệp vụ">Chuyên viên nghiệp vụ</option>
                   </select>
+                </div>
+
+                {/* Mật khẩu khởi tạo */}
+                <div style={{ gridColumn: "1 / -1" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                    <label style={{ fontSize: 12, fontWeight: 600, color: "#E2E8F0" }}>
+                      Mật khẩu khởi tạo đăng nhập Web *
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const rand = `Fg@${Math.floor(100000 + Math.random() * 900000)}`;
+                        setForm((prev) => ({ ...prev, initialPassword: rand }));
+                        toast.info(`Đã tạo mật khẩu ngẫu nhiên: ${rand}`, "MẬT KHẨU KHỞI TẠO");
+                      }}
+                      style={{
+                        background: "none",
+                        border: "none",
+                        color: "#38BDF8",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      ↻ Tạo mật khẩu ngẫu nhiên
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    minLength={6}
+                    value={form.initialPassword}
+                    onChange={(e) => setForm({ ...form, initialPassword: e.target.value })}
+                    placeholder="Tối thiểu 6 ký tự (mặc định: Password@123)"
+                    style={inputBaseStyle}
+                  />
+                  <div style={{ fontSize: 11, color: "#64748B", marginTop: 4 }}>
+                    Nhân viên mới có thể dùng Email + mật khẩu này để đăng nhập vào hệ thống và tự quét khuôn mặt (nếu chưa quét tại quầy), sau đó đổi mật khẩu cá nhân trên thanh trên cùng.
+                  </div>
                 </div>
               </div>
             </div>

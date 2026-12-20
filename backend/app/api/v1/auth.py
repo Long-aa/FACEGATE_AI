@@ -16,6 +16,7 @@ from app.core.security import (
     decode_access_token,
     extract_token_from_request,
     get_current_user,
+    get_password_hash,
     get_permissions_for_role,
     normalize_role,
     revoke_token,
@@ -24,7 +25,7 @@ from app.core.security import (
 from app.database.session import get_db
 from app.models.audit import AuditLog
 from app.models.user import User
-from app.schemas.common import LoginRequest, TokenResponse, UserProfileResponse
+from app.schemas.common import ChangePasswordRequest, LoginRequest, TokenResponse, UserProfileResponse
 
 AUTH_COOKIE_NAME = "access_token"
 SECONDS_IN_ONE_DAY = 86400
@@ -116,7 +117,7 @@ def login(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tài khoản của bạn đã bị khóa. Vui lòng liên hệ Quản trị viên.",
         )
-    if user.status != "ACTIVE":
+    if user.status not in ("ACTIVE", "WAITING"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tài khoản chưa được kích hoạt hoặc đã ngừng hoạt động.",
@@ -234,3 +235,40 @@ def get_current_user_profile(
         has_face_registration=has_face,
         permissions=permissions,
     )
+
+
+@router.post("/change-password")
+def change_password(
+    payload: ChangePasswordRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Any:
+    """Allow an authenticated user (ACTIVE or WAITING) to update their password."""
+    if not current_user.hashed_password or not verify_password(payload.current_password, current_user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Mật khẩu hiện tại không chính xác",
+        )
+    if payload.new_password == payload.current_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Mật khẩu mới phải khác mật khẩu hiện tại",
+        )
+
+    current_user.hashed_password = get_password_hash(payload.new_password)
+    current_user.updated_at = datetime.now(timezone.utc)
+    client_ip = request.client.host if request.client else "unknown"
+    db.add(
+        AuditLog(
+            action="AUTH_CHANGE_PASSWORD",
+            user_id=current_user.id,
+            user_name=current_user.full_name,
+            entity_type="user",
+            entity_id=current_user.id,
+            ip_address=client_ip,
+            details={"employee_id": current_user.employee_id},
+        )
+    )
+    db.commit()
+    return {"success": True, "message": "Đổi mật khẩu thành công"}

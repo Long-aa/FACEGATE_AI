@@ -6,6 +6,11 @@ import { TopBar } from "@/components/layout/TopBar";
 import { useRouter } from "next/navigation";
 import { toast as notify } from "@/components/ui/ToastNotification";
 import { api } from "@/lib/api";
+import {
+  SUGGESTED_EMAIL_DOMAINS,
+  applyEmailDomainSuggestion,
+  isValidEnterpriseEmail,
+} from "@/lib/emailValidation";
 
 // Shared input style
 const inp: React.CSSProperties = {
@@ -364,8 +369,8 @@ export default function NewUserPage() {
     }
     if (!form.email.trim()) {
       e.email = "Email doanh nghiệp không được để trống";
-    } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())) {
-      e.email = "Email không đúng định dạng (ví dụ: ten.ho@company.corp)";
+    } else if (!isValidEnterpriseEmail(form.email)) {
+      e.email = "Email không đúng định dạng (VD: ten@company.com.vn, ten@facegate.ai)";
     }
     if (form.phone.trim() && !/^[0-9+() -]{9,15}$/.test(form.phone.trim())) {
       e.phone = "Số điện thoại không hợp lệ (từ 9 đến 15 chữ số)";
@@ -717,12 +722,37 @@ export default function NewUserPage() {
 
                   {/* Email (IT01-004) */}
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <label style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>Email doanh nghiệp *</label>
+                    <label style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>Email doanh nghiệp / liên hệ *</label>
                     <input
                       value={form.email} onChange={e => set("email", e.target.value)}
-                      placeholder="ten.ho@company.corp"
+                      placeholder="VD: ten.ho@company.com.vn hoặc @facegate.ai"
                       style={{ ...inp, border: errors.email ? "1px solid #ef4444" : "1px solid rgba(255,255,255,0.1)" }}
                     />
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 5, alignItems: "center" }}>
+                      <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>Đuôi gợi ý:</span>
+                      {SUGGESTED_EMAIL_DOMAINS.map((domain) => (
+                        <button
+                          key={domain}
+                          type="button"
+                          onClick={() => set("email", applyEmailDomainSuggestion(form.email, form.name, domain))}
+                          style={{
+                            padding: "2px 7px",
+                            fontSize: 10.5,
+                            borderRadius: 5,
+                            border: form.email.toLowerCase().endsWith(`@${domain}`)
+                              ? "1px solid rgba(0, 212, 170, 0.55)"
+                              : "1px solid rgba(255, 255, 255, 0.1)",
+                            background: form.email.toLowerCase().endsWith(`@${domain}`)
+                              ? "rgba(0, 212, 170, 0.15)"
+                              : "rgba(255, 255, 255, 0.04)",
+                            color: form.email.toLowerCase().endsWith(`@${domain}`) ? "#00D4AA" : "var(--text-secondary)",
+                            cursor: "pointer",
+                          }}
+                        >
+                          @{domain}
+                        </button>
+                      ))}
+                    </div>
                     {errors.email && <span style={{ fontSize: 11, color: "#ef4444" }}>{errors.email}</span>}
                   </div>
 

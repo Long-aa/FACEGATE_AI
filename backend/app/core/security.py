@@ -186,9 +186,32 @@ def get_current_user_optional(
         return None
     user_id = payload["sub"]
     user = db.query(User).filter(User.id == user_id, User.is_deleted == False).first()
-    if not user or user.status != "ACTIVE":
+    if not user or user.status not in ("ACTIVE", "WAITING"):
         return None
     return user
+
+
+def _is_waiting_self_service_allowed(request: Request, user: User) -> bool:
+    """Restrict WAITING accounts strictly to self-onboarding and personal read endpoints."""
+    path = request.url.path.rstrip("/")
+    allowed_prefixes = (
+        "/api/v1/auth/me",
+        "/api/v1/auth/logout",
+        "/api/v1/auth/change-password",
+        "/api/v1/faces/pre-check",
+        "/api/v1/faces/verify-camera",
+        "/api/v1/faces/enroll",
+        "/api/v1/access-logs/my",
+        "/api/v1/notifications",
+    )
+    if any(path == p or path.startswith(p + "/") for p in allowed_prefixes):
+        return True
+    if request.method == "GET":
+        if path in (f"/api/v1/users/{user.id}", f"/api/v1/users/{user.employee_id}"):
+            return True
+        if user.employee_id and path == f"/api/v1/faces/{user.employee_id}":
+            return True
+    return False
 
 
 def get_current_user(
@@ -196,7 +219,7 @@ def get_current_user(
     auth: Optional[HTTPAuthorizationCredentials] = Depends(security_bearer),
     db: Session = Depends(get_db),
 ) -> User:
-    """FastAPI dependency enforcing valid JWT/cookie for an ACTIVE, non-deleted User."""
+    """FastAPI dependency enforcing valid JWT/cookie for an ACTIVE or WAITING (onboarding) non-deleted User."""
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Thông tin xác thực không hợp lệ hoặc đã hết hạn",
@@ -220,6 +243,13 @@ def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tài khoản đã bị khóa",
         )
+    if user.status == "WAITING":
+        if not _is_waiting_self_service_allowed(request, user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Tài khoản đang chờ hoàn tất đăng ký khuôn mặt (WAITING). Vui lòng hoàn tất bước đăng ký Face ID trước.",
+            )
+        return user
     if user.status != "ACTIVE":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

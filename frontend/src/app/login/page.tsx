@@ -286,7 +286,7 @@ export default function LoginPage() {
     // If already logged in → redirect to role-appropriate home route
     const existing = getSession();
     if (existing) {
-      router.replace(getDefaultRouteForRole(existing.user.role));
+      router.replace(getDefaultRouteForRole(existing.user.role, existing.user));
     }
   }, [mounted, router]);
 
@@ -305,7 +305,7 @@ export default function LoginPage() {
       if (session) {
         setSuccess(true);
         await new Promise((r) => setTimeout(r, 600));
-        router.replace(getDefaultRouteForRole(session.user.role));
+        router.replace(getDefaultRouteForRole(session.user.role, session.user));
       } else {
         setLoading(false);
         setError("Sai email/tên đăng nhập hoặc mật khẩu.");

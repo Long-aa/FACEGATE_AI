@@ -6,6 +6,8 @@ export interface User {
   name: string;
   email?: string;
   role: string;
+  status?: string;
+  has_face_registration?: boolean;
   avatar: string;
   department: string;
   permissions: string[];
@@ -73,6 +75,8 @@ export async function login(usernameOrEmail: string, password: string): Promise<
     name: res.user.name,
     email: res.user.email,
     role: res.user.role,
+    status: res.user.status,
+    has_face_registration: res.user.has_face_registration,
     avatar: res.user.name.split(" ").map((n: string) => n[0]).slice(-2).join(""),
     department: res.user.department || "Quản Trị",
     permissions: Array.isArray(res.user.permissions) ? res.user.permissions : [],
@@ -120,10 +124,29 @@ export function isAuthenticated(): boolean {
   return getSession() !== null;
 }
 
-export function getDefaultRouteForRole(role?: string): string {
+export function updateSessionUser(patch: Partial<User>): void {
+  if (typeof window === "undefined") return;
+  const current = getSession();
+  if (!current) return;
+  const updated: Session = {
+    ...current,
+    user: { ...current.user, ...patch },
+  };
+  try {
+    localStorage.setItem(SESSION_KEY, JSON.stringify(updated));
+  } catch {}
+}
+
+export function getDefaultRouteForRole(
+  role?: string,
+  user?: Pick<User, "status" | "has_face_registration"> | null
+): string {
   const r = normalizeRole(role);
   if (r === "DEVICE") return "/recognition";
   if (r === "ADMIN" || r === "SECURITY") return "/dashboard";
+  if (user && (user.status === "WAITING" || user.has_face_registration === false)) {
+    return "/face-registration";
+  }
   return "/my-attendance";
 }
 
