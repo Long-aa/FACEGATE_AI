@@ -4,7 +4,6 @@ import React, { useState, useEffect, useRef } from "react";
 import { NormalizedLandmark } from "@mediapipe/tasks-vision";
 import { api } from "@/lib/api";
 import { toast } from "@/components/ui/ToastNotification";
-import { uploadAvatarToSupabase, syncFaceProfileToSupabase } from "@/lib/supabase";
 import { compressImageFile, compressImageBase64 } from "@/lib/imageOptimizer";
 import {
   headPoseDetector,
@@ -586,16 +585,13 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
     try {
       const selectedDoorNames = doors.filter((d) => d.selected).map((d) => d.name);
 
-      // 0. Upload avatar to Supabase Cloud Storage (or optimize lightweight data)
+      // 0. Compress avatar photo before persisting
       let photoUrl = avatarPreview || undefined;
-      if (avatarPreview) {
+      if (avatarPreview && avatarPreview.startsWith("data:image")) {
         try {
-          const uploadRes = await uploadAvatarToSupabase(avatarPreview, form.employeeId.trim());
-          if (uploadRes?.url) {
-            photoUrl = uploadRes.url;
-          }
+          photoUrl = await compressImageBase64(avatarPreview, { maxWidth: 720, quality: 0.82 });
         } catch (uploadErr) {
-          console.warn("Supabase avatar upload notice:", uploadErr);
+          console.warn("Avatar compression notice:", uploadErr);
         }
       }
 
@@ -630,15 +626,6 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
           // ignore if already in sync
         }
       }
-
-      // Sync to Supabase face biometric table if available
-      syncFaceProfileToSupabase({
-        employee_id: form.employeeId.trim(),
-        encoding_vector: faceVector,
-        quality_score: 0.98,
-        samples_count: 30,
-        master_photo_url: photoUrl,
-      }).catch(() => {});
 
       // 2. Step 5, 6, 7: Biometric encoding registration with duplicate face check & anti-spoofing
       const poseImgs = poseSnapsRef.current.filter(Boolean);

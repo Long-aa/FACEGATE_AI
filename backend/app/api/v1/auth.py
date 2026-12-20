@@ -4,10 +4,12 @@ Handles credential verification with brute-force rate limiting, JWT issuance via
 HttpOnly cookies, JTI revocation on logout, and current user profile resolution.
 """
 from datetime import datetime, timezone
+import logging
 import threading
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+import redis
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -32,23 +34,96 @@ SECONDS_IN_ONE_DAY = 86400
 ADMIN_WILDCARD_PERMISSION = ["*"]
 
 LOGIN_MAX_ATTEMPTS = 10
+LOGIN_IP_MAX_ATTEMPTS = 30
 LOGIN_WINDOW_SECONDS = 300.0
 _LOGIN_ATTEMPTS: Dict[str, List[float]] = {}
 _LOGIN_LOCK = threading.Lock()
+_REDIS_LOGIN_CLIENT: Optional[redis.Redis] = None
+_REDIS_LOGIN_RETRY_AFTER: float = 0.0
+_REDIS_LOGIN_PREFIX = "facegate:auth:login_fail:"
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 
+def _get_login_redis() -> Optional[redis.Redis]:
+    global _REDIS_LOGIN_CLIENT, _REDIS_LOGIN_RETRY_AFTER
+    now = time.monotonic()
+    if now < _REDIS_LOGIN_RETRY_AFTER:
+        return None
+    if _REDIS_LOGIN_CLIENT is None:
+        try:
+            client = redis.Redis.from_url(
+                settings.REDIS_URL,
+                decode_responses=True,
+                socket_connect_timeout=0.3,
+                socket_timeout=0.3,
+            )
+            client.ping()
+            _REDIS_LOGIN_CLIENT = client
+        except Exception:
+            _REDIS_LOGIN_CLIENT = None
+            _REDIS_LOGIN_RETRY_AFTER = now + 15.0
+            return None
+    return _REDIS_LOGIN_CLIENT
+
+
+def _reset_login_redis() -> None:
+    global _REDIS_LOGIN_CLIENT, _REDIS_LOGIN_RETRY_AFTER
+    _REDIS_LOGIN_CLIENT = None
+    _REDIS_LOGIN_RETRY_AFTER = time.monotonic() + 15.0
+
+
+def clear_login_rate_limits() -> None:
+    """Clear local and Redis login rate-limit state (primarily for tests)."""
+    with _LOGIN_LOCK:
+        _LOGIN_ATTEMPTS.clear()
+    client = _get_login_redis()
+    if client is not None:
+        try:
+            keys = list(client.scan_iter(match=f"{_REDIS_LOGIN_PREFIX}*", count=200))
+            if keys:
+                client.delete(*keys)
+        except Exception:
+            _reset_login_redis()
+
+
+def _rate_keys(rate_key: str) -> tuple[str, str]:
+    ip_part = rate_key.split(":", 1)[0] if ":" in rate_key else rate_key
+    return rate_key, f"ip:{ip_part}"
+
+
 def _check_login_rate_limit(key: str) -> None:
+    acct_key, ip_key = _rate_keys(key)
+    client = _get_login_redis()
+    if client is not None:
+        try:
+            acct_raw, ip_raw = client.mget(
+                f"{_REDIS_LOGIN_PREFIX}{acct_key}",
+                f"{_REDIS_LOGIN_PREFIX}{ip_key}",
+            )
+            if (acct_raw and int(acct_raw) >= LOGIN_MAX_ATTEMPTS) or (ip_raw and int(ip_raw) >= LOGIN_IP_MAX_ATTEMPTS):
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Đăng nhập thất bại quá nhiều lần. Vui lòng thử lại sau 5 phút.",
+                )
+            return
+        except HTTPException:
+            raise
+        except Exception:
+            _reset_login_redis()
+
     now = time.monotonic()
     with _LOGIN_LOCK:
         if len(_LOGIN_ATTEMPTS) > 1000:
             stale = [k for k, ts_list in _LOGIN_ATTEMPTS.items() if not ts_list or (now - ts_list[-1]) > LOGIN_WINDOW_SECONDS]
             for k in stale:
                 _LOGIN_ATTEMPTS.pop(k, None)
-        recent = [ts for ts in _LOGIN_ATTEMPTS.get(key, []) if (now - ts) <= LOGIN_WINDOW_SECONDS]
-        _LOGIN_ATTEMPTS[key] = recent
-        if len(recent) >= LOGIN_MAX_ATTEMPTS:
+        recent_acct = [ts for ts in _LOGIN_ATTEMPTS.get(acct_key, []) if (now - ts) <= LOGIN_WINDOW_SECONDS]
+        recent_ip = [ts for ts in _LOGIN_ATTEMPTS.get(ip_key, []) if (now - ts) <= LOGIN_WINDOW_SECONDS]
+        _LOGIN_ATTEMPTS[acct_key] = recent_acct
+        _LOGIN_ATTEMPTS[ip_key] = recent_ip
+        if len(recent_acct) >= LOGIN_MAX_ATTEMPTS or len(recent_ip) >= LOGIN_IP_MAX_ATTEMPTS:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Đăng nhập thất bại quá nhiều lần. Vui lòng thử lại sau 5 phút.",
@@ -56,16 +131,38 @@ def _check_login_rate_limit(key: str) -> None:
 
 
 def _record_login_failure(key: str) -> None:
+    acct_key, ip_key = _rate_keys(key)
+    client = _get_login_redis()
+    if client is not None:
+        try:
+            ttl = int(LOGIN_WINDOW_SECONDS)
+            pipe = client.pipeline()
+            for rkey in (f"{_REDIS_LOGIN_PREFIX}{acct_key}", f"{_REDIS_LOGIN_PREFIX}{ip_key}"):
+                pipe.incr(rkey)
+                pipe.expire(rkey, ttl)
+            pipe.execute()
+            return
+        except Exception:
+            _reset_login_redis()
+
     now = time.monotonic()
     with _LOGIN_LOCK:
-        recent = [ts for ts in _LOGIN_ATTEMPTS.get(key, []) if (now - ts) <= LOGIN_WINDOW_SECONDS]
-        recent.append(now)
-        _LOGIN_ATTEMPTS[key] = recent
+        for rkey in (acct_key, ip_key):
+            recent = [ts for ts in _LOGIN_ATTEMPTS.get(rkey, []) if (now - ts) <= LOGIN_WINDOW_SECONDS]
+            recent.append(now)
+            _LOGIN_ATTEMPTS[rkey] = recent
 
 
 def _clear_login_failures(key: str) -> None:
+    acct_key, _ = _rate_keys(key)
+    client = _get_login_redis()
+    if client is not None:
+        try:
+            client.delete(f"{_REDIS_LOGIN_PREFIX}{acct_key}")
+        except Exception:
+            _reset_login_redis()
     with _LOGIN_LOCK:
-        _LOGIN_ATTEMPTS.pop(key, None)
+        _LOGIN_ATTEMPTS.pop(acct_key, None)
 
 
 def _resolve_user_permissions(user: User) -> List[str]:
@@ -148,7 +245,7 @@ def login(
         max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         expires=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         samesite="lax",
-        secure=not settings.DEBUG,
+        secure=settings.cookie_secure_flag,
         path="/",
     )
 

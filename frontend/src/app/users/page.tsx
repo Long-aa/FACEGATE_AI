@@ -8,8 +8,7 @@ import { api } from "@/lib/api";
 import { CreateUserFlowModal } from "@/components/users/CreateUserFlowModal";
 import { toast as notify } from "@/components/ui/ToastNotification";
 import { useRealtimeEvents, RealtimeEventPayload } from "@/lib/useRealtimeEvents";
-import { uploadAvatarToSupabase, syncFaceProfileToSupabase } from "@/lib/supabase";
-import { compressImageFile } from "@/lib/imageOptimizer";
+import { compressImageBase64, compressImageFile } from "@/lib/imageOptimizer";
 import {
   headPoseDetector,
   HeadPoseStep,
@@ -2232,34 +2231,17 @@ export default function UsersPage() {
       }
       const vec = enrollData?.vector && enrollData.vector.length === 128 ? enrollData.vector : undefined;
 
-      // 1. Upload photo to Supabase Cloud Storage (or optimized lightweight storage)
+      // 1. Optimize portrait photo before persisting to PostgreSQL
       let photoUrl = enrollData?.photoUrl;
-      let storageSource = "local";
-
-      if (enrollData?.photoUrl) {
+      if (enrollData?.photoUrl && enrollData.photoUrl.startsWith("data:image")) {
         try {
-          const uploadRes = await uploadAvatarToSupabase(enrollData.photoUrl, modal.user.employeeId);
-          if (uploadRes?.url) {
-            photoUrl = uploadRes.url;
-            storageSource = uploadRes.source;
-          }
+          photoUrl = await compressImageBase64(enrollData.photoUrl, { maxWidth: 720, quality: 0.82 });
         } catch (uploadErr) {
-          console.warn("Supabase upload notice:", uploadErr);
+          console.warn("Image compression notice:", uploadErr);
         }
       }
 
-      // 2. Sync to Supabase face biometric table if available
-      if (vec) {
-        syncFaceProfileToSupabase({
-          employee_id: modal.user.employeeId,
-          encoding_vector: vec,
-          quality_score: 0.98,
-          samples_count: 30,
-          master_photo_url: photoUrl,
-        }).catch(() => { });
-      }
-
-      // 3. Register face profile in backend database (server extracts authoritative Deep CNN embedding)
+      // 2. Register face profile in backend database (server extracts authoritative Deep CNN embedding)
       await api.faces.enroll({
         employee_id: modal.user.employeeId,
         encoding_vector: vec,
@@ -2273,7 +2255,7 @@ export default function UsersPage() {
         overwrite: true,
       });
 
-      // 4. Update user avatar + kích hoạt status ACTIVE (đồng bộ với /users/enroll)
+      // 3. Update user avatar + activate ACTIVE status
       try {
         await api.users.update(modal.user.id, {
           status: "ACTIVE",
@@ -2283,11 +2265,7 @@ export default function UsersPage() {
         console.warn("Update user status/avatar error:", e);
       }
 
-      const msg = storageSource === "supabase"
-        ? `Face ID của ${modal.user.name} đã được lưu trên Supabase Cloud & CSDL, tài khoản đã kích hoạt ACTIVE!`
-        : `Face ID của ${modal.user.name} đã được kích hoạt thành công, trạng thái ACTIVE trong CSDL!`;
-
-      showToast(msg, "success");
+      showToast(`Face ID của ${modal.user.name} đã được kích hoạt thành công, trạng thái ACTIVE trong CSDL!`, "success");
       await loadUsers();
     } catch (err: unknown) {
       console.error("Face enrollment failed:", err);

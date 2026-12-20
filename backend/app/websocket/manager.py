@@ -18,6 +18,19 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 WS_REDIS_CHANNEL = "facegate:ws:events"
+_PRIVILEGED_WS_EVENTS = frozenset({
+    "ALERT_NEW",
+    "ALERT_UPDATED",
+    "ALERT_ESCALATED",
+    "ALERT_ACKNOWLEDGED_ALL",
+    "DOOR_UPDATE",
+    "VIRTUAL_DOOR_STATE_CHANGE",
+    "RECOGNITION_EVENT",
+    "USER_CREATED",
+    "USER_UPDATED",
+    "USER_DELETED",
+    "KPI_UPDATE",
+})
 
 
 class ConnectionManager:
@@ -25,6 +38,7 @@ class ConnectionManager:
 
     def __init__(self, redis_url: Optional[str] = None) -> None:
         self.active_connections: List[WebSocket] = []
+        self._conn_meta: Dict[int, Dict[str, Optional[str]]] = {}
         self._redis_url = redis_url or settings.REDIS_URL
         self._redis_pub: Optional[aioredis.Redis] = None
         self._subscriber_task: Optional[asyncio.Task] = None
@@ -111,15 +125,42 @@ class ConnectionManager:
                     except Exception:
                         pass
 
-    async def connect(self, websocket: WebSocket) -> None:
+    async def connect(
+        self,
+        websocket: WebSocket,
+        role: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> None:
         await websocket.accept()
         self.active_connections.append(websocket)
+        if role is not None or user_id is not None:
+            self._conn_meta[id(websocket)] = {
+                "role": (role or "STAFF").strip().upper(),
+                "user_id": user_id,
+            }
         logger.info(f"WebSocket client connected. Total active: {len(self.active_connections)}")
 
     def disconnect(self, websocket: WebSocket) -> None:
+        self._conn_meta.pop(id(websocket), None)
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
             logger.info(f"WebSocket client disconnected. Total active: {len(self.active_connections)}")
+
+    def _should_deliver(self, connection: WebSocket, message: Dict[str, Any]) -> bool:
+        meta = self._conn_meta.get(id(connection))
+        if meta is None:
+            return True
+        role = meta.get("role") or "STAFF"
+        if role in ("ADMIN", "SECURITY"):
+            return True
+        event_type = str(message.get("type") or "").strip().upper()
+        if event_type in _PRIVILEGED_WS_EVENTS:
+            return False
+        data = message.get("data")
+        target_uid = data.get("target_user_id") if isinstance(data, dict) else None
+        if target_uid and meta.get("user_id") != target_uid:
+            return False
+        return True
 
     async def _send_with_timeout(self, connection: WebSocket, message: Dict[str, Any]) -> Optional[WebSocket]:
         try:
@@ -130,8 +171,8 @@ class ConnectionManager:
             return connection
 
     async def _broadcast_local(self, message: Dict[str, Any]) -> None:
-        """Send JSON payload concurrently with bounded timeouts to all local clients."""
-        snapshot = list(self.active_connections)
+        """Send JSON payload concurrently with bounded timeouts to authorized local clients."""
+        snapshot = [conn for conn in list(self.active_connections) if self._should_deliver(conn, message)]
         if not snapshot:
             return
         results = await asyncio.gather(
@@ -139,8 +180,8 @@ class ConnectionManager:
             return_exceptions=False,
         )
         for dead in results:
-            if dead is not None and dead in self.active_connections:
-                self.active_connections.remove(dead)
+            if dead is not None:
+                self.disconnect(dead)
 
     async def broadcast(self, message: Dict[str, Any]) -> None:
         """Broadcast a message payload to all active clients (via Redis Pub/Sub if active, else locally)."""

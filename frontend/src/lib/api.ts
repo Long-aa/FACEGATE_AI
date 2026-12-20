@@ -1,25 +1,10 @@
 /**
  * Centralized API client for FaceGate AI.
- * Handles all REST communication with the FastAPI backend.
- * Automatically attaches JWT authentication tokens from session.
+ * Handles all REST communication with the FastAPI backend using HttpOnly cookie auth.
  */
 
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-
-function getAuthHeader(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = localStorage.getItem("facegate_session");
-    if (raw) {
-      const session = JSON.parse(raw);
-      if (session && session.token) {
-        return { Authorization: `Bearer ${session.token}` };
-      }
-    }
-  } catch {}
-  return {};
-}
 
 export interface SiteZoneItem {
   id: string;
@@ -557,9 +542,6 @@ async function downloadAuthenticatedFile(endpoint: string, fallbackFilename: str
   const response = await fetch(url, {
     method: "GET",
     credentials: "include",
-    headers: {
-      ...getAuthHeader(),
-    },
   });
   if (!response.ok) {
     let detail = `Không thể tải tệp (${response.status})`;
@@ -946,7 +928,6 @@ async function request<T>(
   const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
   const headers: Record<string, string> = {
     ...(isFormData ? {} : { "Content-Type": "application/json" }),
-    ...getAuthHeader(),
     ...(options.headers as Record<string, string> | undefined),
   };
 

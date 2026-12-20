@@ -19,8 +19,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application source code
 COPY . .
 
-# Create models directory
-RUN mkdir -p models
+# Create models/data directories and run as non-root service user
+RUN groupadd -r facegate && useradd -r -g facegate facegate \
+    && mkdir -p /app/models /app/data \
+    && chown -R facegate:facegate /app
+
+USER facegate
 
 # Expose AI Service port
 EXPOSE 8001

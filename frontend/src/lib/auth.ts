@@ -15,7 +15,6 @@ export interface User {
 
 export interface Session {
   user: User;
-  token: string;
   expiresAt: number;
 }
 
@@ -62,8 +61,8 @@ export function getAllowedRoutes(role?: string): string[] {
       "/alerts",
     ];
   }
-  // STAFF / nhân viên (cho phép vào /users/enroll khi chuyển tiếp từ /face-registration)
-  return ["/my-attendance", "/face-registration", "/users/enroll"];
+  // STAFF / nhân viên
+  return ["/my-attendance", "/face-registration"];
 }
 
 export async function login(usernameOrEmail: string, password: string): Promise<Session> {
@@ -84,11 +83,11 @@ export async function login(usernameOrEmail: string, password: string): Promise<
 
   const session: Session = {
     user,
-    token: res.access_token,
     expiresAt: res.expires_at * 1000,
   };
 
   if (typeof window !== "undefined") {
+    // Store only non-sensitive UI metadata; JWT remains strictly in the HttpOnly cookie.
     localStorage.setItem(SESSION_KEY, JSON.stringify(session));
   }
 

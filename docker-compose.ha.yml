@@ -6,6 +6,11 @@ services:
   backend:
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
     environment:
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - COOKIE_SECURE=${COOKIE_SECURE:-true}
+      - SECRET_KEY=${SECRET_KEY:?Set SECRET_KEY for HA production}
+      - BIOMETRIC_INTEGRITY_KEY=${BIOMETRIC_INTEGRITY_KEY:?Set BIOMETRIC_INTEGRITY_KEY for HA production}
+      - INTERNAL_SERVICE_KEY=${INTERNAL_SERVICE_KEY:?Set INTERNAL_SERVICE_KEY for HA production}
       - SNAPSHOT_RETENTION_DAYS=30
       - S3_ENDPOINT_URL=http://minio:9000
       - S3_BUCKET_NAME=facegate-evidence
@@ -28,12 +33,20 @@ services:
       - "9000:9000"
       - "9001:9001"
     environment:
-      - MINIO_ROOT_USER=facegate
-      - MINIO_ROOT_PASSWORD=facegate_secret_key
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:-facegate}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD for HA production}
     volumes:
       - minio-data:/data
     networks:
       - facegate-network
+
+  ai-service:
+    environment:
+      - INTERNAL_SERVICE_KEY=${INTERNAL_SERVICE_KEY:?Set INTERNAL_SERVICE_KEY for HA production}
+
+  device-service:
+    environment:
+      - INTERNAL_SERVICE_KEY=${INTERNAL_SERVICE_KEY:?Set INTERNAL_SERVICE_KEY for HA production}
 
   prometheus:
     image: prom/prometheus:latest

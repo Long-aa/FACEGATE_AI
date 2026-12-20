@@ -179,3 +179,35 @@ def validate_safe_remote_url(raw_url: str) -> str:
             _assert_public_ip(resolved_ip)
 
     return raw_url.strip()
+
+
+def validate_camera_stream_url(raw_url: str) -> str:
+    """
+    Validate IP/RTSP camera stream URLs against SSRF vectors (file://, loopback,
+    cloud metadata link-local 169.254.0.0/16) while permitting enterprise LAN camera subnets.
+    """
+    cleaned = (raw_url or "").strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("rtsp", "rtsps", "http", "https") or not parsed.hostname:
+        raise ValueError("URL camera phải sử dụng giao thức rtsp://, rtsps://, http:// hoặc https:// hợp lệ.")
+
+    hostname = parsed.hostname.strip().lower()
+    if hostname in {"localhost", "127.0.0.1", "0.0.0.0", "::1", "metadata.google.internal"}:
+        raise ValueError("Không cho phép URL camera trỏ tới loopback hoặc metadata service.")
+
+    def _assert_safe_camera_ip(ip_obj: ipaddress._BaseAddress) -> None:
+        if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            raise ValueError("Không cho phép URL camera trỏ tới địa chỉ loopback, link-local (169.254.x.x) hoặc multicast.")
+
+    try:
+        _assert_safe_camera_ip(ipaddress.ip_address(hostname))
+    except ValueError as exc:
+        if "Không cho phép" in str(exc):
+            raise
+        try:
+            infos = socket.getaddrinfo(hostname, parsed.port or 554)
+            for info in infos:
+                _assert_safe_camera_ip(ipaddress.ip_address(info[4][0]))
+        except socket.gaierror:
+            pass
+    return cleaned

@@ -34,6 +34,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -426,6 +427,59 @@ async def _extract_ai_features_if_present(
     return meta
 
 
+def _fetch_candidate_profiles(
+    db: Session,
+    probe_vec: List[float],
+    probe_algo: str,
+    top_k: int = 25,
+) -> List[FaceProfile]:
+    """
+    Use PostgreSQL pgvector HNSW cosine distance (<=>) to narrow candidates in O(log N)
+    for 512D ArcFace and 128D SFace, while including any un-backfilled NULL-vector rows
+    and falling back to standard ORM query on SQLite/non-pgvector environments.
+    """
+    try:
+        bind = db.get_bind()
+        dialect_name = bind.dialect.name if bind is not None else ""
+    except Exception:
+        dialect_name = ""
+
+    if dialect_name == "postgresql" and probe_algo in ("arcface_512d", "sface_128d"):
+        col_name = "embedding" if probe_algo == "arcface_512d" else "embedding_128"
+        expected_dim = 512 if probe_algo == "arcface_512d" else 128
+        if len(probe_vec) == expected_dim:
+            vec_literal = "[" + ",".join(f"{float(v):.6f}" for v in probe_vec) + "]"
+            try:
+                ann_rows = db.execute(
+                    text(
+                        f"SELECT id FROM face_profiles "
+                        f"WHERE status = 'ACTIVE' AND {col_name} IS NOT NULL "
+                        f"ORDER BY {col_name} <=> CAST(:qvec AS vector) "
+                        f"LIMIT :top_k"
+                    ),
+                    {"qvec": vec_literal, "top_k": top_k},
+                ).fetchall()
+                null_rows = db.execute(
+                    text(
+                        f"SELECT id FROM face_profiles "
+                        f"WHERE status = 'ACTIVE' AND {col_name} IS NULL "
+                        f"LIMIT 200"
+                    )
+                ).fetchall()
+                candidate_ids = list({str(r[0]) for r in ann_rows} | {str(r[0]) for r in null_rows})
+                if not candidate_ids:
+                    return []
+                return (
+                    db.query(FaceProfile)
+                    .filter(FaceProfile.status == "ACTIVE", FaceProfile.id.in_(candidate_ids))
+                    .all()
+                )
+            except Exception as exc:
+                logger.debug(f"pgvector HNSW query fallback ({col_name}): {exc}")
+
+    return db.query(FaceProfile).filter(FaceProfile.status == "ACTIVE").all()
+
+
 def _resolve_profile_space_vectors(
     prof: FaceProfile,
     probe_algo: str,
@@ -526,7 +580,7 @@ def _match_face_profile(
         outcome["effective_threshold"] = effective_threshold
         max_l2_dist = math.sqrt(2.0 * max(0.0, 1.0 - effective_threshold)) + 1e-4
 
-        active_profiles = db.query(FaceProfile).filter(FaceProfile.status == "ACTIVE").all()
+        active_profiles = _fetch_candidate_profiles(db, probe_vec, probe_algo)
         best_prof: Optional[FaceProfile] = None
         best_sim = 0.0
         best_l2: Optional[float] = None
@@ -735,6 +789,40 @@ def _create_throttled_alert(
     )
 
 
+async def _create_throttled_alert_async(
+    *,
+    throttle_key: str,
+    interval_seconds: float,
+    event_code: str,
+    alert_type: str,
+    description: str,
+    door: Door,
+    camera: Optional[Camera],
+    now: datetime,
+    image_base64: Optional[str],
+    db: Session,
+) -> Tuple[Optional[Alert], bool, bool]:
+    """Async variant avoiding event-loop blocking during Redis throttle checks."""
+    if not await alert_throttler.async_should_trigger(throttle_key, interval_seconds):
+        return None, False, False
+
+    return create_or_correlate_incident(
+        db,
+        event_code=event_code,
+        alert_type=alert_type,
+        description=description,
+        location=door.location,
+        door=door,
+        camera_id=camera.id if camera else None,
+        camera_name=camera.name if camera else None,
+        image_base64=image_base64,
+        now=now,
+        dedup_window_seconds=120,
+        promote_threshold=3,
+        commit=False,
+    )
+
+
 async def _broadcast_alert_event(
     alert_obj: Optional[Alert],
     is_new: bool,
@@ -769,7 +857,7 @@ async def _broadcast_alert_event(
         pass
 
 
-def _evaluate_access_decision(
+async def _evaluate_access_decision(
     *,
     match_outcome: Dict[str, Any],
     liveness_ok: bool,
@@ -794,7 +882,7 @@ def _evaluate_access_decision(
     # ── Stage 4A (HIGHEST SECURITY GATE): Confirmed Anti-Spoofing Rejection ──
     if not liveness_ok and pad_decision == "SPOOF":
         reasons_str = f" [{', '.join(spoof_reasons)}]" if spoof_reasons else ""
-        alert_info = _create_throttled_alert(
+        alert_info = await _create_throttled_alert_async(
             throttle_key=f"spoof_{door.id}",
             interval_seconds=UNKNOWN_ALERT_INTERVAL_SECONDS,
             event_code="SPOOF_DETECTED",
@@ -838,7 +926,7 @@ def _evaluate_access_decision(
 
     # ── Stage 7A: Ambiguous Top1 vs Top2 Rejection ──
     if match_state == "AMBIGUOUS":
-        alert_info = _create_throttled_alert(
+        alert_info = await _create_throttled_alert_async(
             throttle_key=f"ambiguous_{door.id}",
             interval_seconds=UNKNOWN_ALERT_INTERVAL_SECONDS,
             event_code="LOW_CONFIDENCE",
@@ -863,7 +951,7 @@ def _evaluate_access_decision(
 
     # ── Stage 7B: Sub-Threshold Low-Confidence Rejection ──
     if match_state == "LOW_CONFIDENCE":
-        alert_info = _create_throttled_alert(
+        alert_info = await _create_throttled_alert_async(
             throttle_key=f"low_conf_{door.id}",
             interval_seconds=UNKNOWN_ALERT_INTERVAL_SECONDS,
             event_code="LOW_CONFIDENCE",
@@ -888,7 +976,7 @@ def _evaluate_access_decision(
 
     # ── Stage 7C: Unknown / Unregistered Person ──
     if not user or match_state != "MATCHED":
-        alert_info = _create_throttled_alert(
+        alert_info = await _create_throttled_alert_async(
             throttle_key=f"unknown_{door.id}",
             interval_seconds=UNKNOWN_ALERT_INTERVAL_SECONDS,
             event_code="UNKNOWN",
@@ -913,7 +1001,7 @@ def _evaluate_access_decision(
 
     # ── Stage 8A: User Account Status Check (INACTIVE / LOCKED / BLOCKED / WAITING) ──
     if user.status != "ACTIVE":
-        alert_info = _create_throttled_alert(
+        alert_info = await _create_throttled_alert_async(
             throttle_key=f"user_status_{user.id}_{door.id}",
             interval_seconds=NAMED_ALERT_INTERVAL_SECONDS,
             event_code="INACTIVE_USER",
@@ -957,7 +1045,7 @@ def _evaluate_access_decision(
     gray_liveness = (MIN_LIVENESS_SCORE <= liveness_score < 0.65)
     if (45.0 <= confidence < (threshold_val * 100.0)) or gray_liveness or low_quality:
         issues_txt = f" [{', '.join(payload.quality_issues)}]" if payload.quality_issues else ""
-        alert_info = _create_throttled_alert(
+        alert_info = await _create_throttled_alert_async(
             throttle_key=f"user_manual_{user.id}_{door.id}",
             interval_seconds=NAMED_ALERT_INTERVAL_SECONDS,
             event_code="LOW_CONFIDENCE",
@@ -983,7 +1071,7 @@ def _evaluate_access_decision(
     # ── Stage 8D: Door Access Rule & Time-Schedule Authorization ──
     has_perm, perm_reason = check_user_access_permission(db, user, door)
     if not has_perm:
-        alert_info = _create_throttled_alert(
+        alert_info = await _create_throttled_alert_async(
             throttle_key=f"user_unauth_{user.id}_{door.id}",
             interval_seconds=NAMED_ALERT_INTERVAL_SECONDS,
             event_code="ACCESS_DENIED",
@@ -1094,7 +1182,7 @@ async def verify_recognition(
     # Multi-Face Fail-Safe Check (Stage 2)
     if payload.face_count and payload.face_count > 1:
         _temporal_identity_tracker.reset(stream_key)
-        multi_alert, is_new, was_promoted = _create_throttled_alert(
+        multi_alert, is_new, was_promoted = await _create_throttled_alert_async(
             throttle_key=f"multi_face_{door.id}",
             interval_seconds=UNKNOWN_ALERT_INTERVAL_SECONDS,
             event_code="MULTIPLE_FACES",
@@ -1249,7 +1337,7 @@ async def verify_recognition(
         door_unlocked,
         message,
         alert_info,
-    ) = _evaluate_access_decision(
+    ) = await _evaluate_access_decision(
         match_outcome=match_outcome,
         liveness_ok=liveness_ok,
         pad_decision=pad_decision,

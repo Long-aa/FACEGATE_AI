@@ -43,14 +43,15 @@ def _compile_vector_sqlite(_type, _compiler, **_kw):
 AccessLog.__table__.c.log_number.server_default = None
 AccessLog.__table__.c.log_number.default = None
 
-from app.api.v1.auth import _LOGIN_ATTEMPTS  # noqa: E402
+from app.api.v1.auth import _LOGIN_ATTEMPTS, clear_login_rate_limits  # noqa: E402
 from app.core.config import settings  # noqa: E402
 from app.core.security import (  # noqa: E402
     _REVOKED_JTIS,
     _USER_REVOKED_AFTER,
+    clear_revocation_state,
     get_password_hash,
 )
-from app.core.utils import validate_safe_remote_url  # noqa: E402
+from app.core.utils import validate_camera_stream_url, validate_safe_remote_url  # noqa: E402
 from app.database.session import Base, get_db  # noqa: E402
 from app.main import app as backend_app  # noqa: E402
 from app.models.camera import Camera  # noqa: E402
@@ -67,9 +68,8 @@ from app.services.alert_engine import (  # noqa: E402
 
 class SecurityAuthRbacP0Tests(unittest.TestCase):
     def setUp(self) -> None:
-        _LOGIN_ATTEMPTS.clear()
-        _REVOKED_JTIS.clear()
-        _USER_REVOKED_AFTER.clear()
+        clear_login_rate_limits()
+        clear_revocation_state()
 
         self.engine = create_engine(
             "sqlite:///:memory:",
@@ -234,7 +234,7 @@ class SecurityAuthRbacP0Tests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/v1/auth/me", headers=headers).status_code, 401)
 
         # 4. Brute-force rate limiting triggers HTTP 429 after 10 failures
-        _LOGIN_ATTEMPTS.clear()
+        clear_login_rate_limits()
         for _ in range(10):
             r_bad = self.client.post("/api/v1/auth/login", json={"username_or_email": "EMP-0003", "password": "WrongPassword!"})
             self.assertEqual(r_bad.status_code, 401)
@@ -466,6 +466,153 @@ class SecurityAuthRbacP0Tests(unittest.TestCase):
         self.assertEqual(me_after.status_code, 200)
         self.assertEqual(me_after.json()["status"], "ACTIVE")
         self.assertTrue(me_after.json()["has_face_registration"])
+
+    def test_p0_hardening_ws_rbac_rtsp_ssrf_biometric_key_and_fail_fast(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from app.main import _authenticate_websocket
+        from app.websocket.manager import ConnectionManager
+
+        # 1. WebSocket rejects ?token= query param and accepts HttpOnly cookie
+        staff_token = self._login("EMP-0003")
+        ws_query_only = MagicMock()
+        ws_query_only.query_params = {"token": staff_token}
+        ws_query_only.cookies = {}
+        ws_query_only.headers = {}
+        with patch("app.main.SessionLocal", self.SessionLocal):
+            self.assertIsNone(_authenticate_websocket(ws_query_only))
+
+        ws_cookie = MagicMock()
+        ws_cookie.query_params = {}
+        ws_cookie.cookies = {"access_token": staff_token}
+        ws_cookie.headers = {}
+        with patch("app.main.SessionLocal", self.SessionLocal):
+            authed = _authenticate_websocket(ws_cookie)
+            self.assertIsNotNone(authed)
+            self.assertEqual(authed.id, self.staff_a.id)
+
+        # 2. WebSocket ConnectionManager scopes privileged events away from STAFF
+        cm = ConnectionManager(redis_url="redis://127.0.0.1:6399")
+        ws_staff = MagicMock()
+        ws_staff.accept = AsyncMock()
+        ws_staff.send_json = AsyncMock()
+        ws_sec = MagicMock()
+        ws_sec.accept = AsyncMock()
+        ws_sec.send_json = AsyncMock()
+
+        async def _run_ws_checks() -> None:
+            await cm.connect(ws_staff, role="STAFF", user_id=self.staff_a.id)
+            await cm.connect(ws_sec, role="SECURITY", user_id=self.sec_user.id)
+            await cm.broadcast({"type": "ALERT_NEW", "data": {"id": "a1"}})
+            await cm.broadcast({"type": "STAFF_NOTIFICATION", "data": {"target_user_id": self.staff_a.id}})
+
+        asyncio.run(_run_ws_checks())
+        self.assertEqual(ws_staff.send_json.await_count, 1)
+        self.assertEqual(ws_sec.send_json.await_count, 2)
+
+        # 3. Camera stream SSRF guard blocks file://, loopback & metadata IPs while allowing LAN RTSP
+        with self.assertRaises(ValueError):
+            validate_camera_stream_url("file:///etc/passwd")
+        with self.assertRaises(ValueError):
+            validate_camera_stream_url("http://127.0.0.1:8000/metrics")
+        with self.assertRaises(ValueError):
+            validate_camera_stream_url("http://169.254.169.254/latest/meta-data/")
+        self.assertEqual(
+            validate_camera_stream_url("rtsp://192.168.1.50:554/stream1"),
+            "rtsp://192.168.1.50:554/stream1",
+        )
+
+        # 4. Biometric key separation + legacy dual-verify continuity
+        vec = [0.0] * 128
+        vec[0] = 1.0
+        prof = FaceProfile(
+            user_id=self.staff_a.id,
+            employee_id=self.staff_a.employee_id,
+            status="ACTIVE",
+        )
+        orig_bio_key = settings.BIOMETRIC_INTEGRITY_KEY
+        try:
+            settings.BIOMETRIC_INTEGRITY_KEY = None
+            prof.set_encoding_vector(vec, algo="sface_128d")
+            settings.BIOMETRIC_INTEGRITY_KEY = "dedicated-biometric-key-v2"
+            ok_legacy, reason_legacy = prof.verify_integrity(self.staff_a.id, self.staff_a.employee_id)
+            self.assertTrue(ok_legacy, reason_legacy)
+            self.assertEqual(reason_legacy, "OK_LEGACY_KEY")
+
+            prof.set_encoding_vector(vec, algo="sface_128d")
+            ok_new, reason_new = prof.verify_integrity(self.staff_a.id, self.staff_a.employee_id)
+            self.assertTrue(ok_new, reason_new)
+            self.assertEqual(reason_new, "OK")
+        finally:
+            settings.BIOMETRIC_INTEGRITY_KEY = orig_bio_key
+
+        # 5. Production fail-fast secret enforcement
+        orig_env = settings.ENVIRONMENT
+        try:
+            settings.ENVIRONMENT = "production"
+            with self.assertRaises(RuntimeError):
+                settings.enforce_runtime_security()
+        finally:
+            settings.ENVIRONMENT = orig_env
+
+    def test_phase2_pgvector_candidate_search_async_throttler_and_alembic(self) -> None:
+        import asyncio
+        from unittest.mock import MagicMock
+        from alembic import command as alembic_command
+        from alembic.config import Config as AlembicConfig
+        from app.api.v1.recognition import _fetch_candidate_profiles
+        from app.services.alert_throttler import AlertThrottler
+
+        # 1. Dual-dim embedding columns populated on FaceProfile
+        vec_128 = [0.0] * 128
+        vec_128[0] = 1.0
+        prof_128 = FaceProfile(user_id=self.staff_a.id, employee_id=self.staff_a.employee_id, status="ACTIVE")
+        prof_128.set_encoding_vector(vec_128, algo="sface_128d")
+        self.assertIsNotNone(prof_128.embedding_128)
+        self.assertIsNone(prof_128.embedding)
+
+        vec_512 = [0.0] * 512
+        vec_512[0] = 1.0
+        prof_512 = FaceProfile(user_id=self.staff_b.id, employee_id=self.staff_b.employee_id, status="ACTIVE")
+        prof_512.set_encoding_vector(vec_512, algo="arcface_512d")
+        self.assertIsNotNone(prof_512.embedding)
+        self.assertIsNone(prof_512.embedding_128)
+
+        # 2. _fetch_candidate_profiles issues pgvector HNSW query on PostgreSQL dialect
+        fake_db = MagicMock()
+        fake_db.get_bind.return_value.dialect.name = "postgresql"
+        fake_db.execute.side_effect = [
+            MagicMock(fetchall=MagicMock(return_value=[(prof_128.id,)])),
+            MagicMock(fetchall=MagicMock(return_value=[])),
+        ]
+        fake_db.query.return_value.filter.return_value.all.return_value = [prof_128]
+        candidates = _fetch_candidate_profiles(fake_db, vec_128, "sface_128d", top_k=25)
+        self.assertEqual(candidates, [prof_128])
+        sql_text = str(fake_db.execute.call_args_list[0].args[0])
+        self.assertIn("embedding_128 <=> CAST(:qvec AS vector)", sql_text)
+
+        # 3. Non-blocking async throttler
+        throttler = AlertThrottler(redis_url="redis://127.0.0.1:6399")
+        first = asyncio.run(throttler.async_should_trigger("test_async_key", 30.0))
+        second = asyncio.run(throttler.async_should_trigger("test_async_key", 30.0))
+        self.assertTrue(first)
+        self.assertFalse(second)
+
+        # 4. Alembic online upgrade head runs cleanly against an isolated SQLite DB
+        import os
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+            tmp_db_path = tmp.name
+        try:
+            alembic_cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
+            alembic_cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+            alembic_cfg.set_main_option("sqlalchemy.url", f"sqlite:///{tmp_db_path}")
+            alembic_command.upgrade(alembic_cfg, "head")
+        finally:
+            try:
+                os.unlink(tmp_db_path)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

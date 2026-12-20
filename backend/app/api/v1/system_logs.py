@@ -2,6 +2,7 @@
 System logs, health diagnostics, and privacy retention endpoints for FaceGate AI.
 Aggregates operational logs, service health metrics, and snapshot GDPR retention controls.
 """
+import asyncio
 from datetime import datetime, timezone
 import platform
 from typing import Any, Dict, Optional
@@ -89,6 +90,7 @@ async def get_system_diagnostics(
     dev_health = await device_client.check_health()
     streams = rtsp_stream_manager.get_statuses()
     active_streams = sum(1 for s in streams.values() if s.get("running"))
+    snapshot_stats = await asyncio.to_thread(get_snapshot_storage_stats)
 
     return {
         "status": "healthy",
@@ -112,7 +114,7 @@ async def get_system_diagnostics(
             "active_unresolved_alerts": active_alerts,
             "online_cameras": online_cameras,
             "active_rtsp_streams": active_streams,
-            "snapshot_storage": get_snapshot_storage_stats(),
+            "snapshot_storage": snapshot_stats,
             "retention_days": get_configured_retention_days(db),
         },
     }

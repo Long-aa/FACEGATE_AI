@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.security import get_current_active_admin, normalize_role, require_permission
+from app.core.utils import validate_camera_stream_url
 from app.database.session import get_db
 from app.models.audit import AuditLog
 from app.models.camera import Camera
@@ -149,6 +150,12 @@ def create_camera(
         if not door:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy cửa liên kết")
 
+    if payload.rtsp_url:
+        try:
+            payload.rtsp_url = validate_camera_stream_url(payload.rtsp_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
     is_online = bool(payload.rtsp_url)
     camera = Camera(
         camera_code=payload.camera_code,
@@ -202,9 +209,13 @@ async def start_camera_ai_stream(
     cam = _find_camera_by_id_or_code(camera_id, db)
     if not cam.rtsp_url:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Camera chưa cấu hình RTSP URL.")
+    try:
+        safe_rtsp_url = validate_camera_stream_url(cam.rtsp_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     info = await rtsp_stream_manager.start_stream(
         camera_id=cam.id,
-        rtsp_url=cam.rtsp_url,
+        rtsp_url=safe_rtsp_url,
         camera_name=cam.name,
         door_id=cam.door_id,
         target_fps=fps,
@@ -259,6 +270,11 @@ def update_camera(
 
     # Step 2: Apply payload updates selectively
     update_data = payload.model_dump(exclude_unset=True)
+    if update_data.get("rtsp_url"):
+        try:
+            update_data["rtsp_url"] = validate_camera_stream_url(str(update_data["rtsp_url"]))
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     for field_name, field_value in update_data.items():
         setattr(cam, field_name, field_value)
 

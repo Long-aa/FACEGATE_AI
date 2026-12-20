@@ -9,15 +9,22 @@ Provides complete software-only access control simulation without requiring phys
 import asyncio
 from datetime import datetime, timezone
 from enum import Enum
+import json
 import logging
+import time
 from typing import Any, Dict, Optional
 
+import redis
+
+from app.core.config import settings
 from app.integrations.device_service_client import device_client
 from app.websocket.manager import ws_manager
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_HELD_OPEN_THRESHOLD_SECONDS: int = 15
+VIRTUAL_DOORS_REDIS_HASH = "facegate:virtual_doors:state"
+VIRTUAL_DOORS_GEN_PREFIX = "facegate:virtual_doors:gen:"
 
 
 class VirtualDoorState(str, Enum):
@@ -31,23 +38,96 @@ class VirtualDoorState(str, Enum):
 
 
 class VirtualDoorManager:
-    """In-memory state machine manager for all virtual doors."""
+    """Distributed Redis-backed + in-memory fallback state machine manager for all virtual doors."""
 
-    def __init__(self):
+    def __init__(self, redis_url: Optional[str] = None):
         # door_id -> dict of state info
         self._doors: Dict[str, Dict[str, Any]] = {}
         # door_id -> running asyncio.Task
         self._tasks: Dict[str, asyncio.Task] = {}
         # door_id -> monotonic generation counter preventing stale timer races
         self._generations: Dict[str, int] = {}
+        self._redis_url = redis_url or settings.REDIS_URL
+        self._redis_client: Optional[redis.Redis] = None
+        self._redis_retry_after: float = 0.0
+
+    def _get_redis(self) -> Optional[redis.Redis]:
+        now = time.monotonic()
+        if now < self._redis_retry_after:
+            return None
+        if self._redis_client is None:
+            try:
+                client = redis.Redis.from_url(
+                    self._redis_url,
+                    decode_responses=True,
+                    socket_connect_timeout=0.3,
+                    socket_timeout=0.3,
+                )
+                client.ping()
+                self._redis_client = client
+            except Exception:
+                self._redis_client = None
+                self._redis_retry_after = now + 15.0
+                return None
+        return self._redis_client
+
+    def _sync_door_to_redis(self, door_id: str) -> None:
+        client = self._get_redis()
+        if client is None or door_id not in self._doors:
+            return
+        try:
+            client.hset(VIRTUAL_DOORS_REDIS_HASH, door_id, json.dumps(self._doors[door_id], default=str))
+        except Exception:
+            self._redis_client = None
+            self._redis_retry_after = time.monotonic() + 15.0
+
+    def _load_door_from_redis(self, door_id: str) -> Optional[Dict[str, Any]]:
+        client = self._get_redis()
+        if client is None:
+            return None
+        try:
+            raw = client.hget(VIRTUAL_DOORS_REDIS_HASH, door_id)
+            if raw:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    self._doors[door_id] = data
+                    return data
+        except Exception:
+            self._redis_client = None
+            self._redis_retry_after = time.monotonic() + 15.0
+        return None
+
+    def _get_generation(self, door_id: str) -> int:
+        client = self._get_redis()
+        if client is not None:
+            try:
+                raw = client.get(f"{VIRTUAL_DOORS_GEN_PREFIX}{door_id}")
+                if raw is not None:
+                    return int(raw)
+            except Exception:
+                self._redis_client = None
+                self._redis_retry_after = time.monotonic() + 15.0
+        return self._generations.get(door_id, 0)
 
     def _bump_generation(self, door_id: str) -> int:
+        client = self._get_redis()
+        if client is not None:
+            try:
+                gen = int(client.incr(f"{VIRTUAL_DOORS_GEN_PREFIX}{door_id}"))
+                self._generations[door_id] = gen
+                return gen
+            except Exception:
+                self._redis_client = None
+                self._redis_retry_after = time.monotonic() + 15.0
         gen = self._generations.get(door_id, 0) + 1
         self._generations[door_id] = gen
         return gen
 
     def _ensure_door_init(self, door_id: str, door_name: str = "Cửa", unlock_duration: int = 5) -> Dict[str, Any]:
         if door_id not in self._doors:
+            loaded = self._load_door_from_redis(door_id)
+            if loaded is not None:
+                return loaded
             self._doors[door_id] = {
                 "door_id": door_id,
                 "door_name": door_name,
@@ -61,19 +141,36 @@ class VirtualDoorManager:
                 "last_event": "INITIALIZED",
                 "last_updated": datetime.now(timezone.utc).isoformat(),
             }
+            self._sync_door_to_redis(door_id)
         return self._doors[door_id]
 
     def get_state(self, door_id: str, door_name: str = "Cửa", unlock_duration: int = 5) -> Dict[str, Any]:
-        """Get the current virtual state of a door."""
-        d = self._ensure_door_init(door_id, door_name, unlock_duration)
+        """Get the current virtual state of a door (prefers latest Redis state in HA)."""
+        loaded = self._load_door_from_redis(door_id)
+        d = loaded if loaded is not None else self._ensure_door_init(door_id, door_name, unlock_duration)
         return {k: v for k, v in d.items()}
 
     def get_all_states(self) -> Dict[str, Dict[str, Any]]:
-        """Get states for all initialized doors."""
+        """Get states for all initialized doors across all HA workers."""
+        client = self._get_redis()
+        if client is not None:
+            try:
+                raw_all = client.hgetall(VIRTUAL_DOORS_REDIS_HASH)
+                for did, raw_json in raw_all.items():
+                    try:
+                        parsed = json.loads(raw_json)
+                        if isinstance(parsed, dict):
+                            self._doors[did] = parsed
+                    except Exception:
+                        pass
+            except Exception:
+                self._redis_client = None
+                self._redis_retry_after = time.monotonic() + 15.0
         return {k: {k2: v2 for k2, v2 in v.items()} for k, v in self._doors.items()}
 
     async def _broadcast_state(self, door_id: str):
-        """Broadcast state update to all WebSocket clients."""
+        """Sync state to Redis and broadcast state update to WebSocket clients."""
+        self._sync_door_to_redis(door_id)
         door_info = self._doors.get(door_id)
         if not door_info:
             return
@@ -137,11 +234,12 @@ class VirtualDoorManager:
         async def _countdown_and_relock():
             try:
                 for rem in range(duration, 0, -1):
-                    if self._generations.get(door_id) != gen:
+                    if self._get_generation(door_id) != gen:
                         return
                     d["countdown_seconds"] = rem
+                    self._sync_door_to_redis(door_id)
                     await asyncio.sleep(1)
-                if self._generations.get(door_id) != gen:
+                if self._get_generation(door_id) != gen:
                     return
                 # If door was never opened, or finished, auto-lock
                 if d["state"] == VirtualDoorState.UNLOCKING.value:
@@ -189,9 +287,9 @@ class VirtualDoorManager:
         async def _held_open_watcher() -> None:
             try:
                 await asyncio.sleep(max(1, threshold_seconds))
-                if self._generations.get(door_id) != gen:
+                if self._get_generation(door_id) != gen:
                     return
-                d = self._doors.get(door_id)
+                d = self._load_door_from_redis(door_id) or self._doors.get(door_id)
                 if d and d["state"] == VirtualDoorState.OPEN.value and d["contact_sensor"] == "OPEN":
                     d["state"] = VirtualDoorState.HELD_OPEN_WARNING.value
                     d["alarm_active"] = True
@@ -315,7 +413,9 @@ class VirtualDoorManager:
 
     async def emergency_evacuate(self, user_name: str = "Admin") -> Dict[str, Any]:
         """Release all doors for fire / emergency evacuation."""
-        for door_id, d in self._doors.items():
+        all_doors = self.get_all_states()
+        for door_id in all_doors.keys():
+            d = self._doors[door_id]
             if door_id in self._tasks and not self._tasks[door_id].done():
                 self._tasks[door_id].cancel()
             self._bump_generation(door_id)
@@ -341,7 +441,9 @@ class VirtualDoorManager:
 
     async def emergency_lockdown(self, user_name: str = "Admin") -> Dict[str, Any]:
         """Strict security lockdown of all doors."""
-        for door_id, d in self._doors.items():
+        all_doors = self.get_all_states()
+        for door_id in all_doors.keys():
+            d = self._doors[door_id]
             if door_id in self._tasks and not self._tasks[door_id].done():
                 self._tasks[door_id].cancel()
             self._bump_generation(door_id)
@@ -368,7 +470,9 @@ class VirtualDoorManager:
 
     async def emergency_reset(self, user_name: str = "Admin") -> Dict[str, Any]:
         """Reset emergency modes and return all doors to normal LOCKED."""
-        for door_id, d in self._doors.items():
+        all_doors = self.get_all_states()
+        for door_id in all_doors.keys():
+            d = self._doors[door_id]
             if door_id in self._tasks and not self._tasks[door_id].done():
                 self._tasks[door_id].cancel()
             self._bump_generation(door_id)

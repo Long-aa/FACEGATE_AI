@@ -5,6 +5,7 @@ door access permission synchronization, status toggling, and access telemetry hi
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 import math
 import re
@@ -317,8 +318,8 @@ async def create_user(
                     max_num = val
         final_emp_id = f"EMP-{max_num + 1:04d}"
 
-    # 4. Hash password if supplied
-    hashed_pw = get_password_hash(payload.password) if payload.password else None
+    # 4. Hash password if supplied (offload CPU-bound bcrypt from event loop)
+    hashed_pw = await asyncio.to_thread(get_password_hash, payload.password) if payload.password else None
 
     # 5. Persist User entity
     new_user = User(
@@ -533,7 +534,7 @@ async def update_user(
             user.face_profile.master_photo_url = cleaned_avatar
 
     if payload.password:
-        user.hashed_password = get_password_hash(payload.password)
+        user.hashed_password = await asyncio.to_thread(get_password_hash, payload.password)
 
     if payload.access_areas is not None:
         _sync_user_access_areas(user, payload.access_areas, db, replace_existing=True)

@@ -40,10 +40,13 @@ _startup_logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     """Initialize and tear down background real-time services."""
     ensure_upload_dirs()
-    ensure_phase2_alert_schema(engine)
-    ensure_phase4_enterprise_schema(engine)
-    ensure_attendance_schema(engine)
-    for warn_msg in settings.validate_runtime_security():
+    # In production/staging, schema migrations are managed by Alembic (`alembic upgrade head`)
+    # to avoid multi-worker DDL lock races at startup.
+    if not settings.is_production:
+        ensure_phase2_alert_schema(engine)
+        ensure_phase4_enterprise_schema(engine)
+        ensure_attendance_schema(engine)
+    for warn_msg in settings.enforce_runtime_security():
         _startup_logger.warning(f"[SECURITY CONFIG] {warn_msg}")
 
     db = SessionLocal()
@@ -55,6 +58,7 @@ async def lifespan(app: FastAPI):
         db.close()
 
     await ws_manager.start()
+    await rtsp_stream_manager.start_control_listener()
     await alert_watchdog.start()
     try:
         yield
@@ -135,19 +139,27 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 
-def _authenticate_websocket(websocket: WebSocket) -> bool:
-    token = websocket.query_params.get("token") or websocket.cookies.get("access_token")
+def _authenticate_websocket(websocket: WebSocket) -> Optional[User]:
+    """Authenticate WebSocket via HttpOnly cookie or Authorization header (never URL query string)."""
+    token = websocket.cookies.get("access_token")
     if not token:
-        return False
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header.split(" ", 1)[1].strip()
+    if not token:
+        return None
     payload = decode_access_token(token)
     if not payload or "sub" not in payload:
-        return False
+        return None
     db = SessionLocal()
     try:
         user = db.query(User).filter(User.id == payload["sub"], User.is_deleted == False).first()
-        return bool(user and user.status == "ACTIVE")
+        if not user or user.status != "ACTIVE":
+            return None
+        db.expunge(user)
+        return user
     except Exception:
-        return False
+        return None
     finally:
         db.close()
 
@@ -155,11 +167,16 @@ def _authenticate_websocket(websocket: WebSocket) -> bool:
 @app.websocket("/ws/events")
 @app.websocket(f"{settings.API_V1_STR}/recognition/ws")
 async def websocket_events_endpoint(websocket: WebSocket):
-    """Authenticated realtime WebSocket endpoint streaming recognition events, door states, and alerts."""
-    if not _authenticate_websocket(websocket):
+    """Authenticated & role-scoped realtime WebSocket endpoint."""
+    ws_user = _authenticate_websocket(websocket)
+    if not ws_user:
         await websocket.close(code=1008)
         return
-    await ws_manager.connect(websocket)
+    await ws_manager.connect(
+        websocket,
+        role=normalize_role(ws_user.role),
+        user_id=ws_user.id,
+    )
     try:
         while True:
             data = await websocket.receive_text()

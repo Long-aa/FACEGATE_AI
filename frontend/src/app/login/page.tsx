@@ -663,14 +663,16 @@ export default function LoginPage() {
             </button>
           </form>
 
-          {/* Footer */}
-          <div style={{
-            marginTop: 28, display: "flex", alignItems: "center",
-            justifyContent: "center", gap: 12,
-            animation: "fadeInUp 0.5s 0.2s ease both",
-          }}>
-            <DemoHint onFill={fillDemo} />
-          </div>
+          {/* Footer (Demo hints disabled in production unless NEXT_PUBLIC_ENABLE_DEMO_HINTS=true) */}
+          {(process.env.NODE_ENV !== "production" || process.env.NEXT_PUBLIC_ENABLE_DEMO_HINTS === "true") && (
+            <div style={{
+              marginTop: 28, display: "flex", alignItems: "center",
+              justifyContent: "center", gap: 12,
+              animation: "fadeInUp 0.5s 0.2s ease both",
+            }}>
+              <DemoHint onFill={fillDemo} />
+            </div>
+          )}
 
           {/* Security badge */}
           <div style={{

@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     DEBUG: Union[bool, str] = False
     METRICS_PUBLIC: bool = False
     ALLOW_SIMULATION_RECOGNITION: bool = False
+    COOKIE_SECURE: Optional[bool] = None
 
     @field_validator("DEBUG", mode="before")
     @classmethod
@@ -27,6 +28,16 @@ class Settings(BaseSettings):
             return v.lower() in ("true", "1", "yes", "on")
         return bool(v)
 
+    @property
+    def is_production(self) -> bool:
+        return (self.ENVIRONMENT or "").strip().lower() in ("production", "prod", "staging")
+
+    @property
+    def cookie_secure_flag(self) -> bool:
+        if self.COOKIE_SECURE is not None:
+            return bool(self.COOKIE_SECURE)
+        return self.is_production
+
     def validate_runtime_security(self) -> List[str]:
         """Return security warnings when default secrets are active."""
         warnings: List[str] = []
@@ -34,12 +45,32 @@ class Settings(BaseSettings):
             warnings.append("SECRET_KEY is using the default fallback value; override via environment variable.")
         if self.INTERNAL_SERVICE_KEY == "facegate-internal-secret-key":
             warnings.append("INTERNAL_SERVICE_KEY is using the default fallback value; override via environment variable.")
+        if not self.BIOMETRIC_INTEGRITY_KEY:
+            warnings.append("BIOMETRIC_INTEGRITY_KEY is unset; falling back to SECRET_KEY for profile HMAC.")
+        elif self.BIOMETRIC_INTEGRITY_KEY == self.SECRET_KEY:
+            warnings.append("BIOMETRIC_INTEGRITY_KEY matches SECRET_KEY; use a dedicated biometric key for independent JWT rotation.")
         if self.DB_PASSWORD == "postgres" and not self.DATABASE_URL:
             warnings.append("DB_PASSWORD is using the default fallback value.")
         return warnings
 
+    def enforce_runtime_security(self) -> List[str]:
+        """Log warnings in dev and fail fast in production/staging if default critical secrets remain active."""
+        warnings = self.validate_runtime_security()
+        if self.is_production:
+            fatal: List[str] = []
+            if self.SECRET_KEY == "facegate-ai-super-secret-key-production-2026" or len(self.SECRET_KEY or "") < 24:
+                fatal.append("SECRET_KEY must be overridden with a strong >=24 char secret in production/staging.")
+            if self.INTERNAL_SERVICE_KEY == "facegate-internal-secret-key" or len(self.INTERNAL_SERVICE_KEY or "") < 16:
+                fatal.append("INTERNAL_SERVICE_KEY must be overridden in production/staging.")
+            if self.DB_PASSWORD == "postgres" and not self.DATABASE_URL:
+                fatal.append("DB_PASSWORD or DATABASE_URL must be overridden in production/staging.")
+            if fatal:
+                raise RuntimeError("Fatal production security misconfiguration: " + " | ".join(fatal))
+        return warnings
+
     # Security
     SECRET_KEY: str = "facegate-ai-super-secret-key-production-2026"
+    BIOMETRIC_INTEGRITY_KEY: Optional[str] = None
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 24 hours
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 

@@ -40,11 +40,43 @@ except (ImportError, ModuleNotFoundError):
         def get_col_spec(self, **kw: Any) -> str:
             return "DOUBLE PRECISION[]"
 
+        def bind_processor(self, dialect: Any) -> Any:
+            if dialect.name == "sqlite":
+                def process(value: Any) -> Any:
+                    return json.dumps(value) if isinstance(value, (list, tuple)) else value
+                return process
+            return None
+
+        def result_processor(self, dialect: Any, coltype: Any) -> Any:
+            if dialect.name == "sqlite":
+                def process(value: Any) -> Any:
+                    if isinstance(value, str):
+                        try:
+                            return json.loads(value)
+                        except Exception:
+                            return value
+                    return value
+                return process
+            return None
+
     PGVECTOR_AVAILABLE = False
 
 from app.core.config import settings
 from app.core.utils import l2_normalize, validate_embedding_vector
 from app.database.session import Base
+
+
+def _resolve_biometric_signing_keys() -> Tuple[str, Optional[str]]:
+    """
+    Return (primary_key, legacy_fallback_key) so JWT SECRET_KEY rotation
+    does not invalidate existing enrolled FaceProfiles during transition.
+    """
+    bio_key = (getattr(settings, "BIOMETRIC_INTEGRITY_KEY", None) or "").strip()
+    jwt_key = (getattr(settings, "SECRET_KEY", None) or "").strip()
+    if bio_key:
+        legacy = jwt_key if (jwt_key and jwt_key != bio_key) else None
+        return bio_key, legacy
+    return (jwt_key or "facegate-integrity-key"), None
 
 
 def _compute_embedding_hmac(
@@ -54,6 +86,7 @@ def _compute_embedding_hmac(
     algo: str,
     primary: List[float],
     poses: List[List[float]],
+    secret_key: Optional[str] = None,
 ) -> str:
     """Compute HMAC-SHA256 binding a biometric profile strictly to its owner and vectors."""
     canonical = json.dumps(
@@ -68,8 +101,8 @@ def _compute_embedding_hmac(
         separators=(",", ":"),
         sort_keys=True,
     ).encode("utf-8")
-    secret = (settings.SECRET_KEY or "facegate-integrity-key").encode("utf-8")
-    return hmac.new(secret, canonical, hashlib.sha256).hexdigest()
+    resolved_key = secret_key or _resolve_biometric_signing_keys()[0]
+    return hmac.new(resolved_key.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
 
 
 class FaceProfile(Base):
@@ -89,8 +122,9 @@ class FaceProfile(Base):
     encoding: Mapped[Any] = mapped_column(ARRAY(Float), nullable=True)
     face_encoding_json: Mapped[Any] = mapped_column(JSONB, nullable=True)
 
-    # pgvector 512-D ArcFace embedding (Phase 2)
+    # pgvector HNSW embeddings (512D ArcFace + 128D SFace)
     embedding: Mapped[Any] = mapped_column(Vector(512), nullable=True)
+    embedding_128: Mapped[Any] = mapped_column(Vector(128), nullable=True)
 
     status: Mapped[str] = mapped_column(String(50), default="ACTIVE", nullable=False, index=True)  # PENDING, ACTIVE, FAILED, CANCELLED
     quality_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
@@ -219,14 +253,27 @@ class FaceProfile(Base):
             stored_hash = self.face_encoding_json.get("integrity_hash")
             if stored_hash:
                 poses = self.get_pose_vectors()
+                primary_key, legacy_key = _resolve_biometric_signing_keys()
                 expected_hash = _compute_embedding_hmac(
                     user_id=stored_uid or self.user_id,
                     employee_id=stored_eid or self.employee_id,
                     algo=algo,
                     primary=vec,
                     poses=poses,
+                    secret_key=primary_key,
                 )
                 if not hmac.compare_digest(str(stored_hash), expected_hash):
+                    if legacy_key:
+                        legacy_hash = _compute_embedding_hmac(
+                            user_id=stored_uid or self.user_id,
+                            employee_id=stored_eid or self.employee_id,
+                            algo=algo,
+                            primary=vec,
+                            poses=poses,
+                            secret_key=legacy_key,
+                        )
+                        if hmac.compare_digest(str(stored_hash), legacy_hash):
+                            return True, "OK_LEGACY_KEY"
                     return False, "INTEGRITY_HASH_TAMPERED"
 
         return True, "OK"
@@ -313,8 +360,22 @@ class FaceProfile(Base):
 
         if len(clean_vec) == 512:
             self.embedding = clean_vec
+            self.embedding_128 = None
+        elif len(clean_vec) == 128 and resolved_algo == "sface_128d":
+            self.embedding = None
+            self.embedding_128 = clean_vec
         else:
             self.embedding = None
+            self.embedding_128 = None
+
+    def get_embedding_128(self) -> Optional[List[float]]:
+        """Return 128D SFace embedding vector if available."""
+        if self.embedding_128 is not None:
+            if hasattr(self.embedding_128, "tolist"):
+                return self.embedding_128.tolist()
+            if isinstance(self.embedding_128, (list, tuple)):
+                return [float(x) for x in self.embedding_128]
+        return None
 
     def get_embedding_512(self) -> Optional[List[float]]:
         """Return 512D ArcFace embedding vector if available."""

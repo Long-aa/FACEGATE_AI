@@ -5,6 +5,7 @@ constant-time internal service key checks, and RBAC permission dependencies.
 """
 from datetime import datetime, timedelta, timezone
 import hmac
+import logging
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -14,26 +15,77 @@ import bcrypt
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
+import redis
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.database.session import get_db
 from app.models.user import User
 
+logger = logging.getLogger(__name__)
 security_bearer = HTTPBearer(auto_error=False)
 ALGORITHM = "HS256"
 
 # ---------------------------------------------------------------------------
-# In-memory Token Revocation & User Invalidation Store (bounded, thread-safe)
+# Distributed Redis + In-Memory Fallback Token Revocation Store
 # ---------------------------------------------------------------------------
 _REVOKED_LOCK = threading.Lock()
 _REVOKED_JTIS: Dict[str, float] = {}          # jti -> expires_at_ts
 _USER_REVOKED_AFTER: Dict[str, float] = {}   # user_id -> unix_ts
+_REDIS_AUTH_CLIENT: Optional[redis.Redis] = None
+_REDIS_AUTH_RETRY_AFTER: float = 0.0
+_REDIS_JTI_PREFIX = "facegate:auth:revoked_jti:"
+_REDIS_USER_PREFIX = "facegate:auth:revoked_user:"
 
 _PERMISSION_ALIASES: Dict[str, str] = {
     "face:enroll": "faces:enroll",
     "faces:enroll": "face:enroll",
 }
+
+
+def _get_auth_redis() -> Optional[redis.Redis]:
+    global _REDIS_AUTH_CLIENT, _REDIS_AUTH_RETRY_AFTER
+    now = time.monotonic()
+    if now < _REDIS_AUTH_RETRY_AFTER:
+        return None
+    if _REDIS_AUTH_CLIENT is None:
+        try:
+            client = redis.Redis.from_url(
+                settings.REDIS_URL,
+                decode_responses=True,
+                socket_connect_timeout=0.3,
+                socket_timeout=0.3,
+            )
+            client.ping()
+            _REDIS_AUTH_CLIENT = client
+        except Exception as exc:
+            logger.debug(f"Auth Redis unavailable ({exc}); using in-memory revocation store.")
+            _REDIS_AUTH_CLIENT = None
+            _REDIS_AUTH_RETRY_AFTER = now + 15.0
+            return None
+    return _REDIS_AUTH_CLIENT
+
+
+def _reset_auth_redis() -> None:
+    global _REDIS_AUTH_CLIENT, _REDIS_AUTH_RETRY_AFTER
+    _REDIS_AUTH_CLIENT = None
+    _REDIS_AUTH_RETRY_AFTER = time.monotonic() + 15.0
+
+
+def clear_revocation_state() -> None:
+    """Clear local and Redis revocation state (used by unit tests)."""
+    with _REVOKED_LOCK:
+        _REVOKED_JTIS.clear()
+        _USER_REVOKED_AFTER.clear()
+    client = _get_auth_redis()
+    if client is not None:
+        try:
+            for pattern in (f"{_REDIS_JTI_PREFIX}*", f"{_REDIS_USER_PREFIX}*"):
+                keys = list(client.scan_iter(match=pattern, count=200))
+                if keys:
+                    client.delete(*keys)
+        except Exception:
+            _reset_auth_redis()
 
 
 def _prune_revoked_locked(now_ts: float) -> None:
@@ -49,24 +101,38 @@ def _prune_revoked_locked(now_ts: float) -> None:
 
 
 def revoke_token(jti: Optional[str], exp: Optional[int] = None) -> None:
-    """Revoke a specific JWT ID until its expiry timestamp."""
+    """Revoke a specific JWT ID across all workers until its expiry timestamp."""
     if not jti:
         return
     now_ts = time.time()
     exp_ts = float(exp) if exp else (now_ts + settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60)
+    ttl_seconds = max(60, int(exp_ts - now_ts))
     with _REVOKED_LOCK:
         _prune_revoked_locked(now_ts)
         _REVOKED_JTIS[jti] = exp_ts
+    client = _get_auth_redis()
+    if client is not None:
+        try:
+            client.setex(f"{_REDIS_JTI_PREFIX}{jti}", ttl_seconds, "1")
+        except Exception:
+            _reset_auth_redis()
 
 
 def revoke_user_sessions(user_id: str) -> None:
-    """Invalidate all previously issued JWTs for a user (on delete/lock/role change)."""
+    """Invalidate all previously issued JWTs for a user across all workers."""
     if not user_id:
         return
     now_ts = time.time()
+    ttl_seconds = max(60, int(settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60))
     with _REVOKED_LOCK:
         _prune_revoked_locked(now_ts)
         _USER_REVOKED_AFTER[user_id] = now_ts
+    client = _get_auth_redis()
+    if client is not None:
+        try:
+            client.setex(f"{_REDIS_USER_PREFIX}{user_id}", ttl_seconds, str(now_ts))
+        except Exception:
+            _reset_auth_redis()
 
 
 def is_token_revoked(payload: Dict[str, Any]) -> bool:
@@ -84,6 +150,31 @@ def is_token_revoked(payload: Dict[str, Any]) -> bool:
             revoked_at = _USER_REVOKED_AFTER[sub]
             if iat is None or float(iat) <= revoked_at:
                 return True
+
+    client = _get_auth_redis()
+    if client is not None:
+        try:
+            keys_to_check: List[str] = []
+            if jti:
+                keys_to_check.append(f"{_REDIS_JTI_PREFIX}{jti}")
+            if sub:
+                keys_to_check.append(f"{_REDIS_USER_PREFIX}{sub}")
+            if keys_to_check:
+                vals = client.mget(keys_to_check)
+                idx = 0
+                if jti:
+                    if vals[idx] is not None:
+                        return True
+                    idx += 1
+                if sub and vals[idx] is not None:
+                    try:
+                        revoked_at = float(vals[idx])
+                    except (TypeError, ValueError):
+                        revoked_at = now_ts
+                    if iat is None or float(iat) <= revoked_at:
+                        return True
+        except Exception:
+            _reset_auth_redis()
     return False
 
 

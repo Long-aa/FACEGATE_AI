@@ -64,12 +64,10 @@ export interface RealtimeEventPayload {
 }
 
 function resolveWebSocketUrl(): string {
-  const session = getSession();
-  const tokenQuery = session?.token ? `?token=${encodeURIComponent(session.token)}` : "";
-
+  // Rely on HttpOnly access_token cookie during WS upgrade; never leak JWT in URL query strings.
   const configuredWs = process.env.NEXT_PUBLIC_WS_URL;
   if (configuredWs && configuredWs.trim()) {
-    return `${configuredWs.replace(/\/+$/, "")}/ws/events${tokenQuery}`;
+    return `${configuredWs.replace(/\/+$/, "")}/ws/events`;
   }
 
   const configuredApi = process.env.NEXT_PUBLIC_API_URL;
@@ -78,12 +76,12 @@ function resolveWebSocketUrl(): string {
       .replace(/^https:\/\//i, "wss://")
       .replace(/^http:\/\//i, "ws://")
       .replace(/\/+$/, "");
-    return `${wsBase}/ws/events${tokenQuery}`;
+    return `${wsBase}/ws/events`;
   }
 
   const host = typeof window !== "undefined" ? window.location.hostname || "localhost" : "localhost";
   const proto = typeof window !== "undefined" && window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${host}:8000/ws/events${tokenQuery}`;
+  return `${proto}//${host}:8000/ws/events`;
 }
 
 type EventListener = (event: RealtimeEventPayload) => void;

@@ -19,6 +19,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application source code
 COPY . .
 
+# Create non-root service user and ensure writable upload directory
+RUN groupadd -r facegate && useradd -r -g facegate facegate \
+    && mkdir -p /app/uploads/snapshots \
+    && chown -R facegate:facegate /app
+
+USER facegate
+
 # Expose FastAPI backend port
 EXPOSE 8000
 
