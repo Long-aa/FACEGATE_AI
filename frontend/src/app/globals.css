@@ -1,39 +1,68 @@
 @import "tailwindcss";
 
 :root {
+  color-scheme: dark;
   --bg-primary: #080C14;
   --bg-secondary: #0D1321;
   --bg-card: #111827;
   --bg-card-hover: #1a2235;
   --bg-sidebar: #0A0F1C;
-  --border: rgba(255, 255, 255, 0.06);
-  --border-hover: rgba(255, 255, 255, 0.12);
+  --bg-modal: #0F172A;
+  --bg-input: rgba(255, 255, 255, 0.04);
+  --surface-subtle: rgba(255, 255, 255, 0.04);
+  --surface-subtle-hover: rgba(255, 255, 255, 0.08);
+  --scrim-bg: rgba(6, 10, 20, 0.76);
+  --chart-grid: rgba(255, 255, 255, 0.07);
+  --chart-track: rgba(255, 255, 255, 0.08);
+  --border: rgba(255, 255, 255, 0.08);
+  --border-hover: rgba(255, 255, 255, 0.16);
   --text-primary: #F1F5F9;
   --text-secondary: #94A3B8;
-  --text-muted: #475569;
+  --text-muted: #7889A0;
   --accent-teal: #00D4AA;
+  --accent-teal-bright: #00D4AA;
   --accent-teal-glow: rgba(0, 212, 170, 0.15);
   --accent-blue: #3B82F6;
   --accent-blue-glow: rgba(59, 130, 246, 0.15);
   --accent-purple: #8B5CF6;
   --accent-orange: #F97316;
   --accent-red: #EF4444;
+  --accent-danger-text: #FCA5A5;
   --accent-green: #22C55E;
+  --option-bg: #0D1526;
+  --option-text: #F1F5F9;
+  --shadow-card: 0 4px 20px rgba(0, 0, 0, 0.28);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.72);
   --sidebar-width: 220px;
 }
 
 html.light {
+  color-scheme: light !important;
   --bg-primary: #F8FAFC;
   --bg-secondary: #F1F5F9;
   --bg-card: #FFFFFF;
-  --bg-card-hover: #F8FAFC;
+  --bg-card-hover: #F1F5F9;
   --bg-sidebar: #FFFFFF;
-  --border: rgba(0, 0, 0, 0.08);
-  --border-hover: rgba(0, 0, 0, 0.16);
+  --bg-modal: #FFFFFF;
+  --bg-input: #FFFFFF;
+  --surface-subtle: #F1F5F9;
+  --surface-subtle-hover: #E2E8F0;
+  --scrim-bg: rgba(15, 23, 42, 0.48);
+  --chart-grid: rgba(15, 23, 42, 0.09);
+  --chart-track: rgba(15, 23, 42, 0.08);
+  --border: rgba(15, 23, 42, 0.09);
+  --border-hover: rgba(15, 23, 42, 0.18);
   --text-primary: #0F172A;
   --text-secondary: #475569;
-  --text-muted: #94A3B8;
-  --shadow-card: 0 4px 20px rgba(0, 0, 0, 0.05);
+  --text-muted: #64748B;
+  --accent-teal: #0D9488;
+  --accent-teal-bright: #00D4AA;
+  --accent-teal-glow: rgba(13, 148, 136, 0.12);
+  --accent-danger-text: #DC2626;
+  --option-bg: #FFFFFF;
+  --option-text: #0F172A;
+  --shadow-card: 0 4px 20px rgba(15, 23, 42, 0.05);
+  --shadow-modal: 0 24px 56px rgba(15, 23, 42, 0.18);
 }
 
 * {
@@ -53,11 +82,30 @@ html, body {
   -moz-osx-font-smoothing: grayscale;
 }
 
+/* Native form popup parity in Dark / Light Mode */
+select option,
+select optgroup {
+  background-color: var(--option-bg);
+  color: var(--option-text);
+}
+
+input[type="date"],
+input[type="time"],
+input[type="datetime-local"] {
+  color-scheme: dark;
+}
+
+html.light input,
+html.light select,
+html.light textarea {
+  color-scheme: light !important;
+}
+
 /* Scrollbar */
 ::-webkit-scrollbar { width: 4px; height: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 4px; }
-::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.2); }
+::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.24); }
 
 /* Animations */
 @keyframes pulse-ring {
@@ -101,23 +149,23 @@ html, body {
 .animate-spin { animation: spin 0.8s linear infinite; }
 
 /* ─────────────────────────────────────────────────────────────────────────────
-   Comprehensive Light Mode Overrides
+   Comprehensive Light Mode Overrides (with [data-preserve-dark="true"] guard)
    ───────────────────────────────────────────────────────────────────────────── */
 
 /* Scrollbar in Light Mode */
 html.light ::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.16);
+  background: rgba(15, 23, 42, 0.18);
   border-radius: 4px;
 }
 html.light ::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.28);
+  background: rgba(15, 23, 42, 0.32);
 }
 
 /* Sidebar in Light Mode */
 html.light aside {
   background: #FFFFFF !important;
-  border-right: 1px solid rgba(0, 0, 0, 0.08) !important;
-  box-shadow: 2px 0 16px rgba(0, 0, 0, 0.03) !important;
+  border-right: 1px solid rgba(15, 23, 42, 0.08) !important;
+  box-shadow: 2px 0 16px rgba(15, 23, 42, 0.04) !important;
 }
 
 html.light aside nav a:not([style*="var(--accent-teal)"]):not([style*="#00D4AA"]) {
@@ -131,7 +179,7 @@ html.light aside nav a:hover {
 
 html.light aside nav a[style*="var(--accent-teal)"],
 html.light aside nav a[style*="#00D4AA"] {
-  background: rgba(0, 212, 170, 0.1) !important;
+  background: rgba(13, 148, 136, 0.1) !important;
   color: #0D9488 !important;
 }
 
@@ -150,99 +198,129 @@ html.light main {
   color: var(--text-primary);
 }
 
-html.light h1,
-html.light h2,
-html.light h3,
-html.light h4,
-html.light h5,
-html.light h6 {
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *) > h1,
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *) > h2,
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *) > h3,
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *) > h4,
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *) > h5,
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *) > h6 {
+  color: #0F172A;
+}
+
+/* Light-text hex & serialized rgb() conversions (excluding dark camera/login zones) */
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: #F8FAFC"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: #F1F5F9"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: #E2E8F0"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: #CBD5E1"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: rgb(248, 250, 252)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: rgb(241, 245, 249)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: rgb(226, 232, 240)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: rgb(203, 213, 225)"] {
   color: #0F172A !important;
 }
 
-html.light [style*="color: #F8FAFC"],
-html.light [style*="color: #F1F5F9"],
-html.light [style*="color: rgb(248, 250, 252)"],
-html.light [style*="color: #F8FAFC"],
-html.light [style*="color: #F1F5F9"],
-html.light [style*="color: #E2E8F0"],
-html.light [style*="color: #CBD5E1"],
-html.light [style*="color: rgb(248, 250, 252)"],
-html.light [style*="color: rgb(241, 245, 249)"],
-html.light [style*="color: rgb(226, 232, 240)"] {
-  color: #0F172A !important;
-}
-
-html.light [style*="color: #94A3B8"],
-html.light [style*="color: #64748B"],
-html.light [style*="color: rgb(148, 163, 184)"],
-html.light [style*="color: rgb(100, 116, 139)"] {
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: #94A3B8"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: #64748B"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: rgb(148, 163, 184)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: rgb(100, 116, 139)"] {
   color: #475569 !important;
 }
 
-/* Card Containers & Panels in Light Mode */
-html.light [style*="rgba(13, 20, 36"],
-html.light [style*="rgba(13, 19, 33"],
-html.light [style*="rgba(13, 25, 45"],
-html.light [style*="rgba(10, 18, 30"],
-html.light [style*="rgba(20, 25, 35"],
-html.light [style*="rgba(10, 14, 24"],
-html.light [style*="rgba(10, 15, 26"],
-html.light [style*="rgba(10, 15, 28"],
-html.light [style*="rgba(10, 20, 36"],
-html.light [style*="rgba(15, 23, 42"],
-html.light [style*="rgba(16, 22, 36"],
-html.light [style*="rgba(18, 24, 38"],
-html.light [style*="rgba(7, 10, 18"],
-html.light [style*="rgba(7, 12, 22"],
-html.light [style*="rgba(8, 12, 20"],
-html.light [style*="rgba(11, 15, 25"],
-html.light [style*="background: #111827"],
-html.light [style*="background: #0E1729"],
-html.light [style*="background: #0D1321"],
-html.light [style*="background: #0A0F1C"],
-html.light [style*="background: #0A111E"],
-html.light [style*="background: #0D1A2C"],
-html.light [style*="background: #0D1F35"],
-html.light [style*="background: #0D2035"],
-html.light [style*="background: #0E2238"],
-html.light [style*="background: #101F33"],
-html.light [style*="background: #1E293B"] {
-  background: #FFFFFF !important;
-  border-color: rgba(0, 0, 0, 0.08) !important;
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.04) !important;
+/* White text inside lightened non-solid elements should flip to dark, while solid/gradient buttons keep white text */
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *):not([style*="linear-gradient"]):not([style*="radial-gradient"]):not([style*="background: #"]):not([style*="background: rgb("]):not([style*="backgroundColor"])[style*="color: white"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *):not([style*="linear-gradient"]):not([style*="radial-gradient"]):not([style*="background: #"]):not([style*="background: rgb("]):not([style*="backgroundColor"])[style*="color: #FFFFFF"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *):not([style*="linear-gradient"]):not([style*="radial-gradient"]):not([style*="background: #"]):not([style*="background: rgb("]):not([style*="backgroundColor"])[style*="color: #fff"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *):not([style*="linear-gradient"]):not([style*="radial-gradient"]):not([style*="background: #"]):not([style*="background: rgb("]):not([style*="backgroundColor"])[style*="color: rgb(255, 255, 255)"] {
+  color: #0F172A !important;
 }
 
-/* Nested sub-metric boxes & tiles in Light Mode */
-html.light [style*="rgba(255, 255, 255, 0.02)"],
-html.light [style*="rgba(255, 255, 255, 0.03)"],
-html.light [style*="rgba(255, 255, 255, 0.04)"],
-html.light [style*="rgba(255, 255, 255, 0.05)"],
-html.light [style*="rgba(255, 255, 255, 0.06)"],
-html.light [style*="rgba(255, 255, 255, 0.08)"]:not(button):not([style*="radial-gradient"]):not([style*="linear-gradient"]) {
-  background: #F8FAFC !important;
-  border-color: rgba(0, 0, 0, 0.06) !important;
+/* Pale danger/pink text (#FCA5A5) needs deeper contrast on light backgrounds */
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: #FCA5A5"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="color: rgb(252, 165, 165)"] {
+  color: #DC2626 !important;
+}
+
+/* Card Containers & Dark Panels in Light Mode */
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(13, 20, 36"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(13, 19, 33"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(13, 25, 45"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(10, 18, 30"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(20, 25, 35"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(10, 14, 24"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(10, 15, 26"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(10, 15, 28"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(10, 20, 36"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(11, 16, 28"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(12, 18, 32"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(14, 21, 38"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(15, 23, 42"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(16, 22, 36"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(17, 24, 39"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(18, 24, 38"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(30, 41, 59"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(9, 13, 22"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(7, 10, 18"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(7, 12, 22"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(8, 12, 20"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(11, 15, 25"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #111827"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #0E1729"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #0D1321"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #0D1526"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #0D1424"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #0E1627"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #0B111E"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #0A0F1C"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #0A111E"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #0D1A2C"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #0D1F35"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #0D2035"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #0E2238"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #101F33"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #1E293B"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: #080C14"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: rgb(17, 24, 39)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: rgb(13, 19, 33)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: rgb(13, 21, 38)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: rgb(15, 23, 42)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="background: rgb(8, 12, 20)"] {
+  background: #FFFFFF !important;
+  border-color: rgba(15, 23, 42, 0.09) !important;
+  box-shadow: 0 4px 20px rgba(15, 23, 42, 0.05) !important;
+}
+
+/* Nested sub-metric boxes & dark-tinted input tiles in Light Mode */
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(255, 255, 255, 0.02)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(255, 255, 255, 0.03)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(255, 255, 255, 0.04)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(255, 255, 255, 0.05)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(255, 255, 255, 0.06)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(255, 255, 255, 0.08)"]:not(button):not([style*="radial-gradient"]):not([style*="linear-gradient"]),
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(0, 0, 0, 0.2)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(0, 0, 0, 0.25)"],
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(0, 0, 0, 0.3)"] {
+  background: #F1F5F9 !important;
+  border-color: rgba(15, 23, 42, 0.08) !important;
 }
 
 /* Card Header/Footer bars */
-html.light [style*="rgba(9, 14, 26"] {
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *)[style*="rgba(9, 14, 26"] {
   background: #F8FAFC !important;
-  border-color: rgba(0, 0, 0, 0.08) !important;
+  border-color: rgba(15, 23, 42, 0.08) !important;
 }
 
-/* Surveillance Camera Feeds & Video Players: Keep pitch black for high contrast */
+/* Surveillance Camera Feeds & Video Players: Keep pitch black for high contrast (NEVER force opaque black on overlay <canvas>) */
 html.light video,
-html.light canvas,
+html.light [data-preserve-dark="true"],
 html.light [style*="background: #050A14"],
 html.light [style*="background: #000000"],
+html.light [style*="background: #050d18"],
+html.light [style*="background: #04070E"],
+html.light [style*="background: #050811"],
+html.light [style*="background: #020610"],
+html.light [style*="background: #060A10"],
 html.light [style*="radial-gradient(ellipse at center, #0B1528"],
 html.light [style*="radial-gradient(ellipse at center, rgba(10, 20, 35"] {
-  background: #050A14 !important;
-  color: #F8FAFC !important;
-}
-html.light [style*="background: #050A14"] *,
-html.light [style*="background: #000000"] *,
-html.light [style*="radial-gradient(ellipse at center, #0B1528"] *,
-html.light [style*="radial-gradient(ellipse at center, rgba(10, 20, 35"] * {
   color: #F8FAFC;
 }
 
@@ -253,7 +331,7 @@ html.light table {
 
 html.light table thead tr {
   background: #F1F5F9 !important;
-  border-bottom: 1px solid rgba(0, 0, 0, 0.08) !important;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08) !important;
 }
 
 html.light table th {
@@ -262,33 +340,48 @@ html.light table th {
 }
 
 html.light table td {
-  border-bottom: 1px solid rgba(0, 0, 0, 0.06) !important;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06) !important;
   color: #0F172A !important;
 }
 
 html.light table tbody tr:hover {
-  background: rgba(0, 0, 0, 0.02) !important;
+  background: rgba(15, 23, 42, 0.025) !important;
 }
 
 /* Form Controls: Inputs, Selects, Textareas */
-html.light input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
-html.light select,
-html.light textarea {
+html.light :not([data-preserve-dark="true"]):not([data-preserve-dark="true"] *) > input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+html.light input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([data-preserve-dark="true"]),
+html.light select:not([data-preserve-dark="true"]),
+html.light textarea:not([data-preserve-dark="true"]) {
   background: #FFFFFF !important;
   color: #0F172A !important;
-  border: 1px solid rgba(0, 0, 0, 0.15) !important;
+  border: 1px solid rgba(15, 23, 42, 0.16) !important;
+}
+
+html.light [data-preserve-dark="true"] input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+html.light [data-preserve-dark="true"] select,
+html.light [data-preserve-dark="true"] textarea {
+  background: rgba(255, 255, 255, 0.05) !important;
+  color: #F1F5F9 !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color-scheme: dark !important;
 }
 
 html.light input:focus,
 html.light select:focus,
 html.light textarea:focus {
-  border-color: #00D4AA !important;
-  box-shadow: 0 0 0 3px rgba(0, 212, 170, 0.15) !important;
+  border-color: #0D9488 !important;
+  box-shadow: 0 0 0 3px rgba(13, 148, 136, 0.15) !important;
 }
 
 html.light input::placeholder,
 html.light textarea::placeholder {
-  color: #94A3B8 !important;
+  color: #64748B !important;
+}
+
+html.light [data-preserve-dark="true"] input::placeholder,
+html.light [data-preserve-dark="true"] textarea::placeholder {
+  color: #64748B !important;
 }
 
 html.light select option {
@@ -297,36 +390,40 @@ html.light select option {
 }
 
 /* Secondary & Muted Action Buttons */
-html.light button[style*="rgba(255, 255, 255, 0.04)"],
-html.light button[style*="rgba(255, 255, 255, 0.05)"],
-html.light button[style*="rgba(255, 255, 255, 0.06)"],
-html.light button[style*="rgba(255, 255, 255, 0.08)"]:not([style*="linear-gradient"]) {
+html.light :not([data-preserve-dark="true"]) button[style*="rgba(255, 255, 255, 0.04)"],
+html.light :not([data-preserve-dark="true"]) button[style*="rgba(255, 255, 255, 0.05)"],
+html.light :not([data-preserve-dark="true"]) button[style*="rgba(255, 255, 255, 0.06)"],
+html.light :not([data-preserve-dark="true"]) button[style*="rgba(255, 255, 255, 0.08)"]:not([style*="linear-gradient"]) {
   background: #FFFFFF !important;
-  border: 1px solid rgba(0, 0, 0, 0.12) !important;
+  border: 1px solid rgba(15, 23, 42, 0.12) !important;
   color: #334155 !important;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04) !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04) !important;
 }
 
-html.light button[style*="rgba(255, 255, 255, 0.04)"]:hover,
-html.light button[style*="rgba(255, 255, 255, 0.05)"]:hover,
-html.light button[style*="rgba(255, 255, 255, 0.06)"]:hover,
-html.light button[style*="rgba(255, 255, 255, 0.08)"]:hover {
+html.light :not([data-preserve-dark="true"]) button[style*="rgba(255, 255, 255, 0.04)"]:hover,
+html.light :not([data-preserve-dark="true"]) button[style*="rgba(255, 255, 255, 0.05)"]:hover,
+html.light :not([data-preserve-dark="true"]) button[style*="rgba(255, 255, 255, 0.06)"]:hover,
+html.light :not([data-preserve-dark="true"]) button[style*="rgba(255, 255, 255, 0.08)"]:hover {
   background: #F1F5F9 !important;
   color: #0F172A !important;
 }
 
-/* Modals & Dialog Popups */
-html.light [role="dialog"],
+/* Modals & Dialog Popups (Keep backdrop scrim translucent; style dialog card panels) */
+html.light [role="dialog"] {
+  background: rgba(15, 23, 42, 0.48) !important;
+}
+
 html.light .modal-container,
-html.light div[style*="zIndex: 1000"] > div,
-html.light div[style*="zIndex: 999"] > div,
-html.light div[style*="z-index: 1000"] > div,
-html.light div[style*="z-index: 999"] > div,
+html.light [role="dialog"] > div:not([data-preserve-dark="true"]),
+html.light div[style*="zIndex: 1000"] > div:not([data-preserve-dark="true"]),
+html.light div[style*="zIndex: 999"] > div:not([data-preserve-dark="true"]),
+html.light div[style*="z-index: 1000"] > div:not([data-preserve-dark="true"]),
+html.light div[style*="z-index: 999"] > div:not([data-preserve-dark="true"]),
 html.light [style*="rgba(10, 15, 28"] {
   background: #FFFFFF !important;
-  border-color: rgba(0, 0, 0, 0.1) !important;
+  border-color: rgba(15, 23, 42, 0.1) !important;
   color: #0F172A !important;
-  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.2) !important;
+  box-shadow: 0 25px 50px -12px rgba(15, 23, 42, 0.18) !important;
 }
 
 html.light [role="dialog"] label,
@@ -336,6 +433,5 @@ html.light .modal-container label {
 
 html.light [role="dialog"] p,
 html.light .modal-container p {
-  color: #64748B;
+  color: #475569;
 }
-

@@ -4,7 +4,7 @@ import React, { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import { api, SecurityRiskResponse, SiteHierarchyItem } from "@/lib/api";
 
-const DARK_OPTION_STYLE: React.CSSProperties = { background: "#0D1526", color: "#F8FAFC" };
+const DARK_OPTION_STYLE: React.CSSProperties = { backgroundColor: "var(--option-bg)", color: "var(--option-text)" };
 
 function PostureScoreRing({ score, grade, riskLevel }: { score: number; grade: string; riskLevel: string }) {
   const radius = 44;
@@ -24,7 +24,7 @@ function PostureScoreRing({ score, grade, riskLevel }: { score: number; grade: s
   return (
     <div style={{ position: "relative", width: 112, height: 112, flexShrink: 0 }}>
       <svg width="112" height="112" viewBox="0 0 112 112" style={{ transform: "rotate(-90deg)" }}>
-        <circle cx="56" cy="56" r={radius} fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="10" />
+        <circle cx="56" cy="56" r={radius} fill="none" stroke="var(--chart-track)" strokeWidth="10" />
         <circle
           cx="56"
           cy="56"
@@ -79,8 +79,8 @@ function HourlyRiskChart({
         const y = PT + cH - (v / maxVal) * cH;
         return (
           <g key={`${v}-${i}`}>
-            <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 3" />
-            <text x={PL - 8} y={y + 4} fill="rgba(255,255,255,0.4)" fontSize="10" textAnchor="end">
+            <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="var(--chart-grid)" strokeDasharray="3 3" />
+            <text x={PL - 8} y={y + 4} fill="var(--text-muted)" fontSize="10" textAnchor="end">
               {v}
             </text>
           </g>
@@ -103,11 +103,11 @@ function HourlyRiskChart({
             {deniedH > 0 && <rect x={x} y={yDenied} width={bw} height={deniedH} rx={2} fill="#F59E0B" opacity={0.85} />}
             {alertH > 0 && <rect x={x} y={yAlert} width={bw} height={alertH} rx={2} fill="#EF4444" opacity={0.92} />}
             {total > 0 && (
-              <text x={x + bw / 2} y={Math.min(yAlert, yDenied) - 4} fill="#FCA5A5" fontSize="9.5" fontWeight="700" textAnchor="middle">
+              <text x={x + bw / 2} y={Math.min(yAlert, yDenied) - 4} fill="var(--accent-danger-text)" fontSize="9.5" fontWeight="700" textAnchor="middle">
                 {total}
               </text>
             )}
-            <text x={x + bw / 2} y={H - 8} fill="rgba(255,255,255,0.5)" fontSize="9.5" textAnchor="middle">
+            <text x={x + bw / 2} y={H - 8} fill="var(--text-muted)" fontSize="9.5" textAnchor="middle">
               {s.label}
             </text>
           </g>
@@ -183,8 +183,8 @@ export function SecurityRiskSection({ sites, exporting, onDownloadCsv, onError }
                 padding: "7px 14px",
                 borderRadius: 8,
                 border: range === r ? "1px solid rgba(239,68,68,0.5)" : "1px solid var(--border)",
-                background: range === r ? "rgba(239,68,68,0.16)" : "rgba(255,255,255,0.03)",
-                color: range === r ? "#FCA5A5" : "var(--text-secondary)",
+                background: range === r ? "rgba(239,68,68,0.16)" : "var(--surface-subtle)",
+                color: range === r ? "var(--accent-danger-text)" : "var(--text-secondary)",
                 fontSize: 12,
                 fontWeight: 600,
                 cursor: "pointer",
@@ -196,7 +196,7 @@ export function SecurityRiskSection({ sites, exporting, onDownloadCsv, onError }
           <select
             value={siteId}
             onChange={(e) => setSiteId(e.target.value)}
-            style={{ padding: "7px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "#0D1526", color: "#F8FAFC", fontSize: 12 }}
+            style={{ padding: "7px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)", fontSize: 12 }}
           >
             <option value="ALL" style={DARK_OPTION_STYLE}>Tất cả Cơ sở (Site)</option>
             {sites.map((st) => (
@@ -207,7 +207,7 @@ export function SecurityRiskSection({ sites, exporting, onDownloadCsv, onError }
           </select>
           <button
             onClick={() => void fetchSecurity()}
-            style={{ padding: "7px 12px", borderRadius: 8, border: "1px solid var(--border)", background: "rgba(255,255,255,0.04)", color: "var(--text-secondary)", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
+            style={{ padding: "7px 12px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface-subtle)", color: "var(--text-secondary)", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
           >
             🔄 Quét lại
           </button>
@@ -221,7 +221,7 @@ export function SecurityRiskSection({ sites, exporting, onDownloadCsv, onError }
               "Báo cáo Rủi ro An ninh SOC CSV"
             )
           }
-          style={{ padding: "8px 14px", borderRadius: 10, background: "rgba(239,68,68,0.12)", border: "1px solid rgba(239,68,68,0.35)", color: "#FCA5A5", fontSize: 12, fontWeight: 600, cursor: exporting ? "wait" : "pointer" }}
+          style={{ padding: "8px 14px", borderRadius: 10, background: "rgba(239,68,68,0.12)", border: "1px solid rgba(239,68,68,0.35)", color: "var(--accent-danger-text)", fontSize: 12, fontWeight: 600, cursor: exporting ? "wait" : "pointer" }}
         >
           ⬇ {exporting ? "Đang xuất..." : "Xuất Báo cáo SOC CSV"}
         </button>

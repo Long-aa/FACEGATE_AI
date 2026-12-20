@@ -127,7 +127,7 @@ export function ConfirmDialogContainer() {
         position: "fixed",
         inset: 0,
         zIndex: 99999,
-        background: "rgba(6, 10, 20, 0.76)",
+        background: "var(--scrim-bg)",
         backdropFilter: "blur(8px)",
         WebkitBackdropFilter: "blur(8px)",
         display: "flex",
@@ -159,14 +159,15 @@ export function ConfirmDialogContainer() {
       `}</style>
 
       <div
+        className="modal-container"
         onClick={(e) => e.stopPropagation()}
         style={{
           width: "100%",
           maxWidth: 460,
-          background: "linear-gradient(180deg, rgba(15, 23, 42, 0.98) 0%, rgba(10, 15, 30, 0.98) 100%)",
+          background: "var(--bg-modal)",
           border: `1px solid ${theme.border}`,
           borderRadius: 18,
-          boxShadow: theme.glow,
+          boxShadow: "var(--shadow-modal)",
           overflow: "hidden",
           animation: "confirmPopIn 0.22s cubic-bezier(0.16, 1, 0.3, 1)",
           fontFamily: "'Inter', system-ui, -apple-system, sans-serif",
@@ -219,7 +220,7 @@ export function ConfirmDialogContainer() {
             style={{
               fontSize: 18,
               fontWeight: 800,
-              color: "#F8FAFC",
+              color: "var(--text-primary)",
               margin: 0,
               lineHeight: 1.35,
             }}
@@ -230,7 +231,7 @@ export function ConfirmDialogContainer() {
           <p
             style={{
               fontSize: 13.5,
-              color: "#CBD5E1",
+              color: "var(--text-secondary)",
               lineHeight: 1.6,
               margin: "12px 0 0",
             }}
@@ -245,10 +246,10 @@ export function ConfirmDialogContainer() {
                 marginTop: 14,
                 padding: "10px 14px",
                 borderRadius: 10,
-                background: "rgba(255, 255, 255, 0.04)",
-                border: "1px solid rgba(255, 255, 255, 0.08)",
+                background: "var(--surface-subtle)",
+                border: "1px solid var(--border)",
                 fontSize: 12,
-                color: "#94A3B8",
+                color: "var(--text-muted)",
                 lineHeight: 1.5,
               }}
             >
@@ -274,9 +275,9 @@ export function ConfirmDialogContainer() {
               style={{
                 padding: "11px 16px",
                 borderRadius: 11,
-                border: "1px solid rgba(255, 255, 255, 0.14)",
-                background: hoveredBtn === "cancel" ? "rgba(255, 255, 255, 0.1)" : "rgba(255, 255, 255, 0.05)",
-                color: "#E2E8F0",
+                border: "1px solid var(--border-hover)",
+                background: hoveredBtn === "cancel" ? "var(--surface-subtle-hover)" : "var(--surface-subtle)",
+                color: "var(--text-primary)",
                 fontSize: 13.5,
                 fontWeight: 600,
                 cursor: "pointer",

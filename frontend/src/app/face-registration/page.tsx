@@ -1346,11 +1346,11 @@ export default function FaceRegistrationPage() {
                         style={{
                           width: "100%",
                           padding: "8px 28px 8px 32px",
-                          background: "rgba(17, 24, 39, 0.9)",
-                          border: "1px solid rgba(255, 255, 255, 0.12)",
+                          background: "var(--bg-input)",
+                          border: "1px solid var(--border)",
                           borderRadius: 8,
                           fontSize: 12.5,
-                          color: "#FFFFFF",
+                          color: "var(--text-primary)",
                           outline: "none",
                         }}
                       />
@@ -1383,20 +1383,20 @@ export default function FaceRegistrationPage() {
                       style={{
                         width: "100%",
                         padding: "8px 10px",
-                        background: "rgba(17, 24, 39, 0.9)",
-                        border: "1px solid rgba(255, 255, 255, 0.12)",
+                        background: "var(--bg-input)",
+                        border: "1px solid var(--border)",
                         borderRadius: 8,
                         fontSize: 12.5,
-                        color: "#FFFFFF",
+                        color: "var(--text-primary)",
                         outline: "none",
                         cursor: "pointer",
                       }}
                     >
-                      <option value="ALL" style={{ background: "#0D1321" }}>
+                      <option value="ALL" style={{ backgroundColor: "var(--option-bg)", color: "var(--option-text)" }}>
                         Tất cả phòng ban
                       </option>
                       {departments.map((dept) => (
-                        <option key={dept} value={dept} style={{ background: "#0D1321" }}>
+                        <option key={dept} value={dept} style={{ backgroundColor: "var(--option-bg)", color: "var(--option-text)" }}>
                           {dept}
                         </option>
                       ))}
@@ -2027,11 +2027,11 @@ export default function FaceRegistrationPage() {
                     style={{
                       width: "100%",
                       padding: "10px 14px 10px 38px",
-                      background: "rgba(9, 13, 22, 0.9)",
-                      border: "1px solid rgba(255, 255, 255, 0.12)",
+                      background: "var(--bg-input)",
+                      border: "1px solid var(--border)",
                       borderRadius: 8,
                       fontSize: 13,
-                      color: "#FFFFFF",
+                      color: "var(--text-primary)",
                       outline: "none",
                       appearance: "none",
                       cursor: "pointer",
@@ -2039,12 +2039,12 @@ export default function FaceRegistrationPage() {
                   >
                     {availableDevices.length > 0 ? (
                       availableDevices.map((d, idx) => (
-                        <option key={d.deviceId || idx} value={d.deviceId} style={{ background: "#0D1321", color: "#FFFFFF" }}>
+                        <option key={d.deviceId || idx} value={d.deviceId} style={{ backgroundColor: "var(--option-bg)", color: "var(--option-text)" }}>
                           {d.label || `Camera ${idx} – Webcam tích hợp`}
                         </option>
                       ))
                     ) : (
-                      <option value="" style={{ background: "#0D1321", color: "#FFFFFF" }}>
+                      <option value="" style={{ backgroundColor: "var(--option-bg)", color: "var(--option-text)" }}>
                         Camera 0 – Webcam mặc định
                       </option>
                     )}
@@ -2152,6 +2152,7 @@ export default function FaceRegistrationPage() {
               </div>
 
               <div
+                data-preserve-dark="true"
                 style={{
                   position: "relative",
                   width: "100%",

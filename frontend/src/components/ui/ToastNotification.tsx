@@ -194,12 +194,12 @@ function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: () => void
         pointerEvents: "auto",
         width: "100%",
         position: "relative",
-        background: "rgba(11, 16, 28, 0.94)",
+        background: "var(--bg-modal)",
         backdropFilter: "blur(20px)",
         border: `1px solid ${cfg.border}`,
         borderRadius: 14,
         padding: "16px 18px 18px",
-        boxShadow: cfg.shadow,
+        boxShadow: "var(--shadow-modal)",
         display: "flex",
         alignItems: "flex-start",
         gap: 14,
@@ -256,7 +256,7 @@ function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: () => void
           style={{
             fontSize: 13,
             fontWeight: 500,
-            color: "#F1F5F9",
+            color: "var(--text-primary)",
             lineHeight: 1.5,
             margin: 0,
             wordBreak: "break-word",
@@ -271,10 +271,10 @@ function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: () => void
         type="button"
         onClick={onDismiss}
         style={{
-          background: "rgba(255, 255, 255, 0.05)",
-          border: "1px solid rgba(255, 255, 255, 0.1)",
+          background: "var(--surface-subtle)",
+          border: "1px solid var(--border)",
           borderRadius: 6,
-          color: "#94A3B8",
+          color: "var(--text-secondary)",
           width: 26,
           height: 26,
           display: "flex",
@@ -287,12 +287,12 @@ function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: () => void
           transition: "all 0.15s",
         }}
         onMouseEnter={(e) => {
-          e.currentTarget.style.color = "#FFFFFF";
-          e.currentTarget.style.background = "rgba(255, 255, 255, 0.15)";
+          e.currentTarget.style.color = "var(--text-primary)";
+          e.currentTarget.style.background = "var(--surface-subtle-hover)";
         }}
         onMouseLeave={(e) => {
-          e.currentTarget.style.color = "#94A3B8";
-          e.currentTarget.style.background = "rgba(255, 255, 255, 0.05)";
+          e.currentTarget.style.color = "var(--text-secondary)";
+          e.currentTarget.style.background = "var(--surface-subtle)";
         }}
       >
         ✕
@@ -306,7 +306,7 @@ function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: () => void
           left: 0,
           right: 0,
           height: 3,
-          background: "rgba(255, 255, 255, 0.08)",
+          background: "var(--chart-track)",
         }}
       >
         <div

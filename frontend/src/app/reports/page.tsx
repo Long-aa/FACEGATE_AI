@@ -22,8 +22,8 @@ interface TrafficPoint {
 }
 
 const DARK_OPTION_STYLE: React.CSSProperties = {
-  background: "#0D1526",
-  color: "#F8FAFC",
+  backgroundColor: "var(--option-bg)",
+  color: "var(--option-text)",
 };
 
 function MultiSeriesLineChart({ data }: { data: TrafficPoint[] }) {
@@ -89,8 +89,8 @@ function MultiSeriesLineChart({ data }: { data: TrafficPoint[] }) {
         const y = PT + cH - (v / maxV) * cH;
         return (
           <g key={`${v}-${idx}`}>
-            <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="rgba(255,255,255,0.06)" strokeWidth="1" strokeDasharray="3 3" />
-            <text x={PL - 8} y={y + 4} fill="rgba(255,255,255,0.35)" fontSize="10" textAnchor="end">
+            <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="var(--chart-grid)" strokeWidth="1" strokeDasharray="3 3" />
+            <text x={PL - 8} y={y + 4} fill="var(--text-muted)" fontSize="10" textAnchor="end">
               {v}
             </text>
           </g>
@@ -106,8 +106,8 @@ function MultiSeriesLineChart({ data }: { data: TrafficPoint[] }) {
             cx={p.x}
             cy={p.y}
             r={p === maxPt && p.val > 0 ? "5" : "3.5"}
-            fill="#0d1321"
-            stroke={p === maxPt && p.val > 0 ? "#F59E0B" : "#00D4AA"}
+            fill="var(--bg-card)"
+            stroke={p === maxPt && p.val > 0 ? "#F59E0B" : "var(--accent-teal)"}
             strokeWidth="2.5"
             style={{ cursor: "pointer" }}
           />
@@ -120,7 +120,7 @@ function MultiSeriesLineChart({ data }: { data: TrafficPoint[] }) {
         </g>
       ))}
       {chartData.map((d, i) => (
-        <text key={d.hour + i} x={pts[i]?.x || 0} y={H - 6} fill="rgba(255,255,255,0.45)" fontSize="10" fontWeight="500" textAnchor="middle">
+        <text key={d.hour + i} x={pts[i]?.x || 0} y={H - 6} fill="var(--text-muted)" fontSize="10" fontWeight="500" textAnchor="middle">
           {d.hour}
         </text>
       ))}
@@ -150,14 +150,14 @@ function DonutChart({ success = 0, failed = 0, unauth = 0 }: { success?: number;
   };
   return (
     <svg width="160" height="160" viewBox="0 0 160 160">
-      <circle cx={cx} cy={cy} r={r} fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth="14" />
+      <circle cx={cx} cy={cy} r={r} fill="none" stroke="var(--chart-track)" strokeWidth="14" />
       {arc(0, s, "#00D4AA")}
       {arc(s, s + f, "#EF4444")}
       {arc(s + f, s + f + u, "#F97316")}
-      <text x={cx} y={cy - 6} fill="white" fontSize="22" fontWeight="800" textAnchor="middle">
+      <text x={cx} y={cy - 6} fill="var(--text-primary)" fontSize="22" fontWeight="800" textAnchor="middle">
         {success.toFixed(1)}%
       </text>
-      <text x={cx} y={cy + 14} fill="rgba(255,255,255,0.4)" fontSize="10" fontWeight="600" textAnchor="middle">
+      <text x={cx} y={cy + 14} fill="var(--text-muted)" fontSize="10" fontWeight="600" textAnchor="middle">
         TỶ LỆ HỢP LỆ
       </text>
     </svg>
@@ -191,8 +191,8 @@ function RotatedColumnChart({ items }: { items: { label: string; count: number }
         const y = PT + cH - (v / maxV) * cH;
         return (
           <g key={`${v}-${idx}`}>
-            <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="rgba(255,255,255,0.06)" strokeWidth="1" />
-            <text x={PL - 8} y={y + 4} fill="rgba(255,255,255,0.4)" fontSize="10" textAnchor="end">
+            <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="var(--chart-grid)" strokeWidth="1" />
+            <text x={PL - 8} y={y + 4} fill="var(--text-muted)" fontSize="10" textAnchor="end">
               {v}
             </text>
           </g>
@@ -211,12 +211,12 @@ function RotatedColumnChart({ items }: { items: { label: string; count: number }
             <title>{`${item.label}: ${item.count.toLocaleString("vi-VN")} lượt`}</title>
             <rect x={x} y={y} width={bw} height={h} rx={4} fill="url(#colBarGrad)" style={{ cursor: "pointer" }} />
             {item.count > 0 && (
-              <text x={x + bw / 2} y={y - 6} fill="rgba(255,255,255,0.85)" fontSize="10" fontWeight="700" textAnchor="middle">
+              <text x={x + bw / 2} y={y - 6} fill="var(--text-primary)" fontSize="10" fontWeight="700" textAnchor="middle">
                 {item.count}
               </text>
             )}
             <g transform={`translate(${x + bw / 2}, ${PT + cH + 12}) rotate(-32)`}>
-              <text x={0} y={0} fill="rgba(255,255,255,0.65)" fontSize="10.5" fontWeight="500" textAnchor="end" style={{ cursor: "default" }}>
+              <text x={0} y={0} fill="var(--text-secondary)" fontSize="10.5" fontWeight="500" textAnchor="end" style={{ cursor: "default" }}>
                 {shortLabel}
               </text>
             </g>
@@ -641,16 +641,16 @@ export default function ReportsPage() {
 
                   {period === "custom" && (
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <input type="date" value={customStart} onChange={(e) => setCustomStart(e.target.value)} style={{ padding: "6px 8px", borderRadius: 7, border: "1px solid var(--border)", background: "var(--bg-primary)", color: "var(--text-primary)", fontSize: 12, colorScheme: "dark" }} />
+                      <input type="date" value={customStart} onChange={(e) => setCustomStart(e.target.value)} style={{ padding: "6px 8px", borderRadius: 7, border: "1px solid var(--border)", background: "var(--bg-primary)", color: "var(--text-primary)", fontSize: 12 }} />
                       <span style={{ color: "var(--text-muted)", fontSize: 12 }}>→</span>
-                      <input type="date" value={customEnd} onChange={(e) => setCustomEnd(e.target.value)} style={{ padding: "6px 8px", borderRadius: 7, border: "1px solid var(--border)", background: "var(--bg-primary)", color: "var(--text-primary)", fontSize: 12, colorScheme: "dark" }} />
+                      <input type="date" value={customEnd} onChange={(e) => setCustomEnd(e.target.value)} style={{ padding: "6px 8px", borderRadius: 7, border: "1px solid var(--border)", background: "var(--bg-primary)", color: "var(--text-primary)", fontSize: 12 }} />
                     </div>
                   )}
 
                   <select
                     value={filterSiteId}
                     onChange={(e) => setFilterSiteId(e.target.value)}
-                    style={{ padding: "7px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "#0D1526", color: "#F8FAFC", fontSize: 12 }}
+                    style={{ padding: "7px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)", fontSize: 12 }}
                   >
                     <option value="ALL" style={DARK_OPTION_STYLE}>Tất cả Cơ sở (Site)</option>
                     {sites.map((s) => (

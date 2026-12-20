@@ -434,10 +434,10 @@ export default function DepartmentsPage() {
                 style={{
                   width: "100%",
                   padding: "9px 12px 9px 36px",
-                  background: "rgba(0, 0, 0, 0.25)",
-                  border: "1px solid rgba(255, 255, 255, 0.1)",
+                  background: "var(--bg-input)",
+                  border: "1px solid var(--border)",
                   borderRadius: 8,
-                  color: "#FFFFFF",
+                  color: "var(--text-primary)",
                   fontSize: 13,
                   outline: "none",
                 }}
@@ -452,10 +452,10 @@ export default function DepartmentsPage() {
                 onChange={(e) => setSelectedAccessLevel(e.target.value)}
                 style={{
                   padding: "8px 12px",
-                  background: "rgba(0, 0, 0, 0.25)",
-                  border: "1px solid rgba(255, 255, 255, 0.1)",
+                  background: "var(--bg-input)",
+                  border: "1px solid var(--border)",
                   borderRadius: 8,
-                  color: "#FFFFFF",
+                  color: "var(--text-primary)",
                   fontSize: 12.5,
                   outline: "none",
                 }}
@@ -475,10 +475,10 @@ export default function DepartmentsPage() {
                 onChange={(e) => setSelectedStatus(e.target.value)}
                 style={{
                   padding: "8px 12px",
-                  background: "rgba(0, 0, 0, 0.25)",
-                  border: "1px solid rgba(255, 255, 255, 0.1)",
+                  background: "var(--bg-input)",
+                  border: "1px solid var(--border)",
                   borderRadius: 8,
-                  color: "#FFFFFF",
+                  color: "var(--text-primary)",
                   fontSize: 12.5,
                   outline: "none",
                 }}

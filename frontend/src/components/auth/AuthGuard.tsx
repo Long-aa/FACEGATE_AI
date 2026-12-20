@@ -51,7 +51,7 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
           height: "100vh",
           alignItems: "center",
           justifyContent: "center",
-          background: "#080C14",
+          background: "var(--bg-primary)",
         }}
       >
         <div style={{ textAlign: "center" }}>
@@ -61,13 +61,13 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
               height: 40,
               borderRadius: "50%",
               border: "2px solid rgba(0,212,170,0.2)",
-              borderTopColor: "#00D4AA",
+              borderTopColor: "var(--accent-teal)",
               margin: "0 auto 12px",
               animation: "spin 0.7s linear infinite",
             }}
           />
           <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
-          <p style={{ color: "#475569", fontSize: 13 }}>Đang kiểm tra phiên đăng nhập...</p>
+          <p style={{ color: "var(--text-muted)", fontSize: 13 }}>Đang kiểm tra phiên đăng nhập...</p>
         </div>
       </div>
     );

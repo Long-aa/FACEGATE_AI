@@ -15,7 +15,7 @@ export default function Home() {
     }
   }, [router]);
   return (
-    <div style={{ display: 'flex', height: '100vh', alignItems: 'center', justifyContent: 'center', background: '#080C14' }}>
+    <div style={{ display: 'flex', height: '100vh', alignItems: 'center', justifyContent: 'center', background: 'var(--bg-primary)' }}>
       <div style={{ textAlign: 'center' }}>
         <div style={{
           width: 48, height: 48, borderRadius: 12,
@@ -23,7 +23,7 @@ export default function Home() {
           margin: '0 auto 16px',
           animation: 'spin 1s linear infinite',
         }} />
-        <p style={{ color: '#94A3B8', fontSize: 14 }}>Đang tải...</p>
+        <p style={{ color: 'var(--text-secondary)', fontSize: 14 }}>Đang tải...</p>
       </div>
     </div>
   );

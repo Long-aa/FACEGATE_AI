@@ -1291,9 +1291,9 @@ export default function SettingsPage() {
             >
               <div
                 style={{
-                  background: "#0D1321",
+                  background: "var(--bg-modal)",
                   border: "1px solid rgba(0,212,170,0.3)",
-                  boxShadow: "0 10px 40px rgba(0,0,0,0.8), 0 0 25px rgba(0,212,170,0.15)",
+                  boxShadow: "var(--shadow-modal)",
                   borderRadius: 16,
                   maxWidth: 600,
                   width: "100%",
@@ -1311,7 +1311,7 @@ export default function SettingsPage() {
                       📋
                     </div>
                     <div>
-                      <div style={{ fontSize: 14, fontWeight: 700, color: "white" }}>Chi tiết kiểm toán hệ thống</div>
+                      <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-primary)" }}>Chi tiết kiểm toán hệ thống</div>
                       <div style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "monospace" }}>ID: {selectedAuditLog.id}</div>
                     </div>
                   </div>
@@ -1335,13 +1335,13 @@ export default function SettingsPage() {
                     </div>
                     <div style={{ background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)", borderRadius: 8, padding: "10px 12px" }}>
                       <div style={{ fontSize: 11, color: "var(--text-muted)", textTransform: "uppercase" }}>Đối tượng</div>
-                      <div style={{ fontSize: 13, fontWeight: 600, color: "white", marginTop: 2 }}>
+                      <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-primary)", marginTop: 2 }}>
                         {selectedAuditLog.entity_type} {selectedAuditLog.entity_id ? `(${selectedAuditLog.entity_id})` : ""}
                       </div>
                     </div>
-                    <div style={{ background: "rgba(255,255,255,0.02)", border: "1px solid var(--border)", borderRadius: 8, padding: "10px 12px" }}>
+                    <div style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)", borderRadius: 8, padding: "10px 12px" }}>
                       <div style={{ fontSize: 11, color: "var(--text-muted)", textTransform: "uppercase" }}>Người thực hiện</div>
-                      <div style={{ fontSize: 13, fontWeight: 600, color: "white", marginTop: 2 }}>
+                      <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-primary)", marginTop: 2 }}>
                         {selectedAuditLog.user_name || "Admin"}
                       </div>
                     </div>
@@ -1360,11 +1360,11 @@ export default function SettingsPage() {
                     </div>
                     <pre
                       style={{
-                        background: "#080C14",
-                        border: "1px solid rgba(255,255,255,0.08)",
+                        background: "var(--bg-secondary)",
+                        border: "1px solid var(--border)",
                         borderRadius: 8,
                         padding: 14,
-                        color: "#38BDF8",
+                        color: "var(--accent-blue)",
                         fontSize: 12,
                         fontFamily: "monospace",
                         overflowX: "auto",
@@ -1384,9 +1384,9 @@ export default function SettingsPage() {
                     style={{
                       padding: "8px 18px",
                       borderRadius: 8,
-                      background: "rgba(255,255,255,0.08)",
-                      border: "none",
-                      color: "white",
+                      background: "var(--surface-subtle)",
+                      border: "1px solid var(--border)",
+                      color: "var(--text-primary)",
                       fontSize: 13,
                       cursor: "pointer",
                     }}

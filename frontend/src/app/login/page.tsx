@@ -332,7 +332,7 @@ export default function LoginPage() {
   if (!mounted) return null;
 
   return (
-    <>
+    <div data-preserve-dark="true" style={{ minHeight: "100vh", background: "#080C14", color: "#F1F5F9" }}>
       <style>{`
         @keyframes spin { to { transform: rotate(360deg); } }
         @keyframes scanline {
@@ -695,9 +695,9 @@ export default function LoginPage() {
         {/* Version badge */}
         <div style={{
           position: "fixed", bottom: 20, right: 20,
-          fontSize: 11, color: "#1E293B",
+          fontSize: 11, color: "#64748B",
           background: "rgba(255,255,255,0.03)",
-          border: "1px solid rgba(255,255,255,0.04)",
+          border: "1px solid rgba(255,255,255,0.06)",
           borderRadius: 6, padding: "4px 10px",
         }}>
           v2.0.0 · FaceGate AI
@@ -710,6 +710,6 @@ export default function LoginPage() {
           50% { opacity:0.4; }
         }
       `}</style>
-    </>
+    </div>
   );
 }

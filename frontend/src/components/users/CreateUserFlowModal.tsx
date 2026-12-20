@@ -732,10 +732,10 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
                 </span>
               )}
             </div>
-            <h1 style={{ fontSize: 20, fontWeight: 800, color: "#FFFFFF", margin: 0, letterSpacing: "-0.01em" }}>
+            <h1 style={{ fontSize: 20, fontWeight: 800, color: "var(--text-primary)", margin: 0, letterSpacing: "-0.01em" }}>
               {step === "form" ? "Thêm người dùng mới" : "Đăng ký khuôn mặt AI (Face Enrollment)"}
             </h1>
-            <p style={{ fontSize: 12, color: "#94A3B8", margin: "2px 0 0" }}>
+            <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: "2px 0 0" }}>
               {step === "form"
                 ? "Nhập thông tin nhân sự, cấu hình quyền ra vào các phân khu và khởi tạo vector nhận diện khuôn mặt OpenCV."
                 : `${form.name} • ${form.position} • ${form.department} • ID: ${form.employeeId}`}
@@ -1442,7 +1442,7 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "center",
-                          color: "#000000",
+                          color: "#0F172A",
                           fontSize: 12,
                           fontWeight: 900,
                         }}
@@ -1865,6 +1865,7 @@ export function CreateUserFlowModal({ onClose, onSuccess }: CreateUserFlowModalP
           <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
             {/* ── CARD: LIVE CAMERA HUD ─────────────────────────────────────────── */}
             <div
+              data-preserve-dark="true"
               style={{
                 position: "relative",
                 width: "100%",

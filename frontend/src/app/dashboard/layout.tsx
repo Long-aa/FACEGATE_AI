@@ -34,17 +34,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   if (!isClient || !isAllowed) {
     return (
-      <div style={{ display: "flex", height: "100vh", alignItems: "center", justifyContent: "center", background: "#080C14" }}>
+      <div style={{ display: "flex", height: "100vh", alignItems: "center", justifyContent: "center", background: "var(--bg-primary)" }}>
         <div style={{ textAlign: "center" }}>
           <div style={{
             width: 40, height: 40, borderRadius: "50%",
             border: "2px solid rgba(0,212,170,0.2)",
-            borderTopColor: "#00D4AA",
+            borderTopColor: "var(--accent-teal)",
             margin: "0 auto 12px",
             animation: "spin 0.7s linear infinite",
           }} />
           <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
-          <p style={{ color: "#475569", fontSize: 13 }}>Đang kiểm tra phiên đăng nhập...</p>
+          <p style={{ color: "var(--text-muted)", fontSize: 13 }}>Đang kiểm tra phiên đăng nhập...</p>
         </div>
       </div>
     );

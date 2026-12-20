@@ -12,7 +12,7 @@ import {
   HrShiftPolicy,
 } from "@/lib/api";
 
-const DARK_OPTION_STYLE: React.CSSProperties = { background: "#0D1526", color: "#F8FAFC" };
+const DARK_OPTION_STYLE: React.CSSProperties = { backgroundColor: "var(--option-bg)", color: "var(--option-text)" };
 
 function getAttendanceBadge(status: string) {
   switch (status) {
@@ -330,12 +330,12 @@ export function HrAttendanceSection({
                 type="date"
                 value={date}
                 onChange={(e) => setDate(e.target.value)}
-                style={{ padding: "7px 10px", background: "rgba(255,255,255,0.04)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-primary)", fontSize: 12.5, colorScheme: "dark" }}
+                style={{ padding: "7px 10px", background: "var(--bg-input)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-primary)", fontSize: 12.5 }}
               />
               <select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
-                style={{ padding: "7px 10px", background: "#0D1526", border: "1px solid var(--border)", borderRadius: 8, color: "#F8FAFC", fontSize: 12.5 }}
+                style={{ padding: "7px 10px", background: "var(--bg-input)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-primary)", fontSize: 12.5 }}
               >
                 <option value="ALL" style={DARK_OPTION_STYLE}>Tất cả trạng thái</option>
                 <option value="ON_TIME" style={DARK_OPTION_STYLE}>Đúng giờ</option>
@@ -358,9 +358,9 @@ export function HrAttendanceSection({
 
           {mode === "summary" && (
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} style={{ padding: "7px 10px", background: "rgba(255,255,255,0.04)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-primary)", fontSize: 12.5, colorScheme: "dark" }} />
+              <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} style={{ padding: "7px 10px", background: "var(--bg-input)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-primary)", fontSize: 12.5 }} />
               <span style={{ color: "var(--text-muted)" }}>→</span>
-              <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} style={{ padding: "7px 10px", background: "rgba(255,255,255,0.04)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-primary)", fontSize: 12.5, colorScheme: "dark" }} />
+              <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} style={{ padding: "7px 10px", background: "var(--bg-input)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-primary)", fontSize: 12.5 }} />
             </div>
           )}
 
@@ -369,7 +369,7 @@ export function HrAttendanceSection({
               type="month"
               value={matrixMonth}
               onChange={(e) => setMatrixMonth(e.target.value)}
-              style={{ padding: "7px 10px", background: "rgba(255,255,255,0.04)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-primary)", fontSize: 12.5, colorScheme: "dark" }}
+              style={{ padding: "7px 10px", background: "var(--bg-input)", border: "1px solid var(--border)", borderRadius: 8, color: "var(--text-primary)", fontSize: 12.5 }}
             />
           )}
 
@@ -704,7 +704,7 @@ export function HrAttendanceSection({
               <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11.5 }}>
                 <thead>
                   <tr style={{ background: "rgba(255,255,255,0.03)", borderBottom: "1px solid var(--border)", color: "var(--text-muted)" }}>
-                    <th style={{ padding: "8px 10px", textAlign: "left", minWidth: 165, position: "sticky", left: 0, background: "#0E1627", zIndex: 2 }}>NHÂN VIÊN</th>
+                    <th style={{ padding: "8px 10px", textAlign: "left", minWidth: 165, position: "sticky", left: 0, background: "var(--bg-secondary)", zIndex: 2 }}>NHÂN VIÊN</th>
                     <th style={{ padding: "8px 8px", textAlign: "center", minWidth: 64 }}>CÔNG</th>
                     {(matrixData?.day_headers || []).map((dh) => (
                       <th
@@ -726,7 +726,7 @@ export function HrAttendanceSection({
                 <tbody>
                   {(matrixData?.rows || []).map((row) => (
                     <tr key={row.employee_id} style={{ borderBottom: "1px solid rgba(255,255,255,0.04)" }}>
-                      <td style={{ padding: "8px 10px", position: "sticky", left: 0, background: "#0B111E", zIndex: 1, borderRight: "1px solid var(--border)" }}>
+                      <td style={{ padding: "8px 10px", position: "sticky", left: 0, background: "var(--bg-card)", zIndex: 1, borderRight: "1px solid var(--border)" }}>
                         <div style={{ fontWeight: 700, color: "var(--text-primary)", whiteSpace: "nowrap" }}>{row.name}</div>
                         <div style={{ fontSize: 10, color: "var(--text-muted)" }}>{row.employee_id} · {row.department}</div>
                       </td>
@@ -771,11 +771,12 @@ export function HrAttendanceSection({
       {drawerOpen && (
         <div
           onClick={() => setDrawerOpen(false)}
-          style={{ position: "fixed", inset: 0, zIndex: 9990, background: "rgba(5, 8, 17, 0.72)", backdropFilter: "blur(6px)", display: "flex", justifyContent: "flex-end" }}
+          style={{ position: "fixed", inset: 0, zIndex: 9990, background: "var(--scrim-bg)", backdropFilter: "blur(6px)", display: "flex", justifyContent: "flex-end" }}
         >
           <div
+            className="modal-container"
             onClick={(e) => e.stopPropagation()}
-            style={{ width: "min(520px, 100vw)", height: "100%", background: "#0D1424", borderLeft: "1px solid var(--border)", padding: "22px 24px", overflowY: "auto", display: "flex", flexDirection: "column", gap: 16 }}
+            style={{ width: "min(520px, 100vw)", height: "100%", background: "var(--bg-modal)", borderLeft: "1px solid var(--border)", padding: "22px 24px", overflowY: "auto", display: "flex", flexDirection: "column", gap: 16 }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
               <div>
@@ -847,7 +848,7 @@ export function HrAttendanceSection({
 
                 {/* HR Adjustment / Leave / Missed Punch Form */}
                 <div style={{ background: "rgba(59,130,246,0.06)", border: "1px solid rgba(59,130,246,0.25)", borderRadius: 12, padding: "16px", display: "flex", flexDirection: "column", gap: 12 }}>
-                  <div style={{ fontSize: 13.5, fontWeight: 700, color: "#93C5FD" }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--accent-blue)" }}>
                     ✍️ Điều chỉnh &amp; Giải trình Công (HR Approval)
                   </div>
 
@@ -862,7 +863,7 @@ export function HrAttendanceSection({
                         else if (val === "UNPAID_LEAVE") setAdjCredit("0.0");
                         else setAdjCredit("1.0");
                       }}
-                      style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "#0D1526", color: "#F8FAFC", fontSize: 12.5 }}
+                      style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)", fontSize: 12.5 }}
                     >
                       <option value="FORGOT_PUNCH" style={DARK_OPTION_STYLE}>Bổ sung giờ chấm công (Quên Check-In/Out)</option>
                       <option value="EXCUSED_LATE" style={DARK_OPTION_STYLE}>Miễn phạt đi muộn (Có lý do hợp lệ)</option>
@@ -877,15 +878,15 @@ export function HrAttendanceSection({
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
                     <div>
                       <label style={{ display: "block", fontSize: 11, color: "var(--text-secondary)", marginBottom: 4 }}>Bổ sung Giờ Vào</label>
-                      <input type="time" value={adjCheckIn} onChange={(e) => setAdjCheckIn(e.target.value)} style={{ width: "100%", padding: "7px 8px", borderRadius: 8, border: "1px solid var(--border)", background: "#0B111E", color: "var(--text-primary)", fontSize: 12.5, colorScheme: "dark" }} />
+                      <input type="time" value={adjCheckIn} onChange={(e) => setAdjCheckIn(e.target.value)} style={{ width: "100%", padding: "7px 8px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)", fontSize: 12.5 }} />
                     </div>
                     <div>
                       <label style={{ display: "block", fontSize: 11, color: "var(--text-secondary)", marginBottom: 4 }}>Bổ sung Giờ Ra</label>
-                      <input type="time" value={adjCheckOut} onChange={(e) => setAdjCheckOut(e.target.value)} style={{ width: "100%", padding: "7px 8px", borderRadius: 8, border: "1px solid var(--border)", background: "#0B111E", color: "var(--text-primary)", fontSize: 12.5, colorScheme: "dark" }} />
+                      <input type="time" value={adjCheckOut} onChange={(e) => setAdjCheckOut(e.target.value)} style={{ width: "100%", padding: "7px 8px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)", fontSize: 12.5 }} />
                     </div>
                     <div>
                       <label style={{ display: "block", fontSize: 11, color: "var(--text-secondary)", marginBottom: 4 }}>Công quy đổi</label>
-                      <select value={adjCredit} onChange={(e) => setAdjCredit(e.target.value)} style={{ width: "100%", padding: "7px 8px", borderRadius: 8, border: "1px solid var(--border)", background: "#0D1526", color: "#F8FAFC", fontSize: 12.5 }}>
+                      <select value={adjCredit} onChange={(e) => setAdjCredit(e.target.value)} style={{ width: "100%", padding: "7px 8px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)", fontSize: 12.5 }}>
                         <option value="1.0" style={DARK_OPTION_STYLE}>1.0 công</option>
                         <option value="0.5" style={DARK_OPTION_STYLE}>0.5 công</option>
                         <option value="0.0" style={DARK_OPTION_STYLE}>0.0 công</option>
@@ -900,7 +901,7 @@ export function HrAttendanceSection({
                       value={adjReason}
                       onChange={(e) => setAdjReason(e.target.value)}
                       placeholder="VD: Quên chấm công ra lúc về, đã xác nhận với trưởng phòng..."
-                      style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "#0B111E", color: "var(--text-primary)", fontSize: 12.5, resize: "vertical" }}
+                      style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)", fontSize: 12.5, resize: "vertical" }}
                     />
                   </div>
 
@@ -910,7 +911,7 @@ export function HrAttendanceSection({
                         type="button"
                         disabled={savingAdj}
                         onClick={() => void handleDeleteAdjustment()}
-                        style={{ padding: "8px 12px", borderRadius: 8, border: "1px solid rgba(239,68,68,0.4)", background: "rgba(239,68,68,0.14)", color: "#FCA5A5", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
+                        style={{ padding: "8px 12px", borderRadius: 8, border: "1px solid rgba(239,68,68,0.4)", background: "rgba(239,68,68,0.14)", color: "var(--accent-danger-text)", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
                       >
                         🗑️ Xóa phiếu điều chỉnh
                       </button>
@@ -937,11 +938,12 @@ export function HrAttendanceSection({
       {policyOpen && policyDraft && (
         <div
           onClick={() => setPolicyOpen(false)}
-          style={{ position: "fixed", inset: 0, zIndex: 9995, background: "rgba(5, 8, 17, 0.74)", backdropFilter: "blur(6px)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
+          style={{ position: "fixed", inset: 0, zIndex: 9995, background: "var(--scrim-bg)", backdropFilter: "blur(6px)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
         >
           <div
+            className="modal-container"
             onClick={(e) => e.stopPropagation()}
-            style={{ width: "min(540px, 100%)", background: "#0E1627", border: "1px solid var(--border)", borderRadius: 16, padding: "22px 24px", display: "flex", flexDirection: "column", gap: 14 }}
+            style={{ width: "min(540px, 100%)", background: "var(--bg-modal)", border: "1px solid var(--border)", borderRadius: 16, padding: "22px 24px", display: "flex", flexDirection: "column", gap: 14, boxShadow: "var(--shadow-modal)" }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <h3 style={{ fontSize: 17, fontWeight: 800, color: "var(--text-primary)" }}>⚙️ Cấu hình Ca làm việc &amp; Quy tắc Tính công</h3>
@@ -955,40 +957,40 @@ export function HrAttendanceSection({
                   type="text"
                   value={policyDraft.shift_name}
                   onChange={(e) => setPolicyDraft({ ...policyDraft, shift_name: e.target.value })}
-                  style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "#0B111E", color: "var(--text-primary)", fontSize: 13 }}
+                  style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)", fontSize: 13 }}
                 />
               </div>
               <div>
                 <label style={{ display: "block", fontSize: 11.5, color: "var(--text-secondary)", marginBottom: 4 }}>Giờ bắt đầu ca (Check-In)</label>
-                <input type="time" value={policyDraft.work_start} onChange={(e) => setPolicyDraft({ ...policyDraft, work_start: e.target.value })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "#0B111E", color: "var(--text-primary)", colorScheme: "dark" }} />
+                <input type="time" value={policyDraft.work_start} onChange={(e) => setPolicyDraft({ ...policyDraft, work_start: e.target.value })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)" }} />
               </div>
               <div>
                 <label style={{ display: "block", fontSize: 11.5, color: "var(--text-secondary)", marginBottom: 4 }}>Giờ kết thúc ca (Check-Out)</label>
-                <input type="time" value={policyDraft.work_end} onChange={(e) => setPolicyDraft({ ...policyDraft, work_end: e.target.value })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "#0B111E", color: "var(--text-primary)", colorScheme: "dark" }} />
+                <input type="time" value={policyDraft.work_end} onChange={(e) => setPolicyDraft({ ...policyDraft, work_end: e.target.value })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)" }} />
               </div>
               <div>
                 <label style={{ display: "block", fontSize: 11.5, color: "var(--text-secondary)", marginBottom: 4 }}>Nghỉ trưa từ</label>
-                <input type="time" value={policyDraft.lunch_start} onChange={(e) => setPolicyDraft({ ...policyDraft, lunch_start: e.target.value })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "#0B111E", color: "var(--text-primary)", colorScheme: "dark" }} />
+                <input type="time" value={policyDraft.lunch_start} onChange={(e) => setPolicyDraft({ ...policyDraft, lunch_start: e.target.value })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)" }} />
               </div>
               <div>
                 <label style={{ display: "block", fontSize: 11.5, color: "var(--text-secondary)", marginBottom: 4 }}>Nghỉ trưa đến</label>
-                <input type="time" value={policyDraft.lunch_end} onChange={(e) => setPolicyDraft({ ...policyDraft, lunch_end: e.target.value })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "#0B111E", color: "var(--text-primary)", colorScheme: "dark" }} />
+                <input type="time" value={policyDraft.lunch_end} onChange={(e) => setPolicyDraft({ ...policyDraft, lunch_end: e.target.value })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)" }} />
               </div>
               <div>
                 <label style={{ display: "block", fontSize: 11.5, color: "var(--text-secondary)", marginBottom: 4 }}>Ân hạn đi muộn (Phút)</label>
-                <input type="number" min={0} max={120} value={policyDraft.grace_minutes} onChange={(e) => setPolicyDraft({ ...policyDraft, grace_minutes: Number(e.target.value) })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "#0B111E", color: "var(--text-primary)" }} />
+                <input type="number" min={0} max={120} value={policyDraft.grace_minutes} onChange={(e) => setPolicyDraft({ ...policyDraft, grace_minutes: Number(e.target.value) })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)" }} />
               </div>
               <div>
                 <label style={{ display: "block", fontSize: 11.5, color: "var(--text-secondary)", marginBottom: 4 }}>Trừ nghỉ trưa tối đa (Phút)</label>
-                <input type="number" min={0} max={180} value={policyDraft.lunch_deduct_minutes} onChange={(e) => setPolicyDraft({ ...policyDraft, lunch_deduct_minutes: Number(e.target.value) })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "#0B111E", color: "var(--text-primary)" }} />
+                <input type="number" min={0} max={180} value={policyDraft.lunch_deduct_minutes} onChange={(e) => setPolicyDraft({ ...policyDraft, lunch_deduct_minutes: Number(e.target.value) })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)" }} />
               </div>
               <div>
                 <label style={{ display: "block", fontSize: 11.5, color: "var(--text-secondary)", marginBottom: 4 }}>Giờ tối thiểu đạt 1.0 công</label>
-                <input type="number" step="0.5" min={4} max={12} value={policyDraft.full_day_min_hours} onChange={(e) => setPolicyDraft({ ...policyDraft, full_day_min_hours: Number(e.target.value) })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "#0B111E", color: "var(--text-primary)" }} />
+                <input type="number" step="0.5" min={4} max={12} value={policyDraft.full_day_min_hours} onChange={(e) => setPolicyDraft({ ...policyDraft, full_day_min_hours: Number(e.target.value) })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)" }} />
               </div>
               <div>
                 <label style={{ display: "block", fontSize: 11.5, color: "var(--text-secondary)", marginBottom: 4 }}>Giờ tối thiểu đạt 0.5 công</label>
-                <input type="number" step="0.5" min={1} max={6} value={policyDraft.half_day_min_hours} onChange={(e) => setPolicyDraft({ ...policyDraft, half_day_min_hours: Number(e.target.value) })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "#0B111E", color: "var(--text-primary)" }} />
+                <input type="number" step="0.5" min={1} max={6} value={policyDraft.half_day_min_hours} onChange={(e) => setPolicyDraft({ ...policyDraft, half_day_min_hours: Number(e.target.value) })} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-input)", color: "var(--text-primary)" }} />
               </div>
             </div>
 

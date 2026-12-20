@@ -454,7 +454,7 @@ export default function AccessLogsPage() {
                     fontSize: 22,
                     fontWeight: 800,
                     letterSpacing: "0.02em",
-                    color: "#FFFFFF",
+                    color: "var(--text-primary)",
                     margin: 0,
                     textTransform: "uppercase",
                   }}
@@ -612,7 +612,7 @@ export default function AccessLogsPage() {
                 </div>
               </div>
               <div style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
-                <span style={{ fontSize: 28, fontWeight: 800, color: "#FFFFFF", letterSpacing: "-0.02em" }}>
+                <span style={{ fontSize: 28, fontWeight: 800, color: "var(--text-primary)", letterSpacing: "-0.02em" }}>
                   {kpi.total.toLocaleString("vi-VN")}
                 </span>
                 <span
@@ -667,7 +667,7 @@ export default function AccessLogsPage() {
                 </div>
               </div>
               <div style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
-                <span style={{ fontSize: 28, fontWeight: 800, color: "#FFFFFF", letterSpacing: "-0.02em" }}>
+                <span style={{ fontSize: 28, fontWeight: 800, color: "var(--text-primary)", letterSpacing: "-0.02em" }}>
                   {kpi.granted.toLocaleString("vi-VN")}
                 </span>
                 <span
@@ -934,9 +934,9 @@ export default function AccessLogsPage() {
                   </defs>
 
                   {/* Horizontal gridlines */}
-                  <line x1="0" y1="20" x2="700" y2="20" stroke="rgba(255,255,255,0.04)" strokeDasharray="3 3" />
-                  <line x1="0" y1="60" x2="700" y2="60" stroke="rgba(255,255,255,0.04)" strokeDasharray="3 3" />
-                  <line x1="0" y1="100" x2="700" y2="100" stroke="rgba(255,255,255,0.04)" strokeDasharray="3 3" />
+                  <line x1="0" y1="20" x2="700" y2="20" stroke="var(--chart-grid)" strokeDasharray="3 3" />
+                  <line x1="0" y1="60" x2="700" y2="60" stroke="var(--chart-grid)" strokeDasharray="3 3" />
+                  <line x1="0" y1="100" x2="700" y2="100" stroke="var(--chart-grid)" strokeDasharray="3 3" />
 
                   {/* Vertical Peak Line at x=175 (08:00) */}
                   <line x1="175" y1="10" x2="175" y2="110" stroke="rgba(56, 189, 248, 0.4)" strokeDasharray="2 2" />
@@ -1784,7 +1784,7 @@ export default function AccessLogsPage() {
                                     justifyContent: "center",
                                     fontSize: 12,
                                     fontWeight: 700,
-                                    color: "#FFFFFF",
+                                    color: "var(--text-primary)",
                                     border: isSelected ? "2px solid #00D4AA" : "1px solid rgba(255,255,255,0.15)",
                                   }}
                                 >
@@ -2412,7 +2412,7 @@ export default function AccessLogsPage() {
                               justifyContent: "center",
                               fontSize: 15,
                               fontWeight: 800,
-                              color: "#FFFFFF",
+                              color: "var(--text-primary)",
                               boxShadow: "0 0 12px rgba(0,0,0,0.4)",
                             }}
                           >
@@ -2734,18 +2734,19 @@ export default function AccessLogsPage() {
           }}
         >
           <div
+            className="modal-container"
             onClick={(e) => e.stopPropagation()}
             style={{
-              background: "#0D1321",
-              border: "1px solid rgba(255, 255, 255, 0.12)",
+              background: "var(--bg-modal)",
+              border: "1px solid var(--border-hover)",
               borderRadius: 18,
               width: 520,
               padding: 24,
-              boxShadow: "0 24px 60px rgba(0,0,0,0.8)",
+              boxShadow: "var(--shadow-modal)",
             }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 18 }}>
-              <div style={{ fontSize: 16, fontWeight: 800, color: "#FFFFFF" }}>
+              <div style={{ fontSize: 16, fontWeight: 800, color: "var(--text-primary)" }}>
                 Xuất Báo Cáo Kiểm Toán An Ninh
               </div>
               <button

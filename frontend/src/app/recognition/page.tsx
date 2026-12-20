@@ -999,6 +999,7 @@ export default function RecognitionPage() {
 
                 {/* Viewport Box */}
                 <div
+                  data-preserve-dark="true"
                   style={{
                     position: "relative",
                     width: "100%",

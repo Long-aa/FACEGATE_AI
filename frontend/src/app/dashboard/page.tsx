@@ -1264,6 +1264,7 @@ export default function DashboardPage() {
 
           {/* Camera Viewport Area */}
           <div
+            data-preserve-dark="true"
             style={{
               position: "relative",
               width: "100%",
@@ -2027,15 +2028,14 @@ export default function DashboardPage() {
                 value={startDate}
                 onChange={(e) => setStartDate(e.target.value)}
                 style={{
-                  background: "rgba(10, 18, 30, 0.85)",
-                  border: "1px solid rgba(56, 189, 248, 0.3)",
+                  background: "var(--bg-input)",
+                  border: "1px solid rgba(56, 189, 248, 0.35)",
                   borderRadius: 6,
                   padding: "3px 7px",
-                  color: "#F8FAFC",
+                  color: "var(--text-primary)",
                   fontSize: 11,
                   fontFamily: "monospace",
                   outline: "none",
-                  colorScheme: "dark",
                   cursor: "pointer",
                 }}
               />
@@ -2052,15 +2052,14 @@ export default function DashboardPage() {
                 value={endDate}
                 onChange={(e) => setEndDate(e.target.value)}
                 style={{
-                  background: "rgba(10, 18, 30, 0.85)",
-                  border: "1px solid rgba(0, 212, 170, 0.3)",
+                  background: "var(--bg-input)",
+                  border: "1px solid rgba(0, 212, 170, 0.35)",
                   borderRadius: 6,
                   padding: "3px 7px",
-                  color: "#F8FAFC",
+                  color: "var(--text-primary)",
                   fontSize: 11,
                   fontFamily: "monospace",
                   outline: "none",
-                  colorScheme: "dark",
                   cursor: "pointer",
                 }}
               />
@@ -2099,9 +2098,9 @@ export default function DashboardPage() {
             </defs>
 
             {/* Subtle horizontal gridlines */}
-            <line x1="0" y1="40" x2="900" y2="40" stroke="rgba(255, 255, 255, 0.04)" strokeDasharray="3 3" />
-            <line x1="0" y1="80" x2="900" y2="80" stroke="rgba(255, 255, 255, 0.04)" strokeDasharray="3 3" />
-            <line x1="0" y1="120" x2="900" y2="120" stroke="rgba(255, 255, 255, 0.04)" strokeDasharray="3 3" />
+            <line x1="0" y1="40" x2="900" y2="40" stroke="var(--chart-grid)" strokeDasharray="3 3" />
+            <line x1="0" y1="80" x2="900" y2="80" stroke="var(--chart-grid)" strokeDasharray="3 3" />
+            <line x1="0" y1="120" x2="900" y2="120" stroke="var(--chart-grid)" strokeDasharray="3 3" />
 
             {/* Granted Area Fill */}
             <path
