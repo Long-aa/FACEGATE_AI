@@ -29,10 +29,12 @@ def upgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
         for ext in ("uuid-ossp", "pgcrypto", "vector"):
-            try:
+            avail = bind.execute(
+                text("SELECT 1 FROM pg_available_extensions WHERE name = :ext"),
+                {"ext": ext},
+            ).scalar()
+            if avail:
                 bind.execute(text(f'CREATE EXTENSION IF NOT EXISTS "{ext}";'))
-            except Exception:
-                pass
     Base.metadata.create_all(bind=bind, checkfirst=True)
     ensure_phase2_alert_schema(bind)
     ensure_phase4_enterprise_schema(bind)

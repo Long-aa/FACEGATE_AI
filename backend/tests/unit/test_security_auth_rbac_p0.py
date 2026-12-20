@@ -557,7 +557,7 @@ class SecurityAuthRbacP0Tests(unittest.TestCase):
 
     def test_phase2_pgvector_candidate_search_async_throttler_and_alembic(self) -> None:
         import asyncio
-        from unittest.mock import MagicMock
+        from unittest.mock import MagicMock, patch
         from alembic import command as alembic_command
         from alembic.config import Config as AlembicConfig
         from app.api.v1.recognition import _fetch_candidate_profiles
@@ -578,7 +578,7 @@ class SecurityAuthRbacP0Tests(unittest.TestCase):
         self.assertIsNotNone(prof_512.embedding)
         self.assertIsNone(prof_512.embedding_128)
 
-        # 2. _fetch_candidate_profiles issues pgvector HNSW query on PostgreSQL dialect
+        # 2. _fetch_candidate_profiles issues pgvector HNSW query inside a SAVEPOINT on PostgreSQL
         fake_db = MagicMock()
         fake_db.get_bind.return_value.dialect.name = "postgresql"
         fake_db.execute.side_effect = [
@@ -586,10 +586,22 @@ class SecurityAuthRbacP0Tests(unittest.TestCase):
             MagicMock(fetchall=MagicMock(return_value=[])),
         ]
         fake_db.query.return_value.filter.return_value.all.return_value = [prof_128]
-        candidates = _fetch_candidate_profiles(fake_db, vec_128, "sface_128d", top_k=25)
+        with patch("app.api.v1.recognition.pgvector_ann_supported", return_value=True):
+            candidates = _fetch_candidate_profiles(fake_db, vec_128, "sface_128d", top_k=25)
         self.assertEqual(candidates, [prof_128])
+        fake_db.begin_nested.assert_called_once()
         sql_text = str(fake_db.execute.call_args_list[0].args[0])
         self.assertIn("embedding_128 <=> CAST(:qvec AS vector)", sql_text)
+
+        # 2b. If pgvector ANN fails mid-query, SAVEPOINT rolls back cleanly and ORM fallback succeeds
+        fake_db_err = MagicMock()
+        fake_db_err.get_bind.return_value.dialect.name = "postgresql"
+        fake_db_err.execute.side_effect = RuntimeError("pgvector query error")
+        fake_db_err.query.return_value.filter.return_value.all.return_value = [prof_128]
+        with patch("app.api.v1.recognition.pgvector_ann_supported", return_value=True):
+            fallback_candidates = _fetch_candidate_profiles(fake_db_err, vec_128, "sface_128d", top_k=25)
+        self.assertEqual(fallback_candidates, [prof_128])
+        fake_db_err.begin_nested.assert_called_once()
 
         # 3. Non-blocking async throttler
         throttler = AlertThrottler(redis_url="redis://127.0.0.1:6399")

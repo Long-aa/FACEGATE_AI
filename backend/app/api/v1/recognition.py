@@ -54,7 +54,7 @@ from app.models.access_rule import AccessRule
 from app.models.alert import Alert
 from app.models.camera import Camera
 from app.models.door import Door
-from app.models.face import FaceProfile
+from app.models.face import FaceProfile, pgvector_ann_supported
 from app.models.setting import SystemSetting
 from app.models.user import User
 from app.services.alert_engine import (
@@ -435,8 +435,9 @@ def _fetch_candidate_profiles(
 ) -> List[FaceProfile]:
     """
     Use PostgreSQL pgvector HNSW cosine distance (<=>) to narrow candidates in O(log N)
-    for 512D ArcFace and 128D SFace, while including any un-backfilled NULL-vector rows
-    and falling back to standard ORM query on SQLite/non-pgvector environments.
+    for 512D ArcFace and 128D SFace when pgvector extension & vector columns exist,
+    using a SAVEPOINT (`begin_nested`) so any query fallback never aborts the session
+    transaction (`InFailedSqlTransaction`).
     """
     try:
         bind = db.get_bind()
@@ -444,28 +445,29 @@ def _fetch_candidate_profiles(
     except Exception:
         dialect_name = ""
 
-    if dialect_name == "postgresql" and probe_algo in ("arcface_512d", "sface_128d"):
+    if dialect_name == "postgresql" and pgvector_ann_supported() and probe_algo in ("arcface_512d", "sface_128d"):
         col_name = "embedding" if probe_algo == "arcface_512d" else "embedding_128"
         expected_dim = 512 if probe_algo == "arcface_512d" else 128
         if len(probe_vec) == expected_dim:
             vec_literal = "[" + ",".join(f"{float(v):.6f}" for v in probe_vec) + "]"
             try:
-                ann_rows = db.execute(
-                    text(
-                        f"SELECT id FROM face_profiles "
-                        f"WHERE status = 'ACTIVE' AND {col_name} IS NOT NULL "
-                        f"ORDER BY {col_name} <=> CAST(:qvec AS vector) "
-                        f"LIMIT :top_k"
-                    ),
-                    {"qvec": vec_literal, "top_k": top_k},
-                ).fetchall()
-                null_rows = db.execute(
-                    text(
-                        f"SELECT id FROM face_profiles "
-                        f"WHERE status = 'ACTIVE' AND {col_name} IS NULL "
-                        f"LIMIT 200"
-                    )
-                ).fetchall()
+                with db.begin_nested():
+                    ann_rows = db.execute(
+                        text(
+                            f"SELECT id FROM face_profiles "
+                            f"WHERE status = 'ACTIVE' AND {col_name} IS NOT NULL "
+                            f"ORDER BY {col_name} <=> CAST(:qvec AS vector) "
+                            f"LIMIT :top_k"
+                        ),
+                        {"qvec": vec_literal, "top_k": top_k},
+                    ).fetchall()
+                    null_rows = db.execute(
+                        text(
+                            f"SELECT id FROM face_profiles "
+                            f"WHERE status = 'ACTIVE' AND {col_name} IS NULL "
+                            f"LIMIT 200"
+                        )
+                    ).fetchall()
                 candidate_ids = list({str(r[0]) for r in ann_rows} | {str(r[0]) for r in null_rows})
                 if not candidate_ids:
                     return []

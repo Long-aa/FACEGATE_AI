@@ -18,6 +18,7 @@ from app.core.security import (
 from app.database.session import SessionLocal, engine, get_db
 from app.integrations.ai_service_client import ai_client
 from app.integrations.device_service_client import device_client
+from app.models.face import ensure_face_vector_schema
 from app.models.user import User
 from app.services.alert_engine import (
     ensure_default_policies,
@@ -46,6 +47,7 @@ async def lifespan(app: FastAPI):
         ensure_phase2_alert_schema(engine)
         ensure_phase4_enterprise_schema(engine)
         ensure_attendance_schema(engine)
+    ensure_face_vector_schema(engine)
     for warn_msg in settings.enforce_runtime_security():
         _startup_logger.warning(f"[SECURITY CONFIG] {warn_msg}")
 

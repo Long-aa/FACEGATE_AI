@@ -13,6 +13,7 @@ if str(backend_path) not in sys.path:
 from sqlalchemy import text
 from app.database.session import Base, SessionLocal, engine
 import app.models  # Ensure all models are registered in Base.metadata
+from app.models.face import ensure_face_vector_schema
 from app.services.alert_engine import (
     ensure_default_policies,
     ensure_phase2_alert_schema,
@@ -44,6 +45,7 @@ def init_db():
     ensure_phase2_alert_schema(engine)
     ensure_phase4_enterprise_schema(engine)
     ensure_attendance_schema(engine)
+    ensure_face_vector_schema(engine)
     db = SessionLocal()
     try:
         ensure_default_policies(db)

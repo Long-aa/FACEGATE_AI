@@ -9,6 +9,7 @@ from datetime import datetime
 import hashlib
 import hmac
 import json
+import logging
 import math
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
@@ -20,9 +21,18 @@ from sqlalchemy import (
     String,
     Text,
     func,
+    inspect,
+    text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+logger = logging.getLogger(__name__)
+_PG_VECTOR_CAPS: Dict[str, Any] = {
+    "pgvector_installed": False,
+    "embedding_512_is_bytea": False,
+    "embedding_128_ready": False,
+}
 
 try:
     from pgvector.sqlalchemy import Vector  # type: ignore[import-untyped, import-not-found]
@@ -359,7 +369,8 @@ class FaceProfile(Base):
         self.face_encoding_json = payload_json
 
         if len(clean_vec) == 512:
-            self.embedding = clean_vec
+            if not _PG_VECTOR_CAPS.get("embedding_512_is_bytea"):
+                self.embedding = clean_vec
             self.embedding_128 = None
         elif len(clean_vec) == 128 and resolved_algo == "sface_128d":
             self.embedding = None
@@ -393,3 +404,93 @@ class FaceProfile(Base):
 
     def __repr__(self) -> str:
         return f"<FaceProfile(employee_id='{self.employee_id}', status='{self.status}')>"
+
+
+def pgvector_ann_supported() -> bool:
+    """Return True only when the live PostgreSQL server has the pgvector extension and vector columns."""
+    return bool(_PG_VECTOR_CAPS.get("pgvector_installed"))
+
+
+def ensure_face_vector_schema(target_engine: Any) -> Dict[str, Any]:
+    """
+    Idempotently ensure `face_profiles.embedding_128` exists (pgvector `vector(128)` when
+    available, else `DOUBLE PRECISION[]` on PostgreSQL / `TEXT` on SQLite) and detect
+    whether pgvector ANN `<=>` queries are supported on this database server.
+    """
+    if target_engine is None:
+        return dict(_PG_VECTOR_CAPS)
+    try:
+        dialect_name = target_engine.dialect.name
+        inspector = inspect(target_engine)
+        if "face_profiles" not in inspector.get_table_names():
+            return dict(_PG_VECTOR_CAPS)
+        cols = {c["name"]: c for c in inspector.get_columns("face_profiles")}
+
+        if dialect_name != "postgresql":
+            if "embedding_128" not in cols:
+                with target_engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE face_profiles ADD COLUMN embedding_128 TEXT;"))
+            _PG_VECTOR_CAPS["embedding_128_ready"] = True
+            return dict(_PG_VECTOR_CAPS)
+
+        with target_engine.begin() as conn:
+            has_avail = conn.execute(
+                text("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'")
+            ).scalar()
+            if has_avail:
+                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
+                ext_active = True
+            else:
+                ext_active = bool(
+                    conn.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")).scalar()
+                )
+
+            col_types = {
+                row[0]: row[1]
+                for row in conn.execute(
+                    text(
+                        "SELECT column_name, udt_name FROM information_schema.columns "
+                        "WHERE table_name = 'face_profiles'"
+                    )
+                ).fetchall()
+            }
+
+            if ext_active:
+                if "embedding" not in col_types:
+                    conn.execute(text("ALTER TABLE face_profiles ADD COLUMN IF NOT EXISTS embedding vector(512);"))
+                    col_types["embedding"] = "vector"
+                if "embedding_128" not in col_types:
+                    conn.execute(text("ALTER TABLE face_profiles ADD COLUMN IF NOT EXISTS embedding_128 vector(128);"))
+                    col_types["embedding_128"] = "vector"
+                if col_types.get("embedding") == "vector":
+                    conn.execute(
+                        text(
+                            "CREATE INDEX IF NOT EXISTS idx_face_embedding_hnsw "
+                            "ON face_profiles USING hnsw (embedding vector_cosine_ops) "
+                            "WITH (m = 16, ef_construction = 64);"
+                        )
+                    )
+                if col_types.get("embedding_128") == "vector":
+                    conn.execute(
+                        text(
+                            "CREATE INDEX IF NOT EXISTS idx_face_embedding_128_hnsw "
+                            "ON face_profiles USING hnsw (embedding_128 vector_cosine_ops) "
+                            "WITH (m = 16, ef_construction = 64);"
+                        )
+                    )
+                _PG_VECTOR_CAPS["pgvector_installed"] = (
+                    col_types.get("embedding") == "vector" and col_types.get("embedding_128") == "vector"
+                )
+            else:
+                if "embedding_128" not in col_types:
+                    conn.execute(
+                        text("ALTER TABLE face_profiles ADD COLUMN IF NOT EXISTS embedding_128 DOUBLE PRECISION[];")
+                    )
+                    col_types["embedding_128"] = "_float8"
+                _PG_VECTOR_CAPS["pgvector_installed"] = False
+
+            _PG_VECTOR_CAPS["embedding_512_is_bytea"] = col_types.get("embedding") == "bytea"
+            _PG_VECTOR_CAPS["embedding_128_ready"] = "embedding_128" in col_types
+    except Exception as exc:
+        logger.warning(f"Face vector schema check warning: {exc}")
+    return dict(_PG_VECTOR_CAPS)

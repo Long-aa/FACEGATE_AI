@@ -45,25 +45,31 @@ def upgrade() -> None:
     cols = {c["name"] for c in inspector.get_columns("face_profiles")}
 
     if dialect == "postgresql":
-        bind.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
-        if "embedding" not in cols:
-            bind.execute(text("ALTER TABLE face_profiles ADD COLUMN IF NOT EXISTS embedding vector(512);"))
-        if "embedding_128" not in cols:
-            bind.execute(text("ALTER TABLE face_profiles ADD COLUMN IF NOT EXISTS embedding_128 vector(128);"))
-        bind.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS idx_face_embedding_hnsw "
-                "ON face_profiles USING hnsw (embedding vector_cosine_ops) "
-                "WITH (m = 16, ef_construction = 64);"
+        has_avail = bind.execute(
+            text("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'")
+        ).scalar()
+        if has_avail:
+            bind.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
+            if "embedding" not in cols:
+                bind.execute(text("ALTER TABLE face_profiles ADD COLUMN IF NOT EXISTS embedding vector(512);"))
+            if "embedding_128" not in cols:
+                bind.execute(text("ALTER TABLE face_profiles ADD COLUMN IF NOT EXISTS embedding_128 vector(128);"))
+            bind.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_face_embedding_hnsw "
+                    "ON face_profiles USING hnsw (embedding vector_cosine_ops) "
+                    "WITH (m = 16, ef_construction = 64);"
+                )
             )
-        )
-        bind.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS idx_face_embedding_128_hnsw "
-                "ON face_profiles USING hnsw (embedding_128 vector_cosine_ops) "
-                "WITH (m = 16, ef_construction = 64);"
+            bind.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_face_embedding_128_hnsw "
+                    "ON face_profiles USING hnsw (embedding_128 vector_cosine_ops) "
+                    "WITH (m = 16, ef_construction = 64);"
+                )
             )
-        )
+        elif "embedding_128" not in cols:
+            bind.execute(text("ALTER TABLE face_profiles ADD COLUMN IF NOT EXISTS embedding_128 DOUBLE PRECISION[];"))
     else:
         if "embedding_128" not in cols:
             bind.execute(text("ALTER TABLE face_profiles ADD COLUMN embedding_128 TEXT;"))

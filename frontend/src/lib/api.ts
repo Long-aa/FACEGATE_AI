@@ -548,7 +548,7 @@ async function downloadAuthenticatedFile(endpoint: string, fallbackFilename: str
     try {
       const json = await response.json();
       if (typeof json?.detail === "string") detail = json.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail);
   }
   const blob = await response.blob();
@@ -819,7 +819,7 @@ export interface ApiSystemDiagnostics {
   database?: string;
   redis_pubsub_active?: boolean;
   active_unresolved_alerts?: number;
-  ai_service?: { status?: string; [key: string]: unknown } | string;
+  ai_service?: { status?: string;[key: string]: unknown } | string;
   active_rtsp_streams?: number;
   online_cameras?: number;
   total_audit_events?: number;
@@ -960,7 +960,7 @@ async function request<T>(
           ? errorJson.detail
           : JSON.stringify(errorJson.detail);
       }
-    } catch {}
+    } catch { }
     throw new Error(errorDetail);
   }
 
@@ -1102,8 +1102,8 @@ export const api = {
     myLogs: (params: { date_from?: string; date_to?: string; page?: number; limit?: number } = {}) => {
       const sp = new URLSearchParams();
       if (params.date_from) sp.append("date_from", params.date_from);
-      if (params.date_to)   sp.append("date_to", params.date_to);
-      sp.append("page",  String(params.page  ?? 1));
+      if (params.date_to) sp.append("date_to", params.date_to);
+      sp.append("page", String(params.page ?? 1));
       sp.append("limit", String(params.limit ?? 100));
       return request<{ items: ApiAccessLogItem[]; total: number }>(`/api/v1/access-logs/my?${sp.toString()}`);
     },
